@@ -13,13 +13,17 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use filer_client::{CopyError, Session, Ticket, key};
-use filer_proto::fs::{
-    Attr, Create, Errno, Fsync, Kind, Lookup, MAX_IO_LEN, Mkdir, Name, NodeId, Read, Request,
-    SetAttr, Unlink,
+use filer_client::{CopyError, Session, TicketError, key};
+use filer_ledger::{ClientName, Ledger, Volume};
+use filer_proto::{
+    Mode, VolumeName,
+    fs::{
+        Attr, Create, Errno, Fsync, Kind, Lookup, MAX_IO_LEN, Mkdir, Name, NodeId, Read, Request,
+        SetAttr, Unlink,
+    },
 };
 use iroh::{
-    Endpoint, RelayMode,
+    Endpoint, RelayMode, SecretKey,
     endpoint::{default_relay_mode, presets},
     tls::CaTlsConfig,
 };
@@ -48,6 +52,12 @@ pub struct Cli {
     /// Which relay infrastructure the iroh endpoint uses
     #[arg(long, value_enum, env = "LOTUS_FS_RELAY", default_value_t = Relay::N0, global = true)]
     relay: Relay,
+
+    /// The lotus daemon's state directory, where its control socket is,
+    /// for a volume given by name (default: $XDG_STATE_DIR/iroh-lotus, or
+    /// /var/lib/lotus when only that exists)
+    #[arg(long, env = "LOTUS_STATE_DIR", global = true)]
+    lotus_state_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -60,6 +70,31 @@ enum Command {
         have."
     )]
     Id,
+    /// Allows this client on a volume, in the ledger of the lotusd beside it
+    #[command(
+        long_about = "Allows this client on a volume, in the ledger of the lotusd beside it.\n\n\
+        Lists this client's endpoint id under the volume's `allowed_clients`, \
+        as an operator would, under --name. A client listed already keeps its \
+        names and is given --mode under each. The filer sees the change once \
+        the ledger reaches its node, which may take a moment."
+    )]
+    Enroll(EnrollArgs),
+    /// Prints a ticket for a volume, for a client with no lotusd beside it
+    #[command(
+        long_about = "Prints a ticket for a volume, for a client with no lotusd beside it.\n\n\
+        Read from the ledger of the lotusd beside this one. A client given the \
+        ticket in place of the volume's name needs no lotusd, but dials the \
+        filer where it is now: one that moves, or a volume another filer takes \
+        over, leaves the ticket behind."
+    )]
+    Ticket(TicketArgs),
+    #[command(flatten)]
+    Op(Op),
+}
+
+/// The commands that reach a volume, and so its filer.
+#[derive(Debug, Subcommand)]
+enum Op {
     /// Mounts a volume at a directory, in the foreground
     Mount(MountArgs),
     /// Lists a directory of a volume, or describes a file
@@ -89,17 +124,38 @@ enum Command {
 }
 
 #[derive(Debug, Args)]
+struct EnrollArgs {
+    /// The volume to be allowed on
+    volume: VolumeName,
+    /// What this client may do: ro to read, rw to read and write
+    #[arg(long, value_parser = filer_ledger::parse_mode, default_value = "ro")]
+    mode: Mode,
+    /// The name to list this client under (default: this machine's
+    /// hostname)
+    #[arg(long)]
+    name: Option<ClientName>,
+}
+
+#[derive(Debug, Args)]
+struct TicketArgs {
+    /// The volume to print a ticket for
+    volume: VolumeName,
+}
+
+#[derive(Debug, Args)]
 struct MountArgs {
-    /// The volume's ticket, from `filerd ticket`
-    ticket: Ticket,
+    /// The volume: its name, for the filer the local lotusd's ledger
+    /// lists, or a ticket from `lotusfs ticket`
+    volume: Volume,
     /// The directory to mount it at
     mountpoint: PathBuf,
 }
 
 #[derive(Debug, Args)]
 struct PathArgs {
-    /// The volume's ticket, from `filerd ticket`
-    ticket: Ticket,
+    /// The volume: its name, for the filer the local lotusd's ledger
+    /// lists, or a ticket from `lotusfs ticket`
+    volume: Volume,
     /// The path inside the volume
     #[arg(default_value = "/")]
     path: String,
@@ -107,8 +163,9 @@ struct PathArgs {
 
 #[derive(Debug, Args)]
 struct PutArgs {
-    /// The volume's ticket, from `filerd ticket`
-    ticket: Ticket,
+    /// The volume: its name, for the filer the local lotusd's ledger
+    /// lists, or a ticket from `lotusfs ticket`
+    volume: Volume,
     /// The path inside the volume to write to
     path: String,
     /// The local file to copy; standard input when absent or `-`
@@ -117,8 +174,9 @@ struct PutArgs {
 
 #[derive(Debug, Args)]
 struct MkdirArgs {
-    /// The volume's ticket, from `filerd ticket`
-    ticket: Ticket,
+    /// The volume: its name, for the filer the local lotusd's ledger
+    /// lists, or a ticket from `lotusfs ticket`
+    volume: Volume,
     /// The path inside the volume of the directory to make
     path: String,
     /// Make missing parent directories too, and accept one already there
@@ -171,6 +229,12 @@ pub enum Error {
     Bind(#[source] iroh::endpoint::BindError),
     #[error(transparent)]
     Filer(#[from] filer_client::Error),
+    #[error(transparent)]
+    Ledger(#[from] filer_ledger::Error),
+    #[error("encoding the ticket")]
+    Ticket(#[source] TicketError),
+    #[error("this machine's hostname makes no client name; pass --name")]
+    NoClientName,
     #[error("{path} is a directory")]
     IsDir { path: String },
     #[error("writing the output")]
@@ -203,19 +267,27 @@ pub enum Error {
     MountUnsupported,
 }
 
-/// The endpoint the command dials from, identified by the key in `cli`'s
-/// state directory — created there on first use.
-pub async fn endpoint(cli: &Cli) -> Result<Endpoint, Error> {
+/// The key in `cli`'s state directory, created there on first use.
+async fn secret_key(cli: &Cli) -> Result<SecretKey, Error> {
     let state_dir = cli
         .state_dir
         .clone()
         .or_else(|| dirs::state_dir().map(|dir| dir.join(STATE_DIR_NAME)))
         .or_else(|| dirs::data_local_dir().map(|dir| dir.join(STATE_DIR_NAME)))
         .ok_or(Error::NoStateDir)?;
-    let secret = key::load_or_create(&state_dir.join(SECRET_FILENAME)).await?;
+    Ok(key::load_or_create(&state_dir.join(SECRET_FILENAME)).await?)
+}
+
+/// The endpoint the command dials from, identified by the key in `cli`'s
+/// state directory — created there on first use.
+pub async fn endpoint(cli: &Cli) -> Result<Endpoint, Error> {
+    bind(cli.relay, secret_key(cli).await?).await
+}
+
+async fn bind(relay: Relay, secret: SecretKey) -> Result<Endpoint, Error> {
     Endpoint::builder(presets::Minimal)
         .ca_tls_config(CaTlsConfig::system())
-        .relay_mode(match cli.relay {
+        .relay_mode(match relay {
             Relay::None => RelayMode::Disabled,
             Relay::N0 => default_relay_mode(),
         })
@@ -234,42 +306,61 @@ pub async fn execute(
     out: &mut impl Write,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
-    let endpoint = endpoint(&cli).await?;
-    let done = match cli.command {
-        Command::Id => writeln!(out, "{}", endpoint.id().to_z32()).map_err(Error::Output),
-        Command::Ls(args) => ls(Session::new(endpoint.clone(), args.ticket), &args.path, out).await,
-        Command::Cat(args) => {
-            cat(Session::new(endpoint.clone(), args.ticket), &args.path, out).await
+    // Only an op binds an endpoint: one bound under the key of a client
+    // already running takes its traffic.
+    let secret = secret_key(&cli).await?;
+    let lotus_state_dir = cli.lotus_state_dir;
+    let ledger = || Ledger::in_state_dir(lotus_state_dir.clone());
+    let op = match cli.command {
+        Command::Id => {
+            return writeln!(out, "{}", secret.public().to_z32()).map_err(Error::Output);
         }
-        Command::Put(args) => {
-            put(
-                Session::new(endpoint.clone(), args.ticket),
-                &args.path,
-                Origin::new(args.file),
-                stdin,
-            )
-            .await
+        Command::Enroll(args) => return enroll(&ledger()?, secret.public(), args, out).await,
+        Command::Ticket(args) => {
+            let ticket = ledger()?.ticket(&args.volume).await?;
+            return writeln!(out, "{}", ticket.encode().map_err(Error::Ticket)?)
+                .map_err(Error::Output);
         }
-        Command::Mkdir(args) => {
-            mkdir(
-                Session::new(endpoint.clone(), args.ticket),
-                &args.path,
-                args.parents,
-            )
-            .await
-        }
-        Command::Rm(args) => rm(Session::new(endpoint.clone(), args.ticket), &args.path).await,
-        Command::Mount(args) => {
-            mount(
-                Session::new(endpoint.clone(), args.ticket),
-                args.mountpoint,
-                shutdown,
-            )
-            .await
-        }
+        Command::Op(op) => op,
     };
+
+    let endpoint = bind(cli.relay, secret).await?;
+    let session = |volume: Volume| volume.session(endpoint.clone(), ledger);
+    let done = async {
+        match op {
+            Op::Ls(args) => ls(session(args.volume)?, &args.path, out).await,
+            Op::Cat(args) => cat(session(args.volume)?, &args.path, out).await,
+            Op::Put(args) => {
+                put(
+                    session(args.volume)?,
+                    &args.path,
+                    Origin::new(args.file),
+                    stdin,
+                )
+                .await
+            }
+            Op::Mkdir(args) => mkdir(session(args.volume)?, &args.path, args.parents).await,
+            Op::Rm(args) => rm(session(args.volume)?, &args.path).await,
+            Op::Mount(args) => mount(session(args.volume)?, args.mountpoint, shutdown).await,
+        }
+    }
+    .await;
     endpoint.close().await;
     done
+}
+
+async fn enroll(
+    ledger: &Ledger,
+    id: iroh::EndpointId,
+    args: EnrollArgs,
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    let name = args
+        .name
+        .or_else(|| ClientName::of_host(""))
+        .ok_or(Error::NoClientName)?;
+    let enrolled = ledger.enroll(&args.volume, id, &name, args.mode).await?;
+    writeln!(out, "{}: {enrolled}", args.volume).map_err(Error::Output)
 }
 
 /// One line of a listing: kind and permissions, size, name.
@@ -525,10 +616,10 @@ async fn mount(
     mountpoint: PathBuf,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
-    // Dialled before mounting, so a ticket that leads nowhere, or a filer
+    // Dialled before mounting, so a volume that leads nowhere, or a filer
     // that does not permit this client, fails here and not on first use.
     let mode = session.connect().await?;
-    let volume = session.ticket().volume.clone();
+    let volume = session.volume().clone();
     let mounted = crate::fuse::mount(
         tokio::runtime::Handle::current(),
         std::sync::Arc::new(session),

@@ -10,6 +10,7 @@
 
 use std::{io, time::Duration};
 
+use filer_proto::VolumeName;
 use filer_proto::{
     ALPN, Close, FrameError, Hello, Mode, Welcome,
     fs::{
@@ -28,7 +29,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::Ticket;
+use crate::{Locate, LocateError};
 
 /// How long the filer gets to say why it hung up, once it has.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -36,6 +37,8 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// Why an operation did not come back with what was asked for.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("finding the filer")]
+    Locate(#[source] LocateError),
     #[error("connecting to the filer")]
     Connect(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The filer hung up on the connection, for the reason it gave.
@@ -86,26 +89,29 @@ struct Cut {
 #[derive(Debug)]
 pub struct Session {
     endpoint: Endpoint,
-    ticket: Ticket,
+    volume: VolumeName,
+    locate: Box<dyn Locate>,
     /// The connection in use and the mode it was welcomed at; `None`
     /// until first needed and after it is lost.
     link: Mutex<Option<(Connection, Mode)>>,
 }
 
 impl Session {
-    /// A session for `ticket`'s volume, dialling from `endpoint`. Nothing
-    /// is dialled until it is needed; see [`connect`](Self::connect).
-    pub fn new(endpoint: Endpoint, ticket: Ticket) -> Self {
+    /// A session for `volume`, dialling from `endpoint` wherever `locate`
+    /// says its filer is. Nothing is dialled until it is needed; see
+    /// [`connect`](Self::connect).
+    pub fn new(endpoint: Endpoint, volume: VolumeName, locate: impl Locate + 'static) -> Self {
         Self {
             endpoint,
-            ticket,
+            volume,
+            locate: Box::new(locate),
             link: Mutex::new(None),
         }
     }
 
-    /// The ticket the session is for.
-    pub fn ticket(&self) -> &Ticket {
-        &self.ticket
+    /// The volume the session is for.
+    pub fn volume(&self) -> &VolumeName {
+        &self.volume
     }
 
     /// Makes sure there is a connection, and says what the filer permits
@@ -123,25 +129,30 @@ impl Session {
         {
             return Ok((conn.clone(), *mode));
         }
+        let filer = self
+            .locate
+            .locate(&self.volume)
+            .await
+            .map_err(Error::Locate)?;
         let conn = self
             .endpoint
-            .connect(self.ticket.filer.clone(), ALPN)
+            .connect(filer, ALPN)
             .await
             .map_err(|e| Error::Connect(Box::new(e)))?;
-        let mode = Self::greet(&conn, &self.ticket).await?;
-        tracing::debug!(volume = %self.ticket.volume, %mode, "connected to the filer");
+        let mode = Self::greet(&conn, &self.volume).await?;
+        tracing::debug!(volume = %self.volume, %mode, "connected to the filer");
         *link = Some((conn.clone(), mode));
         Ok((conn, mode))
     }
 
     /// Names the volume and reads the filer's welcome.
-    async fn greet(conn: &Connection, ticket: &Ticket) -> Result<Mode, Error> {
+    async fn greet(conn: &Connection, volume: &VolumeName) -> Result<Mode, Error> {
         let greeted = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(lost)?;
             write_frame(
                 &mut send,
                 &Hello {
-                    volume: ticket.volume.clone(),
+                    volume: volume.clone(),
                 },
             )
             .await

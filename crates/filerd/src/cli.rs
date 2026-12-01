@@ -13,13 +13,11 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use filer_client::{Ticket, TicketError, key};
+use filer_client::key;
+use filer_ledger::Ledger;
 use filer_proto::VolumeName;
 
-use crate::{
-    Backing, DEFAULT_SETTLE, Filer,
-    ledger::{self, Claim, Entry},
-};
+use crate::{Backing, DEFAULT_SETTLE, Filer};
 use iroh::{
     Endpoint, RelayMode,
     endpoint::{default_relay_mode, presets},
@@ -57,7 +55,11 @@ enum Command {
         Read from the ledger, so it works on any node of the cluster once a \
         filer has claimed the volume. The ticket says where the filer is and \
         nothing more: a client is admitted by its endpoint id (`lotusfs id`), \
-        which must be listed under the volume's `allowed_clients`.")]
+        which must be listed under the volume's `allowed_clients`.\n\n\
+        A client on a node of the cluster needs no ticket: given the volume's \
+        name, it finds the filer in the ledger, and follows it when it moves. \
+        A ticket is for a client with no lotusd beside it, and names the \
+        filer where it is now.")]
     Ticket(TicketArgs),
 }
 
@@ -167,16 +169,10 @@ pub enum Error {
     Bind(#[source] iroh::endpoint::BindError),
     #[error("writing the output")]
     Output(#[source] io::Error),
-    #[error("reading the ledger")]
-    Ledger(#[source] lotus_sdk::Error),
-    #[error("the ledger does not list a volume called {volume}")]
-    NotListed { volume: VolumeName },
-    #[error("no filer has claimed {volume} yet")]
-    Unclaimed { volume: VolumeName },
-    #[error("the endpoint the ledger names for {volume} does not read: {why}")]
-    UnreadableClaim { volume: VolumeName, why: String },
     #[error(transparent)]
-    Ticket(#[from] TicketError),
+    Ledger(#[from] filer_ledger::Error),
+    #[error("encoding the ticket")]
+    Ticket(#[source] filer_client::TicketError),
 }
 
 /// Carries out the command `cli` asks for, printing what it prints to
@@ -200,19 +196,8 @@ pub async fn execute(
 
 /// Prints the ticket for a volume as the ledger lists it.
 async fn ticket(client: Client, args: TicketArgs, out: &mut impl Write) -> Result<(), Error> {
-    let volume = args.volume;
-    let namespace = client
-        .read(ledger::namespace(), None)
-        .await
-        .map_err(Error::Ledger)?
-        .value;
-    let filer = match Entry::find(namespace.as_ref(), &volume).map(|entry| entry.claim) {
-        None => return Err(Error::NotListed { volume }),
-        Some(Claim::Unclaimed) => return Err(Error::Unclaimed { volume }),
-        Some(Claim::Unreadable(why)) => return Err(Error::UnreadableClaim { volume, why }),
-        Some(Claim::Endpoint(filer)) => filer,
-    };
-    writeln!(out, "{}", Ticket { volume, filer }.encode()?).map_err(Error::Output)
+    let ticket = Ledger::new(client).ticket(&args.volume).await?;
+    writeln!(out, "{}", ticket.encode().map_err(Error::Ticket)?).map_err(Error::Output)
 }
 
 /// Serves the volumes given until `shutdown` resolves.

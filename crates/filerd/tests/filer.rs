@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use filer_client::{Session, Ticket};
+use filer_client::Session;
 use filer_proto::{
     Close, Hello, Mode, VolumeName, Welcome,
     fs::{Create, Errno, Lookup, Name, NodeId, Read, Reply, Request, Write},
@@ -587,13 +587,7 @@ async fn operations_run_side_by_side_on_one_connection() {
 
 /// A session from `from` for `scratch` on the filer at `to`.
 fn session(from: &Endpoint, to: EndpointId) -> Session {
-    Session::new(
-        from.clone(),
-        Ticket {
-            volume: scratch(),
-            filer: EndpointAddr::new(to),
-        },
-    )
+    Session::new(from.clone(), scratch(), EndpointAddr::new(to))
 }
 
 #[tokio::test]

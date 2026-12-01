@@ -17,10 +17,11 @@ use clap::Parser;
 use filer_client::{
     Session, Ticket,
     proto::{
-        Close,
+        Close, VolumeName,
         fs::{Create, Errno, Kind, Lookup, MAX_IO_LEN, Mkdir, Request, Unlink},
     },
 };
+use filer_ledger::Ledger;
 use lotus_sdk::{Client, NamespaceKey, Value};
 use lotusd::{Core, IfInitialized, Server, ServerHandle};
 use lotusfs::fuse::Volume;
@@ -73,12 +74,7 @@ impl World {
             .unwrap();
         let listener = UnixListener::bind(lotus_sdk::socket_in(lotus_state.path())).unwrap();
         let (handle, join) = Server::new(core, listener).unwrap().run().await;
-        // Whatever port the OS hands out now is free in a moment too.
-        let port = UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_port();
         Self {
             ledger: Client::in_state_dir(lotus_state.path()),
             lotus_state,
@@ -110,6 +106,8 @@ impl World {
                 "lotusfs",
                 "--state-dir",
                 self.client_state.path().to_str().unwrap(),
+                "--lotus-state-dir",
+                self.lotus_state.path().to_str().unwrap(),
                 "--relay",
                 "none",
             ]
@@ -151,7 +149,13 @@ impl World {
 
     /// Starts `filerd run` serving the volume as `scratch`.
     fn start_filer(&self) -> Filer {
-        let bind = format!("127.0.0.1:{}", self.port);
+        self.start_filer_on(self.port)
+    }
+
+    /// Starts `filerd run` serving the volume as `scratch`, bound to
+    /// `port` on loopback.
+    fn start_filer_on(&self, port: u16) -> Filer {
+        let bind = format!("127.0.0.1:{port}");
         let cli = self.filerd_cli(&[
             "run",
             "--volume",
@@ -249,6 +253,26 @@ async fn eventually<T>(mut step: impl AsyncFnMut() -> Option<T>) -> T {
         assert!(started.elapsed() < GRACE, "gave up waiting");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// A free loopback UDP port: whatever the OS hands out now is free in a
+/// moment too.
+fn free_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn scratch() -> VolumeName {
+    VolumeName::try_new("scratch").unwrap()
+}
+
+/// A session for the volume `ticket` names, at the address it names.
+fn ticket_session(endpoint: &iroh::Endpoint, ticket: &str) -> Session {
+    let ticket: Ticket = ticket.parse().unwrap();
+    Session::new(endpoint.clone(), ticket.volume, ticket.filer)
 }
 
 fn name(text: &str) -> filer_client::proto::fs::Name {
@@ -540,7 +564,9 @@ async fn a_ticket_for_a_volume_nobody_serves_is_refused() {
 
     assert!(matches!(
         world.filerd(&["ticket", "scratch"]).await,
-        Err(filerd::cli::Error::NotListed { .. })
+        Err(filerd::cli::Error::Ledger(
+            filer_ledger::Error::NotListed { .. }
+        ))
     ));
 }
 
@@ -559,7 +585,7 @@ async fn the_fuse_layer_works_a_volume_through_a_filer_restart() {
     let endpoint = lotusfs::cli::endpoint(&world.lotusfs_cli(&["id"]))
         .await
         .unwrap();
-    let session = Arc::new(Session::new(endpoint.clone(), ticket.parse().unwrap()));
+    let session = Arc::new(ticket_session(&endpoint, &ticket));
     let volume = Volume::new(session, (1000, 1000));
     let mkdir = |parent, name| {
         Request::Mkdir(Mkdir {
@@ -684,10 +710,7 @@ async fn narrowing_a_client_in_the_ledger_stops_its_writes() {
     let endpoint = lotusfs::cli::endpoint(&world.lotusfs_cli(&["id"]))
         .await
         .unwrap();
-    let volume = Volume::new(
-        Arc::new(Session::new(endpoint.clone(), ticket.parse().unwrap())),
-        (1000, 1000),
-    );
+    let volume = Volume::new(Arc::new(ticket_session(&endpoint, &ticket)), (1000, 1000));
     let lookup = |parent, name| Request::Lookup(Lookup { parent, name });
     let seed = volume.entry(ROOT, name("seed.txt"), lookup).await.unwrap();
     volume
@@ -713,6 +736,132 @@ async fn narrowing_a_client_in_the_ledger_stops_its_writes() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), fuser::Errno::EROFS.code());
+
+    filer.stop().await;
+    endpoint.close().await;
+}
+
+/// Beside a lotusd, a client lists itself as allowed and names the volume
+/// with no ticket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_beside_lotusd_enrolls_itself_and_names_the_volume() {
+    let world = World::new().await;
+    std::fs::write(world.volume.path().join("seed.txt"), b"from the filer\n").unwrap();
+
+    // No filer has listed the volume yet.
+    assert!(matches!(
+        world.lotusfs(&["enroll", "scratch"]).await,
+        Err(lotusfs::cli::Error::Ledger(
+            filer_ledger::Error::NotListed { .. }
+        ))
+    ));
+    assert!(matches!(
+        world.lotusfs(&["ls", "scratch"]).await,
+        Err(lotusfs::cli::Error::Filer(filer_client::Error::Locate(_)))
+    ));
+
+    let filer = world.start_filer();
+    let ticket = world.ticket().await;
+    assert_eq!(
+        world.lotusfs(&["ticket", "scratch"]).await.unwrap().trim(),
+        ticket
+    );
+
+    assert_eq!(
+        world
+            .lotusfs(&["enroll", "scratch", "--name", "laptop"])
+            .await
+            .unwrap(),
+        "scratch: allowed as laptop (read-only)\n"
+    );
+    assert_eq!(
+        world.admitted(&["cat", "scratch", "seed.txt"]).await,
+        "from the filer\n"
+    );
+
+    // Enrolled again, it keeps its name; at another mode, it has it there.
+    assert_eq!(
+        world.lotusfs(&["enroll", "scratch"]).await.unwrap(),
+        "scratch: already allowed as laptop (read-only)\n"
+    );
+    assert_eq!(
+        world
+            .lotusfs(&["enroll", "scratch", "--mode", "rw"])
+            .await
+            .unwrap(),
+        "scratch: now read-write as laptop\n"
+    );
+    eventually(async || {
+        world
+            .lotusfs_fed(&["put", "scratch", "new.txt"], b"written")
+            .await
+            .ok()
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(world.volume.path().join("new.txt")).unwrap(),
+        b"written"
+    );
+
+    // A name another client is listed under is not taken over.
+    let other = iroh::SecretKey::from_bytes(&[9; 32]).public();
+    world
+        .ledger
+        .set(
+            filer_ledger::namespace(),
+            filer_ledger::entry_path(&scratch(), [filer_ledger::ALLOWED_CLIENTS, "laptop"]),
+            filer_ledger::client(other, filer_client::proto::Mode::ReadOnly),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        world
+            .lotusfs(&["enroll", "scratch", "--name", "laptop"])
+            .await,
+        Err(lotusfs::cli::Error::Ledger(
+            filer_ledger::Error::NameTaken { .. }
+        ))
+    ));
+
+    filer.stop().await;
+}
+
+/// Named, a volume is looked up in the ledger on every dial, so a session
+/// follows its filer to a new address without being made again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_volume_follows_its_filer_to_a_new_address() {
+    let world = World::new().await;
+    std::fs::write(world.volume.path().join("seed.txt"), b"seed").unwrap();
+    let filer = world.start_filer();
+    world.ticket().await;
+    world.lotusfs(&["enroll", "scratch"]).await.unwrap();
+    world.admitted(&["ls", "scratch"]).await;
+
+    let endpoint = lotusfs::cli::endpoint(&world.lotusfs_cli(&["id"]))
+        .await
+        .unwrap();
+    let ledger = Ledger::new(world.ledger.clone());
+    let session = Session::new(endpoint.clone(), scratch(), ledger.clone());
+    session.walk("seed.txt").await.unwrap();
+
+    // The filer comes back elsewhere, and says so in the ledger.
+    filer.stop().await;
+    let moved = free_port();
+    let filer = world.start_filer_on(moved);
+    eventually(async || {
+        ledger
+            .filer(&scratch())
+            .await
+            .ok()
+            .filter(|addr| addr.ip_addrs().any(|ip| ip.port() == moved))
+    })
+    .await;
+
+    let found = timeout(GRACE, session.walk("seed.txt"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.size, 4);
 
     filer.stop().await;
     endpoint.close().await;

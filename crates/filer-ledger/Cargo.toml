@@ -1,0 +1,19 @@
+[package]
+name = "filer-ledger"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iroh.workspace = true
+nutype.workspace = true
+rustix = { workspace = true, features = ["system"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+# Our crates
+filer-client.workspace = true
+filer-proto.workspace = true
+lotus-sdk.workspace = true

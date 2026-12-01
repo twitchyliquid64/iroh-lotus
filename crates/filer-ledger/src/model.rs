@@ -5,7 +5,7 @@
 //! ```text
 //! filers.<volume>:
 //!   endpoint:        { endpoint_id, addrs: [{ type, addr }] }   # the filer serving it
-//!   allowed_clients: { <name>: { endpoint_id, mode: ro | rw } } # an operator's
+//!   allowed_clients: { <name>: { endpoint_id, mode: ro | rw } } # an operator's, or an enrolled client's
 //! ```
 //!
 //! `endpoint` is an iroh address exactly as `_lotus_nodes` spells one.
@@ -26,8 +26,12 @@ pub const ENDPOINT: &str = "endpoint";
 /// The field of an entry naming who may connect.
 pub const ALLOWED_CLIENTS: &str = "allowed_clients";
 
-const ENDPOINT_ID: &str = "endpoint_id";
-const MODE: &str = "mode";
+/// The field of an allowed client naming its endpoint.
+pub const ENDPOINT_ID: &str = "endpoint_id";
+
+/// The field of an allowed client saying what it may do.
+pub const MODE: &str = "mode";
+
 const READ_ONLY: &str = "ro";
 const READ_WRITE: &str = "rw";
 
@@ -121,7 +125,33 @@ impl AllowList {
     }
 }
 
-fn parse_client(client: &Value) -> Option<(EndpointId, Mode)> {
+/// An allowed client's entry, as the ledger spells one.
+pub fn client(id: EndpointId, mode: Mode) -> Value {
+    Value::from_iter([(ENDPOINT_ID, id.to_z32()), (MODE, mode_value(mode))])
+}
+
+/// A mode, as an allowed client's entry spells it.
+pub fn mode_value(mode: Mode) -> String {
+    match mode {
+        Mode::ReadOnly => READ_ONLY,
+        Mode::ReadWrite => READ_WRITE,
+    }
+    .to_owned()
+}
+
+/// Reads a mode as an allowed client's entry spells it: `ro` or `rw`.
+pub fn parse_mode(text: &str) -> Result<Mode, String> {
+    match text {
+        READ_ONLY => Ok(Mode::ReadOnly),
+        READ_WRITE => Ok(Mode::ReadWrite),
+        _ => Err(format!(
+            "`{text}` is not a mode: {READ_ONLY} or {READ_WRITE}"
+        )),
+    }
+}
+
+/// Reads one allowed client's entry; `None` when it does not read.
+pub fn parse_client(client: &Value) -> Option<(EndpointId, Mode)> {
     let Value::Map(fields) = client else {
         return None;
     };
@@ -130,8 +160,7 @@ fn parse_client(client: &Value) -> Option<(EndpointId, Mode)> {
         _ => return None,
     };
     let mode = match fields.get(MODE) {
-        Some(Value::String(mode)) if mode == READ_ONLY => Mode::ReadOnly,
-        Some(Value::String(mode)) if mode == READ_WRITE => Mode::ReadWrite,
+        Some(Value::String(mode)) => parse_mode(mode).ok()?,
         _ => return None,
     };
     Some((id, mode))

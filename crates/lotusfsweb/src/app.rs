@@ -18,7 +18,7 @@ use axum::{
     routing::get,
 };
 use filer_client::{
-    Session, Ticket,
+    Session,
     proto::{
         Mode, VolumeName,
         fs::{
@@ -59,9 +59,9 @@ const PREVIEW_MAX: u64 = 64 * 1024;
 /// the usual umask.
 const DIR_MODE: u32 = 0o755;
 
-/// Two tickets handed to one server name the same volume.
+/// Two sessions handed to one server are for the same volume.
 #[derive(Debug, thiserror::Error)]
-#[error("two tickets name the volume `{0}`; a volume is served from one filer")]
+#[error("the volume `{0}` is given twice; a volume is served from one filer")]
 pub struct DuplicateVolume(VolumeName);
 
 #[derive(Debug, Clone)]
@@ -71,19 +71,18 @@ struct App {
     volumes: Arc<BTreeMap<VolumeName, Arc<Session>>>,
 }
 
-/// The whole server: the volumes `tickets` name, each reached from
-/// `endpoint`. Nothing is dialled until a volume is first browsed.
+/// The whole server: a volume per session, each reached from `endpoint`.
+/// Nothing is dialled until a volume is first browsed.
 pub fn router(
-    endpoint: Endpoint,
-    tickets: impl IntoIterator<Item = Ticket>,
+    endpoint: &Endpoint,
+    sessions: impl IntoIterator<Item = Session>,
 ) -> Result<Router, DuplicateVolume> {
     let id: Arc<str> = endpoint.id().to_z32().into();
-    let volumes = tickets
+    let volumes = sessions
         .into_iter()
-        .try_fold(BTreeMap::new(), |mut volumes, ticket| {
-            let volume = ticket.volume.clone();
-            let session = Arc::new(Session::new(endpoint.clone(), ticket));
-            match volumes.insert(volume.clone(), session) {
+        .try_fold(BTreeMap::new(), |mut volumes, session| {
+            let volume = session.volume().clone();
+            match volumes.insert(volume.clone(), Arc::new(session)) {
                 None => Ok(volumes),
                 Some(_) => Err(DuplicateVolume(volume)),
             }

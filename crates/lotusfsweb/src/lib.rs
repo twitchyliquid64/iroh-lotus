@@ -3,9 +3,10 @@
 //!
 //! The server is a filer client like any other — one endpoint, admitted
 //! by its id — holding a [`Session`](filer_client::Session) per volume it
-//! was given a ticket for. No ledger and no daemon: whoever reaches the
-//! page reads and writes the volumes as this one client, so it listens on
-//! loopback unless told otherwise.
+//! was given: by name, for the filer the local lotusd's ledger lists, or
+//! by ticket, with no lotusd at all. Whoever reaches the page reads and
+//! writes the volumes as this one client, so it listens on loopback unless
+//! told otherwise.
 //!
 //! The pages are plain HTML over htmx, laid out as `lotusweb`'s are: a
 //! sidebar of volumes beside a main pane walked like a file browser.

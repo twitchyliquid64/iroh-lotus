@@ -15,7 +15,7 @@ each release tarball under `docs/systemd/`:
 | `filerd.sysusers.conf` | `/usr/lib/sysusers.d/filerd.conf` | The `lotus-filer` system user, and its membership of the `lotus` group. |
 | `filerd.default` | `/etc/default/filerd` | Its environment: the volumes to serve (required), relay, bind addresses, log level. |
 | `lotusfsweb.service` | `/etc/systemd/system/` | The file browser, `lotusfsweb serve`, on loopback, as a throwaway user. Optional, and needs no `lotusd` on the host. |
-| `lotusfsweb.default` | `/etc/default/lotusfsweb` | Its environment: the tickets of the volumes to show (required), listen address, relay, log level. |
+| `lotusfsweb.default` | `/etc/default/lotusfsweb` | Its environment: the volumes to show, by name or ticket (required), listen address, relay, log level. |
 
 The daemon runs as the `lotus` user, and the state directory `/var/lib/lotus` is
 `lotus:lotus` `0750`, so no operator account can write it directly. That is deliberate:
@@ -215,28 +215,43 @@ The filer claims each volume in the ledger as it starts. From then on, on any no
 
 ```sh
 lotusctl get filers                 # the volume, and the filer's endpoint under it
-filerd ticket default               # the lotusfs1… word a client mounts with
 ```
 
-A ticket only says where the filer is. A client is admitted by its endpoint id, which the
-client prints with `lotusfs id` and an operator lists under the volume, with what it may do:
+A client is admitted by its endpoint id, listed under the volume with what it may do.
+On a node of the cluster, a client lists itself, through the lotusd beside it, and then
+names the volume; it finds the filer in the ledger on every connection, so it follows one
+that moves:
 
 ```sh
+lotusfs enroll default --mode rw          # under this host's name; --name to choose one
+lotusfs mount default /mnt/default        # Linux; needs fusermount3 (the fuse3 package)
+lotusfs ls default /                      # anywhere
+lotusfs put default /notes.txt < notes.txt
+lotusfs put default /docs/ report.pdf     # into docs/, as report.pdf
+lotusfs mkdir -p default /docs/2026/q4
+lotusfs rm default /notes.txt
+```
+
+`lotusfs` reads the ledger as the user running it, so that user must reach the control
+socket (the `lotus` group, for the system's daemon). `mode` is `ro` (the default) or
+`rw`. The change takes effect at once: a client removed, or cut back to `ro`, is hung up
+on mid-connection.
+
+A client with no lotusd beside it is given a ticket in place of the name, and its id is
+listed by an operator. On a node:
+
+```sh
+lotusfs ticket default                    # the lotusfs1… word; `filerd ticket` prints it too
 lotusctl set filers default.allowed_clients \
-  '{"toms-laptop": {"endpoint_id": "<what lotusfs id printed>", "mode": "rw"}}'
+  '{"toms-laptop": {"endpoint_id": "<what lotusfs id printed on the client>", "mode": "rw"}}'
 ```
 
-`mode` is `ro` or `rw`. The change takes effect at once: a client removed, or cut back to
-`ro`, is hung up on mid-connection. On the client, which needs no lotus at all:
+That writes the whole map, so name the clients already in it too (`lotusctl get filers`
+shows them).
 
-```sh
-lotusfs mount lotusfs1… /mnt/default      # Linux; needs fusermount3 (the fuse3 package)
-lotusfs ls lotusfs1… /                    # anywhere
-lotusfs put lotusfs1… /notes.txt < notes.txt
-lotusfs put lotusfs1… /docs/ report.pdf   # into docs/, as report.pdf
-lotusfs mkdir -p lotusfs1… /docs/2026/q4
-lotusfs rm lotusfs1… /notes.txt
-```
+and on the client, `lotusfs ls lotusfs1… /` and so on. A ticket names the filer where it
+was when the ticket was printed: if the filer moves to another address, or another filer
+takes the volume over, print a new one.
 
 The same volume can be browsed from a web page: see
 [Browse files with `lotusfsweb`](#7-browse-files-with-lotusfsweb).
@@ -256,9 +271,9 @@ Worth knowing about the unit:
 ## 7. Browse files with `lotusfsweb`
 
 `lotusfsweb` is `lotusfs` as a web page: a filer client with a key of its own, showing
-every volume it is given a ticket for. It talks to filers over iroh and to nothing else,
-so it runs as well on a host that is no node of the cluster — install the binary, the
-unit and its environment file, and nothing from the steps above:
+every volume it is given, by name or by ticket. Given tickets it talks to filers over iroh
+and to nothing else, so it runs as well on a host that is no node of the cluster —
+install the binary, the unit and its environment file, and nothing from the steps above:
 
 ```sh
 sudo install lotusfsweb /usr/local/bin
@@ -267,12 +282,25 @@ sudo install -m 0644 docs/systemd/lotusfsweb.default /etc/default/lotusfsweb
 sudo systemctl daemon-reload
 ```
 
-Say which volumes to show in `/etc/default/lotusfsweb`, with the ticket
-`filerd ticket NAME` prints on any node, then start it:
+Say which volumes to show in `/etc/default/lotusfsweb`. On a node of the cluster, name
+them, and let the unit reach the control socket with a drop-in
+(`sudo systemctl edit lotusfsweb`); it is not in the unit itself because the `lotus`
+group exists only where lotusd is installed:
+
+```ini
+[Service]
+SupplementaryGroups=lotus
+Environment=LOTUS_STATE_DIR=/var/lib/lotus
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+```
 
 ```sh
-LOTUS_FSWEB_TICKETS=lotusfs1…,lotusfs1…
+LOTUS_FSWEB_VOLUMES=default,media
 ```
+
+Anywhere else, give the tickets `lotusfs ticket NAME` prints on a node instead
+(`LOTUS_FSWEB_VOLUMES=lotusfs1…,lotusfs1…`). The variable was once `LOTUS_FSWEB_TICKETS`,
+which is still read when `LOTUS_FSWEB_VOLUMES` is unset. Then start it:
 
 ```sh
 sudo systemctl enable --now lotusfsweb
@@ -280,15 +308,22 @@ journalctl -u lotusfsweb -n 5       # "serving http://127.0.0.1:8081 … id=<end
 ```
 
 A filer admits it by that endpoint id, which the journal line and the page's home both
-show. Until an operator lists it, the volume's page is a 403 that says so. On a node:
+show. Until it is listed, the volume's page is a 403 that says so. On a node, with the
+drop-in above, it lists itself under this host's name followed by `-web`:
+
+```sh
+sudo env LOTUS_FSWEB_STATE_DIR=/var/lib/lotusfsweb LOTUS_STATE_DIR=/var/lib/lotus \
+  lotusfsweb enroll default --mode rw
+```
+
+Elsewhere, an operator lists it on a node, writing the whole map as above:
 
 ```sh
 lotusctl set filers default.allowed_clients \
-  '{"web": {"endpoint_id": "<the id it logged>", "mode": "rw"}}'
+  '{"web": {"endpoint_id": "<the id it logged>", "mode": "rw"}, …}'
 ```
 
-That writes the whole map, so name the clients already in it too (`lotusctl get filers`
-shows them). `mode: ro` makes the page read-only. Everyone who reaches the page reads and writes the
+`mode: ro` makes the page read-only. Everyone who reaches the page reads and writes the
 volumes as this one client, so the default listen address is loopback and
 `/etc/default/lotusfsweb` is where to widen it. Do that only behind a proxy that
 authenticates, pointed at `127.0.0.1:8081`, with its upload size limit lifted
@@ -296,7 +331,7 @@ authenticates, pointed at `127.0.0.1:8081`, with its upload size limit lifted
 stream through.
 
 The key in `/var/lib/lotusfsweb` is its identity: lose it and the server comes back
-under another id, to be listed again. With no ticket set the unit exits with a usage
+under another id, to be listed again. With no volume set the unit exits with a usage
 error and stays down rather than restarting.
 
 ## Recovery

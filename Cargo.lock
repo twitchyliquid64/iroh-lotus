@@ -1040,6 +1040,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "filer-ledger"
+version = "0.0.1"
+dependencies = [
+ "filer-client",
+ "filer-proto",
+ "iroh",
+ "lotus-sdk",
+ "nutype",
+ "rustix",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "filer-proto"
 version = "0.0.1"
 dependencies = [
@@ -1061,6 +1075,7 @@ dependencies = [
  "clap",
  "dirs",
  "filer-client",
+ "filer-ledger",
  "filer-proto",
  "iroh",
  "lotus-sdk",
@@ -2184,6 +2199,7 @@ dependencies = [
  "clap",
  "dirs",
  "filer-client",
+ "filer-ledger",
  "filer-proto",
  "filerd",
  "fuser",
@@ -2208,6 +2224,7 @@ dependencies = [
  "clap",
  "dirs",
  "filer-client",
+ "filer-ledger",
  "filerd",
  "iroh",
  "lotus-sdk",

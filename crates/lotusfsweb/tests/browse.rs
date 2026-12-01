@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderMap, Request, StatusCode, header},
 };
 use clap::Parser;
-use filer_client::{Ticket, proto::fs::MAX_IO_LEN};
+use filer_client::{Session, Ticket, proto::fs::MAX_IO_LEN};
 use iroh::Endpoint;
 use lotus_sdk::{Client, NamespaceKey, Value};
 use lotusd::{Core, IfInitialized, Server, ServerHandle};
@@ -146,7 +146,11 @@ impl World {
         let endpoint = lotusfsweb::cli::endpoint(&cli).await.unwrap();
 
         Self {
-            router: lotusfsweb::router(endpoint.clone(), [ticket]).unwrap(),
+            router: lotusfsweb::router(
+                &endpoint,
+                [Session::new(endpoint.clone(), ticket.volume, ticket.filer)],
+            )
+            .unwrap(),
             ledger,
             volume,
             endpoint,

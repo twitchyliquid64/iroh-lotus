@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/filer-client",
+    "crates/filer-ledger",
     "crates/filer-proto",
     "crates/filerd",
     "crates/lotus-sdk",
@@ -66,6 +67,8 @@ percent-encoding = "2.3"
 nutype = { version = "0.8", features = ["serde"] }
 rand = "0.10"
 # `bundled` pins the SQLite version instead of trusting whatever the host ships.
+# The hostname an enrolling client names itself by.
+rustix = "1.1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 # File contents as CBOR byte strings rather than arrays of integers.
@@ -84,6 +87,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Our crates
 filer-client = { path = "crates/filer-client" }
+filer-ledger = { path = "crates/filer-ledger" }
 filer-proto = { path = "crates/filer-proto" }
 filerd = { path = "crates/filerd" }
 lotus-sdk = { path = "crates/lotus-sdk" }

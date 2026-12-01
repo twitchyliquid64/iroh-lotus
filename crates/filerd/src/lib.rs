@@ -7,7 +7,8 @@
 //! entry in the `filers` namespace names the filer's endpoint and where it
 //! is reachable — and where an operator says who may connect
 //! ([`ledger`]). The filer reaches the ledger only through the local
-//! daemon's control socket; clients never touch it at all.
+//! daemon's control socket; a client reads it only to find the filer, and
+//! only where a lotusd runs beside it.
 //!
 //! Three tasks, sharing one reading of the ledger:
 //!
@@ -30,7 +31,7 @@ pub mod backing;
 pub use backing::Backing;
 
 pub mod cli;
-pub mod ledger;
+pub use filer_ledger as ledger;
 
 mod publish;
 pub use publish::{DEFAULT_SETTLE, Standing};

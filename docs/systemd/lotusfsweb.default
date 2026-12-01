@@ -1,10 +1,12 @@
 # Environment for lotusfsweb.service. Install to /etc/default/lotusfsweb.
 
-# The volumes to show, one ticket each, comma-separated. Required:
-# lotusfsweb does not start without at least one. A ticket is what
-# `filerd ticket NAME` prints on any node of the cluster; it says where the
-# filer is and carries no secret.
-#LOTUS_FSWEB_TICKETS=lotusfs1…
+# The volumes to show, comma-separated. Required: lotusfsweb does not start
+# without at least one. Each is a volume's name, found in the ledger of the
+# lotusd on this host (which needs the drop-in in docs/systemd.md), or a
+# ticket, which `lotusfs ticket NAME` prints on any node of the cluster and
+# which needs no lotusd here. A ticket says where the filer was when it was
+# printed and carries no secret.
+#LOTUS_FSWEB_VOLUMES=default,lotusfs1…
 
 # Where to serve. The default is loopback only; anything wider should sit
 # behind an authenticating proxy, since every page reads and writes the

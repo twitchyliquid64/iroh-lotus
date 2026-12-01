@@ -3,7 +3,10 @@
 //!
 //! It carries no secret. Holding one permits nothing: the filer admits a
 //! client by its endpoint id, which the ledger must list. A ticket only
-//! saves a client from needing the ledger to find the filer.
+//! saves a client from needing the ledger to find the filer, and is only
+//! as good as the address it was written with: a filer that moves, or a
+//! volume another filer takes over, leaves it behind. A client beside a
+//! lotusd finds the filer in the ledger instead, on every dial.
 //!
 //! As text it is [`PREFIX`] followed by the canonical CBOR of the body in
 //! unpadded base32, lower case — the shape of a lotus invite.

@@ -928,7 +928,7 @@ pub fn mount(
 
     let mut config = Config::default();
     config.mount_options.extend([
-        MountOption::FSName(format!("lotusfs:{}", session.ticket().volume)),
+        MountOption::FSName(format!("lotusfs:{}", session.volume())),
         MountOption::Subtype("lotusfs".to_owned()),
         // The kernel checks permission bits against the owner shown, as
         // it would on a local disk.

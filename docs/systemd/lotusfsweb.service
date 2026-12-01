@@ -3,7 +3,8 @@
 Description=iroh-lotus file browser
 Documentation=https://github.com/twitchyliquid64/iroh-lotus
 # A filer client and nothing else: it needs the network to reach its filers,
-# and no lotusd, so it runs as well on a host that is no node of the cluster.
+# and, given tickets, no lotusd, so it runs as well on a host that is no node
+# of the cluster. Volumes given by name need the drop-in in docs/systemd.md.
 After=network-online.target
 Wants=network-online.target
 
@@ -19,9 +20,9 @@ StateDirectoryMode=0700
 Environment=LOTUS_FSWEB_STATE_DIR=/var/lib/lotusfsweb
 Environment=LOTUS_FSWEB_LISTEN=127.0.0.1:8081
 Environment=RUST_LOG=info
-# Which volumes to show is LOTUS_FSWEB_TICKETS in this file. There is no
-# default: with none set, or one that is no ticket, lotusfsweb exits with a
-# usage error, which the unit does not restart from.
+# Which volumes to show is LOTUS_FSWEB_VOLUMES in this file. There is no
+# default: with none set, or one that is neither a name nor a ticket,
+# lotusfsweb exits with a usage error, which the unit does not restart from.
 EnvironmentFile=-/etc/default/lotusfsweb
 ExecStart=/usr/local/bin/lotusfsweb serve
 RestartPreventExitStatus=2
