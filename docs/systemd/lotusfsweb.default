@@ -1,0 +1,19 @@
+# Environment for lotusfsweb.service. Install to /etc/default/lotusfsweb.
+
+# The volumes to show, one ticket each, comma-separated. Required:
+# lotusfsweb does not start without at least one. A ticket is what
+# `filerd ticket NAME` prints on any node of the cluster; it says where the
+# filer is and carries no secret.
+#LOTUS_FSWEB_TICKETS=lotusfs1…
+
+# Where to serve. The default is loopback only; anything wider should sit
+# behind an authenticating proxy, since every page reads and writes the
+# volumes as this one client.
+#LOTUS_FSWEB_LISTEN=127.0.0.1:8081
+
+# Relay infrastructure: n0 (public relays, reached over outbound HTTPS) or
+# none (direct connections only).
+#LOTUS_FSWEB_RELAY=n0
+
+# Log filter, as tracing_subscriber's EnvFilter reads it.
+#RUST_LOG=info

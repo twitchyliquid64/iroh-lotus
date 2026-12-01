@@ -8,13 +8,13 @@
 //! carried it out. One that changes nothing is sent again; one that does
 //! is reported as failed, for the caller to decide about.
 
-use std::time::Duration;
+use std::{io, time::Duration};
 
 use filer_proto::{
     ALPN, Close, FrameError, Hello, Mode, Welcome,
     fs::{
-        Attr, ByteBuf, DirEntry, DirPage, Errno, Lookup, MAX_DIR_PAGE, Name, NodeId, ReadDir,
-        Reply, Request,
+        Attr, ByteBuf, DirEntry, DirPage, Errno, Lookup, MAX_DIR_PAGE, MAX_IO_LEN, Name, NodeId,
+        ReadDir, Reply, Request, Write,
     },
     read_frame, write_frame,
 };
@@ -22,7 +22,11 @@ use iroh::{
     Endpoint,
     endpoint::{Connection, ConnectionError},
 };
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::Mutex,
+    time::timeout,
+};
 
 use crate::Ticket;
 
@@ -59,6 +63,16 @@ impl Error {
             _ => None,
         }
     }
+}
+
+/// Why copying into a file of a volume stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum CopyError {
+    /// What was being copied could not be read.
+    #[error("reading what to write")]
+    Read(#[source] io::Error),
+    #[error(transparent)]
+    Filer(#[from] Error),
 }
 
 /// How an attempt at an operation failed short of an answer.
@@ -262,6 +276,36 @@ impl Session {
             if !more {
                 return Ok(entries);
             }
+        }
+    }
+
+    /// Writes everything `input` holds into the file `node` from its
+    /// start, a request at a time, and says how many bytes that was.
+    /// What the file held past them stays.
+    pub async fn write_all(
+        &self,
+        node: NodeId,
+        mut input: impl AsyncRead + Unpin,
+    ) -> Result<u64, CopyError> {
+        let mut offset = 0;
+        loop {
+            let mut chunk = Vec::new();
+            (&mut input)
+                .take(MAX_IO_LEN.into())
+                .read_to_end(&mut chunk)
+                .await
+                .map_err(CopyError::Read)?;
+            if chunk.is_empty() {
+                return Ok(offset);
+            }
+            let len = chunk.len() as u64;
+            self.done(Request::Write(Write {
+                node,
+                offset,
+                data: ByteBuf::from(chunk),
+            }))
+            .await?;
+            offset += len;
         }
     }
 

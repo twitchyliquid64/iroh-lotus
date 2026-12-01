@@ -14,6 +14,8 @@ each release tarball under `docs/systemd/`:
 | `filerd.service` | `/etc/systemd/system/` | The filer, `filerd run`, as the `lotus-filer` user. Optional. |
 | `filerd.sysusers.conf` | `/usr/lib/sysusers.d/filerd.conf` | The `lotus-filer` system user, and its membership of the `lotus` group. |
 | `filerd.default` | `/etc/default/filerd` | Its environment: the volumes to serve (required), relay, bind addresses, log level. |
+| `lotusfsweb.service` | `/etc/systemd/system/` | The file browser, `lotusfsweb serve`, on loopback, as a throwaway user. Optional, and needs no `lotusd` on the host. |
+| `lotusfsweb.default` | `/etc/default/lotusfsweb` | Its environment: the tickets of the volumes to show (required), listen address, relay, log level. |
 
 The daemon runs as the `lotus` user, and the state directory `/var/lib/lotus` is
 `lotus:lotus` `0750`, so no operator account can write it directly. That is deliberate:
@@ -25,7 +27,7 @@ or joining one, are done *through* systemd, which has the access.
 ```sh
 tar -xzf iroh-lotus-v*-linux-amd64.tar.gz
 cd iroh-lotus-v*-linux-amd64
-sudo install lotus{d,ctl,web,fs} filerd /usr/local/bin
+sudo install lotus{d,ctl,web,fs,fsweb} filerd /usr/local/bin
 sudo install -m 0644 docs/systemd/lotusd.service docs/systemd/lotusd-bootstrap.service /etc/systemd/system/
 sudo install -m 0644 docs/systemd/lotusd.sysusers.conf /usr/lib/sysusers.d/lotusd.conf
 sudo install -m 0644 docs/systemd/lotusd.default /etc/default/lotusd
@@ -236,6 +238,9 @@ lotusfs mkdir -p lotusfs1… /docs/2026/q4
 lotusfs rm lotusfs1… /notes.txt
 ```
 
+The same volume can be browsed from a web page: see
+[Browse files with `lotusfsweb`](#7-browse-files-with-lotusfsweb).
+
 Worth knowing about the unit:
 
 - **Its key is its identity.** `/var/lib/lotus-filer/filer-secret` is the endpoint the
@@ -247,6 +252,52 @@ Worth knowing about the unit:
 - **Clients connect directly where they can.** The endpoint binds an ephemeral UDP port
   by default and falls back to n0's relays; set `LOTUS_FILER_BIND` to a fixed port and
   open it for direct connections.
+
+## 7. Browse files with `lotusfsweb`
+
+`lotusfsweb` is `lotusfs` as a web page: a filer client with a key of its own, showing
+every volume it is given a ticket for. It talks to filers over iroh and to nothing else,
+so it runs as well on a host that is no node of the cluster — install the binary, the
+unit and its environment file, and nothing from the steps above:
+
+```sh
+sudo install lotusfsweb /usr/local/bin
+sudo install -m 0644 docs/systemd/lotusfsweb.service /etc/systemd/system/
+sudo install -m 0644 docs/systemd/lotusfsweb.default /etc/default/lotusfsweb
+sudo systemctl daemon-reload
+```
+
+Say which volumes to show in `/etc/default/lotusfsweb`, with the ticket
+`filerd ticket NAME` prints on any node, then start it:
+
+```sh
+LOTUS_FSWEB_TICKETS=lotusfs1…,lotusfs1…
+```
+
+```sh
+sudo systemctl enable --now lotusfsweb
+journalctl -u lotusfsweb -n 5       # "serving http://127.0.0.1:8081 … id=<endpoint id>"
+```
+
+A filer admits it by that endpoint id, which the journal line and the page's home both
+show. Until an operator lists it, the volume's page is a 403 that says so. On a node:
+
+```sh
+lotusctl set filers default.allowed_clients \
+  '{"web": {"endpoint_id": "<the id it logged>", "mode": "rw"}}'
+```
+
+That writes the whole map, so name the clients already in it too (`lotusctl get filers`
+shows them). `mode: ro` makes the page read-only. Everyone who reaches the page reads and writes the
+volumes as this one client, so the default listen address is loopback and
+`/etc/default/lotusfsweb` is where to widen it. Do that only behind a proxy that
+authenticates, pointed at `127.0.0.1:8081`, with its upload size limit lifted
+(`client_max_body_size 0` in nginx) and request buffering off if large files are to
+stream through.
+
+The key in `/var/lib/lotusfsweb` is its identity: lose it and the server comes back
+under another id, to be listed again. With no ticket set the unit exits with a usage
+error and stays down rather than restarting.
 
 ## Recovery
 

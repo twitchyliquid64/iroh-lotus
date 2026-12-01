@@ -1,0 +1,39 @@
+[package]
+name = "lotusfsweb"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# `multipart`: what a browser's file input submits.
+axum = { workspace = true, features = ["multipart"] }
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+iroh.workspace = true
+maud.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+# A download's body: the chunks as they are read from the filer.
+tokio-stream.workspace = true
+# `io`: an upload's body as the `AsyncRead` a session copies from.
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Our crates
+filer-client.workspace = true
+version.workspace = true
+
+# The tests drive the router against a real filer and a real daemon in-process.
+[dev-dependencies]
+filerd.workspace = true
+lotus-sdk.workspace = true
+lotusd.workspace = true
+tempfile.workspace = true
+tower.workspace = true

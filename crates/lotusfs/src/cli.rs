@@ -13,17 +13,17 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use filer_client::{Session, Ticket, key};
+use filer_client::{CopyError, Session, Ticket, key};
 use filer_proto::fs::{
-    self, Attr, ByteBuf, Create, Errno, Fsync, Kind, Lookup, MAX_IO_LEN, Mkdir, Name, NodeId, Read,
-    Request, SetAttr, Unlink,
+    Attr, Create, Errno, Fsync, Kind, Lookup, MAX_IO_LEN, Mkdir, Name, NodeId, Read, Request,
+    SetAttr, Unlink,
 };
 use iroh::{
     Endpoint, RelayMode,
     endpoint::{default_relay_mode, presets},
     tls::CaTlsConfig,
 };
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 
 /// The directory under the user's state directory the client keeps its key
 /// in by default.
@@ -417,53 +417,14 @@ async fn put(
             mtime: None,
         }))
         .await?;
-    write_all(&session, node, input)
-        .await
-        .map_err(|e| match e {
-            Copy::Read(source) => read_err(source),
-            Copy::Filer(e) => Error::Filer(e),
-        })?;
+    session.write_all(node, input).await.map_err(|e| match e {
+        CopyError::Read(source) => read_err(source),
+        CopyError::Filer(e) => Error::Filer(e),
+    })?;
     session
         .done(Request::Fsync(Fsync { node }))
         .await
         .map_err(Error::Filer)
-}
-
-/// How copying into a file of a volume failed.
-enum Copy {
-    Read(io::Error),
-    Filer(filer_client::Error),
-}
-
-/// Writes everything `input` holds into `node` from its start, a request
-/// at a time.
-async fn write_all(
-    session: &Session,
-    node: fs::NodeId,
-    mut input: impl AsyncRead + Unpin,
-) -> Result<(), Copy> {
-    let mut offset = 0;
-    loop {
-        let mut chunk = Vec::new();
-        (&mut input)
-            .take(MAX_IO_LEN.into())
-            .read_to_end(&mut chunk)
-            .await
-            .map_err(Copy::Read)?;
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        let len = chunk.len() as u64;
-        session
-            .done(Request::Write(fs::Write {
-                node,
-                offset,
-                data: ByteBuf::from(chunk),
-            }))
-            .await
-            .map_err(Copy::Filer)?;
-        offset += len;
-    }
 }
 
 /// The permissions a directory `mkdir` makes is given, as `mkdir` gives

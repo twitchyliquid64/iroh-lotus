@@ -1,0 +1,63 @@
+# iroh-lotus file browser. Install to /etc/systemd/system/lotusfsweb.service; see docs/systemd.md.
+[Unit]
+Description=iroh-lotus file browser
+Documentation=https://github.com/twitchyliquid64/iroh-lotus
+# A filer client and nothing else: it needs the network to reach its filers,
+# and no lotusd, so it runs as well on a host that is no node of the cluster.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+# A throwaway user: it needs nothing on the machine but its own key.
+DynamicUser=yes
+# /var/lib/lotusfsweb holds the endpoint key, which is the identity the
+# ledger admits. systemd keeps the directory across restarts, whatever uid
+# the throwaway user gets.
+StateDirectory=lotusfsweb
+StateDirectoryMode=0700
+Environment=LOTUS_FSWEB_STATE_DIR=/var/lib/lotusfsweb
+Environment=LOTUS_FSWEB_LISTEN=127.0.0.1:8081
+Environment=RUST_LOG=info
+# Which volumes to show is LOTUS_FSWEB_TICKETS in this file. There is no
+# default: with none set, or one that is no ticket, lotusfsweb exits with a
+# usage error, which the unit does not restart from.
+EnvironmentFile=-/etc/default/lotusfsweb
+ExecStart=/usr/local/bin/lotusfsweb serve
+RestartPreventExitStatus=2
+# lotusfsweb shuts down cleanly on SIGTERM and SIGINT alike, once the
+# transfers in flight are done — or cut off, when that takes too long.
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5s
+
+# Hardening. It needs its key, outbound UDP and HTTPS, netlink for iroh to
+# notice interfaces coming and going, and its listening TCP port. A port
+# below 1024 needs CapabilityBoundingSet= and AmbientCapabilities= both set
+# to CAP_NET_BIND_SERVICE, but the proxy in front should be what owns that
+# port (see docs/systemd.md).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

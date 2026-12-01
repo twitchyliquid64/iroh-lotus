@@ -67,7 +67,7 @@ jobs:
                   # than relying on that guess on either arch.
                   CC_x86_64_unknown_linux_musl: musl-gcc
                   CC_aarch64_unknown_linux_musl: musl-gcc
-              run: cargo build --release --locked --target ${{ matrix.target }} -p lotusd -p lotusctl -p lotusweb -p filerd -p lotusfs
+              run: cargo build --release --locked --target ${{ matrix.target }} -p lotusd -p lotusctl -p lotusweb -p filerd -p lotusfs -p lotusfsweb
 
             - name: Verify the binaries report the tag
               env:
@@ -75,7 +75,7 @@ jobs:
               run: |
                   set -euo pipefail
                   cd target/${{ matrix.target }}/release
-                  for bin in lotusd lotusctl lotusweb filerd lotusfs; do
+                  for bin in lotusd lotusctl lotusweb filerd lotusfs lotusfsweb; do
                       reported=$(./"$bin" -V | awk '{print $2}')
                       if [ "$reported" != "${TAG#v}" ]; then
                           echo "::error::$bin reports $reported, expected ${TAG#v}"
@@ -96,6 +96,7 @@ jobs:
                      target/${{ matrix.target }}/release/lotusweb \
                      target/${{ matrix.target }}/release/filerd \
                      target/${{ matrix.target }}/release/lotusfs \
+                     target/${{ matrix.target }}/release/lotusfsweb \
                      LICENSE README.md "dist/$name/"
                   # Same docs/ layout as the repo, so docs/systemd.md's install
                   # commands run as written from the unpacked directory.

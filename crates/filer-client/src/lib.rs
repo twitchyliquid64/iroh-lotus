@@ -8,7 +8,7 @@
 pub mod key;
 
 mod session;
-pub use session::{Error, Session};
+pub use session::{CopyError, Error, Session};
 
 mod ticket;
 pub use ticket::{Ticket, TicketError};

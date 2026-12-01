@@ -1,0 +1,203 @@
+//! Files arriving from a browser's form, written into a directory.
+//!
+//! A file is written under a name of its own beside where it is going and
+//! moved there once all of it has arrived, so an upload cut off part way —
+//! a closed tab, a lost connection — leaves what was there as it was.
+
+use std::{io, pin::pin, sync::Arc};
+
+use axum::extract::multipart::{Field, Multipart};
+use filer_client::{
+    CopyError, Session,
+    proto::fs::{Attr, Create, Errno, Fsync, Kind, Lookup, Name, NodeId, Rename, Request, Unlink},
+};
+use tokio::runtime::Handle;
+use tokio_stream::StreamExt;
+use tokio_util::io::StreamReader;
+
+use crate::Error;
+
+/// The form field files arrive in.
+pub const FIELD: &str = "file";
+
+/// What the name of a file still arriving ends in.
+pub const PARTIAL_SUFFIX: &str = ".lotusfsweb-part";
+
+/// The permissions a new file is given, as a shell's `>` gives one under
+/// the usual umask.
+const FILE_MODE: u32 = 0o644;
+
+/// Finds `name` in the directory `parent`.
+pub async fn lookup(session: &Session, parent: NodeId, name: &Name) -> Result<Attr, Error> {
+    session
+        .attr(Request::Lookup(Lookup {
+            parent,
+            name: name.clone(),
+        }))
+        .await
+        .map_err(Error::Filer)
+}
+
+/// Finds `name` in the directory `parent`, when there is such an entry.
+pub async fn find(session: &Session, parent: NodeId, name: &Name) -> Result<Option<Attr>, Error> {
+    match lookup(session, parent, name).await {
+        Ok(attr) => Ok(Some(attr)),
+        Err(Error::Filer(e)) if e.errno() == Some(Errno::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A file still arriving, under the name it has until it is whole.
+/// Dropped before it is [`kept`](Self::keep), it is removed again —
+/// however the upload stopped, the request being abandoned included.
+struct Partial {
+    session: Arc<Session>,
+    parent: NodeId,
+    node: NodeId,
+    /// `None` once kept.
+    name: Option<Name>,
+}
+
+impl Partial {
+    /// Creates an empty file in `parent` with the permissions `mode`.
+    async fn create(session: Arc<Session>, parent: NodeId, mode: u32) -> Result<Self, Error> {
+        let name = Name::try_new(format!(".{:016x}{PARTIAL_SUFFIX}", rand::random::<u64>()))
+            .expect("a dot, hex digits and a suffix are a name");
+        let node = session
+            .attr(Request::Create(Create {
+                parent,
+                name: name.clone(),
+                mode,
+                exclusive: true,
+            }))
+            .await?
+            .node;
+        Ok(Self {
+            session,
+            parent,
+            node,
+            name: Some(name),
+        })
+    }
+
+    /// Moves the file to `name` beside it, replacing what is there.
+    async fn keep(mut self, name: &Name) -> Result<(), Error> {
+        let partial = self.name.clone().expect("kept once, by value");
+        self.session
+            .done(Request::Rename(Rename {
+                parent: self.parent,
+                name: partial,
+                new_parent: self.parent,
+                new_name: name.clone(),
+            }))
+            .await?;
+        self.name = None;
+        Ok(())
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let Some(name) = self.name.take() else {
+            return;
+        };
+        // No runtime means the process is going; the file stays behind.
+        let Ok(runtime) = Handle::try_current() else {
+            return;
+        };
+        let session = self.session.clone();
+        let parent = self.parent;
+        runtime.spawn(async move {
+            let removed = session
+                .done(Request::Unlink(Unlink {
+                    parent,
+                    name: name.clone(),
+                }))
+                .await;
+            if let Err(error) = removed {
+                tracing::warn!(%name, %error, "an unfinished upload was left behind");
+            }
+        });
+    }
+}
+
+/// Writes every file `form` carries into the directory `dir`, each under
+/// the name the browser gave it, and says which those were.
+pub async fn receive(
+    session: &Arc<Session>,
+    dir: NodeId,
+    mut form: Multipart,
+) -> Result<Vec<Name>, Error> {
+    let mut stored = Vec::new();
+    let failed = loop {
+        let field = match form.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break None,
+            Err(e) => break Some(Error::Upload(io::Error::other(e))),
+        };
+        // A file input nothing was chosen in still submits a part: no name.
+        let file_name = field.file_name().unwrap_or_default();
+        if field.name() != Some(FIELD) || file_name.is_empty() {
+            continue;
+        }
+        let Ok(name) = Name::try_new(file_name) else {
+            break Some(Error::Invalid(format!(
+                "`{file_name}` is not a name a file can have"
+            )));
+        };
+        match store(session, dir, &name, field).await {
+            Ok(()) => stored.push(name),
+            Err(e) => break Some(e),
+        }
+    };
+    match failed {
+        None if stored.is_empty() => Err(Error::Invalid("no file was chosen".into())),
+        None => Ok(stored),
+        Some(error) if stored.is_empty() => Err(error),
+        Some(error) => Err(Error::Halfway {
+            done: format!("uploaded {}", listed(&stored)),
+            source: Box::new(error),
+        }),
+    }
+}
+
+/// `names`, as a sentence lists them.
+pub fn listed(names: &[Name]) -> String {
+    names
+        .iter()
+        .map(Name::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Writes what `field` carries to `name` in `dir`, replacing a file or
+/// symlink already there; a file replaced lends its permissions.
+async fn store(
+    session: &Arc<Session>,
+    dir: NodeId,
+    name: &Name,
+    field: Field<'_>,
+) -> Result<(), Error> {
+    let mode = match find(session, dir, name).await? {
+        Some(attr) if attr.kind == Kind::Dir => {
+            return Err(Error::Invalid(format!("{name} is a directory")));
+        }
+        Some(attr) if attr.kind == Kind::File => attr.mode,
+        Some(_) | None => FILE_MODE,
+    };
+    let partial = Partial::create(session.clone(), dir, mode).await?;
+    let body = pin!(StreamReader::new(
+        field.map(|chunk| chunk.map_err(io::Error::other))
+    ));
+    session
+        .write_all(partial.node, body)
+        .await
+        .map_err(|e| match e {
+            CopyError::Read(source) => Error::Upload(source),
+            CopyError::Filer(e) => Error::Filer(e),
+        })?;
+    session
+        .done(Request::Fsync(Fsync { node: partial.node }))
+        .await?;
+    partial.keep(name).await
+}
