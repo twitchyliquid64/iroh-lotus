@@ -166,6 +166,16 @@ while let Some(WatchEvent::Changed(changed)) = watch.next().await? {
 }
 ```
 
+## Lotus filers
+
+As a demonstration of an application that relies on lotus, we have `lotusfs`; a file server
+and network client configured using lotus. See:
+
+ * The server: `filerd`
+ * The client: `lotusfs`
+ * A webserver client: `lotusfsweb`
+
+
 ## Development
 
 Requires Rust 1.95 or newer.
