@@ -2196,7 +2196,9 @@ dependencies = [
 name = "lotusfs"
 version = "0.0.1"
 dependencies = [
+ "chrono",
  "clap",
+ "data-encoding",
  "dirs",
  "filer-client",
  "filer-ledger",
@@ -2207,6 +2209,8 @@ dependencies = [
  "libc",
  "lotus-sdk",
  "lotusd",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

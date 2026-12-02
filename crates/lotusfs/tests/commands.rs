@@ -559,6 +559,243 @@ async fn rm_removes_a_file_but_not_a_directory() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn rmdir_removes_an_empty_directory_and_nothing_else() {
+    let world = World::new().await;
+    let at = |path: &str| world.volume.path().join(path);
+    std::fs::create_dir_all(at("full/empty")).unwrap();
+    std::fs::write(at("file"), b"").unwrap();
+    let filer = world.start_filer();
+    let ticket = world.ticket().await;
+    world.permit("rw").await;
+    world.admitted(&["ls", &ticket]).await;
+    let errno = |result: Result<String, lotusfs::cli::Error>| result.unwrap_err().errno();
+
+    world
+        .lotusfs(&["rmdir", &ticket, "full/empty/"])
+        .await
+        .unwrap();
+    assert!(!at("full/empty").exists());
+
+    assert_eq!(
+        errno(world.lotusfs(&["rmdir", &ticket, "missing"]).await),
+        Some(Errno::NotFound)
+    );
+    assert_eq!(
+        errno(world.lotusfs(&["rmdir", &ticket, "file"]).await),
+        Some(Errno::NotDir)
+    );
+    assert!(at("file").exists());
+    std::fs::write(at("full/kept"), b"").unwrap();
+    assert_eq!(
+        errno(world.lotusfs(&["rmdir", &ticket, "full"]).await),
+        Some(Errno::NotEmpty)
+    );
+    assert!(at("full/kept").exists());
+    assert!(matches!(
+        world.lotusfs(&["rmdir", &ticket, "/"]).await,
+        Err(lotusfs::cli::Error::RemoveRoot)
+    ));
+
+    filer.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chmod_sets_the_permissions_it_is_given() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::new().await;
+    let at = |path: &str| world.volume.path().join(path);
+    std::fs::create_dir(at("docs")).unwrap();
+    std::fs::write(at("docs/run.sh"), b"").unwrap();
+    let filer = world.start_filer();
+    let ticket = world.ticket().await;
+    world.permit("rw").await;
+    world.admitted(&["ls", &ticket]).await;
+    let mode = |path: &str| std::fs::metadata(at(path)).unwrap().permissions().mode() & 0o7777;
+
+    world
+        .lotusfs(&["chmod", &ticket, "750", "docs/run.sh"])
+        .await
+        .unwrap();
+    assert_eq!(mode("docs/run.sh"), 0o750);
+    world
+        .lotusfs(&["chmod", &ticket, "0700", "docs"])
+        .await
+        .unwrap();
+    assert_eq!(mode("docs"), 0o700);
+
+    // A mode that is not octal is refused before anything is asked.
+    assert!(
+        lotusfs::cli::Cli::try_parse_from(["lotusfs", "chmod", "scratch", "u+x", "docs"]).is_err()
+    );
+
+    filer.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_command_reports_in_json_when_asked() {
+    use serde_json::{Value as Json, json};
+
+    let world = World::new().await;
+    let at = |path: &str| world.volume.path().join(path);
+    std::fs::write(at("bin"), [0xff, 0x00]).unwrap();
+    let filer = world.start_filer();
+    let ticket = world.ticket().await;
+    world.permit("rw").await;
+    world.admitted(&["ls", &ticket]).await;
+    let parse = |out: String| -> Json {
+        assert_eq!(out.lines().count(), 1, "{out}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let run = async |args: &[&str]| parse(world.lotusfs(args).await.unwrap());
+
+    let id = run(&["id", "--json"]).await;
+    assert_eq!(id, json!({"endpoint_id": world.client_id().await}));
+
+    let made = run(&["mkdir", "--json", &ticket, "-p", "docs/a"]).await;
+    assert_eq!(
+        (&made["path"], &made["created"], &made["kind"]),
+        (&json!("/docs/a"), &json!(true), &json!("dir"))
+    );
+    let again = run(&["mkdir", "--json", &ticket, "-p", "docs/a"]).await;
+    assert_eq!(again["created"], json!(false));
+
+    // A failure, too, reported as `lotusfs` reports it on standard error.
+    let refused = world
+        .lotusfs_fed(&["put", "--json", &ticket, "docs/a/"], b"")
+        .await
+        .unwrap_err();
+    let mut out = Vec::new();
+    refused.report(lotusfs::Format::Json, &mut out).unwrap();
+    let put = parse(String::from_utf8(out).unwrap());
+    assert_eq!(put["errno"], json!("is_dir"));
+    assert_eq!(put["error"], json!("docs/a/ is a directory"));
+
+    let put = parse(
+        world
+            .lotusfs_fed(&["put", "--json", &ticket, "docs/a/note"], b"hello\n")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        (&put["path"], &put["kind"], &put["size"]),
+        (&json!("/docs/a/note"), &json!("file"), &json!(6))
+    );
+    assert!(put["mtime"].as_str().unwrap().ends_with('Z'), "{put}");
+
+    let changed = run(&["chmod", "--json", &ticket, "600", "docs/a/note"]).await;
+    assert_eq!(changed["mode"], json!("0600"));
+
+    let listing = run(&["ls", "--json", &ticket, "docs/a"]).await;
+    assert_eq!(listing[0]["name"], json!("note"));
+    assert_eq!(listing[0]["mode"], json!("0600"));
+    assert_eq!(listing.as_array().unwrap().len(), 1);
+
+    let text = run(&["cat", "--json", &ticket, "docs/a/note"]).await;
+    assert_eq!(
+        (&text["path"], &text["encoding"], &text["content"]),
+        (&json!("/docs/a/note"), &json!("utf8"), &json!("hello\n"))
+    );
+    let binary = run(&["cat", "--json", &ticket, "bin"]).await;
+    assert_eq!(
+        (&binary["encoding"], &binary["content"]),
+        (&json!("base64"), &json!("/wA="))
+    );
+
+    let removed = run(&["rm", "--json", &ticket, "docs/a/note"]).await;
+    assert_eq!(removed, json!({"removed": "/docs/a/note"}));
+    let removed = run(&["rmdir", "--json", &ticket, "/docs/a"]).await;
+    assert_eq!(removed, json!({"removed": "/docs/a"}));
+
+    filer.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ls_json_lists_a_directory_or_describes_a_file() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use serde_json::{Value as Json, json};
+
+    let world = World::new().await;
+    let at = |path: &str| world.volume.path().join(path);
+    std::fs::create_dir_all(at("docs/empty")).unwrap();
+    std::fs::write(at("docs/notes.txt"), b"twelve bytes").unwrap();
+    std::fs::set_permissions(at("docs/notes.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink("notes.txt", at("docs/link")).unwrap();
+    let filer = world.start_filer();
+    let ticket = world.ticket().await;
+    world.permit("ro").await;
+    world.admitted(&["ls", &ticket]).await;
+    let ls = async |path: &str| -> Json {
+        serde_json::from_str(
+            &world
+                .lotusfs(&["ls", "--json", &ticket, path])
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    // What the backing filesystem says of `path`, as an entry shows it.
+    let backing = |path: &str| {
+        let meta = std::fs::symlink_metadata(at(path)).unwrap();
+        (
+            json!(format!("{:04o}", meta.mode() & 0o7777)),
+            json!(meta.len()),
+        )
+    };
+
+    // A directory: every entry, in name order, each with its kind and
+    // what the backing filesystem holds.
+    let listing = ls("docs").await;
+    let entries = listing.as_array().unwrap();
+    let shown: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry["name"].as_str().unwrap(),
+                entry["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [("empty", "dir"), ("link", "symlink"), ("notes.txt", "file")]
+    );
+    entries.iter().for_each(|entry| {
+        let path = format!("docs/{}", entry["name"].as_str().unwrap());
+        assert_eq!(
+            (entry["mode"].clone(), entry["size"].clone()),
+            backing(&path),
+            "{entry}"
+        );
+        assert!(entry["mtime"].as_str().unwrap().ends_with('Z'), "{entry}");
+    });
+    assert_eq!(entries[2]["mode"], json!("0640"));
+    assert_eq!(entries[2]["size"], json!(12));
+
+    // A file: one entry, named as it was asked for.
+    let file = ls("/docs/notes.txt").await;
+    assert_eq!(file.as_array().unwrap().len(), 1);
+    assert_eq!(file[0]["name"], json!("/docs/notes.txt"));
+    assert_eq!(file[0]["kind"], json!("file"));
+
+    // An empty directory is an empty array, not nothing.
+    assert_eq!(ls("docs/empty").await, json!([]));
+
+    // A path that leads nowhere fails, and says why.
+    let missing = world
+        .lotusfs(&["ls", "--json", &ticket, "docs/missing"])
+        .await
+        .unwrap_err();
+    let mut out = Vec::new();
+    missing.report(lotusfs::Format::Json, &mut out).unwrap();
+    let failure: Json = serde_json::from_slice(&out).unwrap();
+    assert_eq!(failure["errno"], json!("not_found"));
+
+    filer.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_ticket_for_a_volume_nobody_serves_is_refused() {
     let world = World::new().await;
 

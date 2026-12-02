@@ -18,8 +18,8 @@ use filer_ledger::{ClientName, Ledger, Volume};
 use filer_proto::{
     Mode, VolumeName,
     fs::{
-        Attr, Create, Errno, Fsync, Kind, Lookup, MAX_IO_LEN, Mkdir, Name, NodeId, Read, Request,
-        SetAttr, Unlink,
+        Attr, Create, Errno, Fsync, GetAttr, Kind, Lookup, MAX_IO_LEN, Mkdir, Name, NodeId, Read,
+        Request, Rmdir, SetAttr, Unlink,
     },
 };
 use iroh::{
@@ -28,6 +28,11 @@ use iroh::{
     tls::CaTlsConfig,
 };
 use tokio::io::AsyncRead;
+
+use crate::report::{
+    self, At, Contents, Enrollment, Entry, Failure, Format, Identity, Listing, Made, Perms,
+    Removed, Report, TicketFor,
+};
 
 /// The directory under the user's state directory the client keeps its key
 /// in by default.
@@ -58,6 +63,21 @@ pub struct Cli {
     /// /var/lib/lotus when only that exists)
     #[arg(long, env = "LOTUS_STATE_DIR", global = true)]
     lotus_state_dir: Option<PathBuf>,
+
+    /// Print what the command reports as one line of JSON, and a failure
+    /// as a JSON object on standard error
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+impl Cli {
+    /// How the command prints what it reports.
+    pub fn format(&self) -> Format {
+        match self.json {
+            true => Format::Json,
+            false => Format::Text,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -100,6 +120,10 @@ enum Op {
     /// Lists a directory of a volume, or describes a file
     Ls(PathArgs),
     /// Writes a file of a volume to standard output
+    #[command(long_about = "Writes a file of a volume to standard output.\n\n\
+        With --json, the file is described and its contents carried in one \
+        JSON object: as text where they are UTF-8 (`encoding: utf8`), base64 \
+        otherwise (`encoding: base64`), read whole before anything is printed.")]
     Cat(PathArgs),
     /// Writes standard input, or a local file, to a file of a volume
     #[command(
@@ -121,6 +145,15 @@ enum Op {
         A directory is refused, as `rm` without -r would refuse it; a symlink \
         is removed itself, never what it points at.")]
     Rm(PathArgs),
+    /// Removes an empty directory of a volume
+    Rmdir(PathArgs),
+    /// Changes the permissions of a file or directory of a volume
+    #[command(
+        long_about = "Changes the permissions of a file or directory of a volume.\n\n\
+        The mode is octal, as `chmod 644` takes it; ownership does not travel, \
+        so there is no chown."
+    )]
+    Chmod(ChmodArgs),
 }
 
 #[derive(Debug, Args)]
@@ -184,6 +217,17 @@ struct MkdirArgs {
     parents: bool,
 }
 
+#[derive(Debug, Args)]
+struct ChmodArgs {
+    /// The volume: its name, for the filer the local lotusd's ledger
+    /// lists, or a ticket from `lotusfs ticket`
+    volume: Volume,
+    /// The permissions to give it, in octal: 644, 0755
+    mode: Perms,
+    /// The path inside the volume
+    path: String,
+}
+
 /// Where `put` reads what it writes.
 #[derive(Debug, Clone)]
 pub enum Origin {
@@ -237,6 +281,8 @@ pub enum Error {
     NoClientName,
     #[error("{path} is a directory")]
     IsDir { path: String },
+    #[error("the root of a volume cannot be removed")]
+    RemoveRoot,
     #[error("writing the output")]
     Output(#[source] io::Error),
     #[error("reading {origin}")]
@@ -261,10 +307,32 @@ pub enum Error {
     )]
     StillInUse { mountpoint: PathBuf },
     #[cfg(not(target_os = "linux"))]
-    #[error(
-        "mounting is only built for Linux so far; `ls`, `cat`, `put`, `mkdir` and `rm` work here"
-    )]
+    #[error("mounting is only built for Linux so far; the other commands work here")]
     MountUnsupported,
+}
+
+impl Error {
+    /// What the filer answered, where it refused the operation.
+    pub fn errno(&self) -> Option<Errno> {
+        match self {
+            Error::Filer(e) => e.errno(),
+            Error::IsDir { .. } => Some(Errno::IsDir),
+            _ => None,
+        }
+    }
+
+    /// Writes the failure to `out` as `format` says: in text, the error and
+    /// each cause on a line of its own.
+    pub fn report(&self, format: Format, out: &mut impl Write) -> io::Result<()> {
+        match format {
+            Format::Text => {
+                writeln!(out, "Error: {self}")?;
+                std::iter::successors(std::error::Error::source(self), |e| e.source())
+                    .try_for_each(|cause| writeln!(out, "  caused by: {cause}"))
+            }
+            Format::Json => report::json(out, &Failure::new(self, self.errno())),
+        }
+    }
 }
 
 /// The key in `cli`'s state directory, created there on first use.
@@ -309,17 +377,27 @@ pub async fn execute(
     // Only an op binds an endpoint: one bound under the key of a client
     // already running takes its traffic.
     let secret = secret_key(&cli).await?;
+    let format = cli.format();
     let lotus_state_dir = cli.lotus_state_dir;
     let ledger = || Ledger::in_state_dir(lotus_state_dir.clone());
     let op = match cli.command {
         Command::Id => {
-            return writeln!(out, "{}", secret.public().to_z32()).map_err(Error::Output);
+            let id = Identity {
+                endpoint_id: secret.public().to_z32(),
+            };
+            return show(out, format, &id);
         }
-        Command::Enroll(args) => return enroll(&ledger()?, secret.public(), args, out).await,
+        Command::Enroll(args) => {
+            let enrolled = enroll(&ledger()?, secret.public(), args).await?;
+            return show(out, format, &enrolled);
+        }
         Command::Ticket(args) => {
             let ticket = ledger()?.ticket(&args.volume).await?;
-            return writeln!(out, "{}", ticket.encode().map_err(Error::Ticket)?)
-                .map_err(Error::Output);
+            let ticket = TicketFor {
+                ticket: ticket.encode().map_err(Error::Ticket)?,
+                volume: args.volume,
+            };
+            return show(out, format, &ticket);
         }
         Command::Op(op) => op,
     };
@@ -328,20 +406,44 @@ pub async fn execute(
     let session = |volume: Volume| volume.session(endpoint.clone(), ledger);
     let done = async {
         match op {
-            Op::Ls(args) => ls(session(args.volume)?, &args.path, out).await,
-            Op::Cat(args) => cat(session(args.volume)?, &args.path, out).await,
+            Op::Ls(args) => show(out, format, &ls(session(args.volume)?, &args.path).await?),
+            Op::Cat(args) => cat(session(args.volume)?, &args.path, format, out).await,
             Op::Put(args) => {
-                put(
+                let written = put(
                     session(args.volume)?,
                     &args.path,
                     Origin::new(args.file),
                     stdin,
                 )
+                .await?;
+                show(out, format, &written)
+            }
+            Op::Mkdir(args) => show(
+                out,
+                format,
+                &mkdir(session(args.volume)?, &args.path, args.parents).await?,
+            ),
+            Op::Rm(args) => show(out, format, &rm(session(args.volume)?, &args.path).await?),
+            Op::Rmdir(args) => show(
+                out,
+                format,
+                &rmdir(session(args.volume)?, &args.path).await?,
+            ),
+            Op::Chmod(args) => show(
+                out,
+                format,
+                &chmod(session(args.volume)?, &args.path, args.mode).await?,
+            ),
+            Op::Mount(args) => {
+                mount(
+                    session(args.volume)?,
+                    args.mountpoint,
+                    format,
+                    out,
+                    shutdown,
+                )
                 .await
             }
-            Op::Mkdir(args) => mkdir(session(args.volume)?, &args.path, args.parents).await,
-            Op::Rm(args) => rm(session(args.volume)?, &args.path).await,
-            Op::Mount(args) => mount(session(args.volume)?, args.mountpoint, shutdown).await,
         }
     }
     .await;
@@ -349,59 +451,87 @@ pub async fn execute(
     done
 }
 
+/// Prints `report` to `out` as `format` says.
+fn show(out: &mut impl Write, format: Format, report: &impl Report) -> Result<(), Error> {
+    report::emit(out, format, report).map_err(Error::Output)
+}
+
 async fn enroll(
     ledger: &Ledger,
     id: iroh::EndpointId,
     args: EnrollArgs,
-    out: &mut impl Write,
-) -> Result<(), Error> {
+) -> Result<Enrollment, Error> {
     let name = args
         .name
         .or_else(|| ClientName::of_host(""))
         .ok_or(Error::NoClientName)?;
     let enrolled = ledger.enroll(&args.volume, id, &name, args.mode).await?;
-    writeln!(out, "{}: {enrolled}", args.volume).map_err(Error::Output)
+    Ok(Enrollment {
+        volume: args.volume,
+        enrolled,
+    })
 }
 
-/// One line of a listing: kind and permissions, size, name.
-fn line(attr: &Attr, name: &str) -> String {
-    let kind = match attr.kind {
-        Kind::File => '-',
-        Kind::Dir => 'd',
-        Kind::Symlink => 'l',
-    };
-    format!("{kind}{:04o} {:>12} {name}", attr.mode, attr.size)
+/// `path` spelled from the volume's root: `/`, then its segments.
+fn absolute(path: &str) -> String {
+    let segments: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
+    format!("/{}", segments.join("/"))
 }
 
-async fn ls(session: Session, path: &str, out: &mut impl Write) -> Result<(), Error> {
+async fn ls(session: Session, path: &str) -> Result<Listing, Error> {
     let attr = session.walk(path).await?;
-    let lines = match attr.kind {
+    let entries = match attr.kind {
         Kind::Dir => session
             .list(attr.node)
             .await?
             .iter()
-            .map(|entry| line(&entry.attr, entry.name.as_str()))
+            .map(|entry| Entry {
+                name: entry.name.to_string(),
+                node: (&entry.attr).into(),
+            })
             .collect(),
-        Kind::File | Kind::Symlink => vec![line(&attr, path)],
+        Kind::File | Kind::Symlink => vec![Entry {
+            name: path.to_owned(),
+            node: (&attr).into(),
+        }],
     };
-    lines
-        .iter()
-        .try_for_each(|line| writeln!(out, "{line}"))
-        .map_err(Error::Output)
+    Ok(Listing(entries))
 }
 
-async fn cat(session: Session, path: &str, out: &mut impl Write) -> Result<(), Error> {
+async fn cat(
+    session: Session,
+    path: &str,
+    format: Format,
+    out: &mut impl Write,
+) -> Result<(), Error> {
     let attr = session.walk(path).await?;
     if attr.kind == Kind::Dir {
         return Err(Error::IsDir {
             path: path.to_owned(),
         });
     }
+    match format {
+        Format::Text => copy_out(&session, attr.node, out).await,
+        Format::Json => {
+            let mut content = Vec::new();
+            copy_out(&session, attr.node, &mut content).await?;
+            let contents = Contents {
+                path: absolute(path),
+                node: (&attr).into(),
+                content: content.into(),
+            };
+            report::json(out, &contents).map_err(Error::Output)
+        }
+    }
+}
+
+/// Copies the file `node` to `out`, to its end.
+async fn copy_out(session: &Session, node: NodeId, out: &mut impl Write) -> Result<(), Error> {
     let mut offset = 0;
     loop {
         let data = session
             .data(Request::Read(Read {
-                node: attr.node,
+                node,
                 offset,
                 len: MAX_IO_LEN,
             }))
@@ -455,7 +585,7 @@ async fn put(
     path: &str,
     origin: Origin,
     stdin: impl AsyncRead + Unpin,
-) -> Result<(), Error> {
+) -> Result<At, Error> {
     let read_err = |source| Error::Input {
         origin: origin.clone(),
         source,
@@ -474,15 +604,17 @@ async fn put(
         }
     };
 
-    let (parent, name) = match (target(&session, path).await?, &origin) {
-        (Target::Entry { parent, name }, _) => (parent, name),
-        (Target::Dir(dir), Origin::File(file)) => (
-            dir,
-            file.file_name()
+    let (parent, name, written) = match (target(&session, path).await?, &origin) {
+        (Target::Entry { parent, name }, _) => (parent, name, absolute(path)),
+        (Target::Dir(dir), Origin::File(file)) => {
+            let name = file
+                .file_name()
                 .and_then(|name| name.to_str())
                 .and_then(|name| Name::try_new(name).ok())
-                .ok_or_else(|| Error::Unnamed(file.clone()))?,
-        ),
+                .ok_or_else(|| Error::Unnamed(file.clone()))?;
+            let written = absolute(&format!("{path}/{name}"));
+            (dir, name, written)
+        }
         (Target::Dir(_), Origin::Stdin) => {
             return Err(Error::IsDir {
                 path: path.to_owned(),
@@ -512,44 +644,50 @@ async fn put(
         CopyError::Read(source) => read_err(source),
         CopyError::Filer(e) => Error::Filer(e),
     })?;
-    session
-        .done(Request::Fsync(Fsync { node }))
-        .await
-        .map_err(Error::Filer)
+    session.done(Request::Fsync(Fsync { node })).await?;
+    let attr = session.attr(Request::GetAttr(GetAttr { node })).await?;
+    Ok(At {
+        path: written,
+        node: (&attr).into(),
+    })
 }
 
 /// The permissions a directory `mkdir` makes is given, as `mkdir` gives
 /// one under the usual umask.
 const DIR_MODE: u32 = 0o755;
 
-async fn mkdir(session: Session, path: &str, parents: bool) -> Result<(), Error> {
+async fn mkdir(session: Session, path: &str, parents: bool) -> Result<Made, Error> {
     let names = path
         .split('/')
         .filter(|segment| !segment.is_empty())
         .map(|segment| Name::try_new(segment).map_err(|_| filer_client::Error::Op(Errno::Invalid)))
         .collect::<Result<Vec<_>, _>>()?;
+    let made = |(attr, created): (Attr, bool)| Made {
+        path: absolute(path),
+        created,
+        node: (&attr).into(),
+    };
+    let root = session.walk("").await?;
     let Some((last, leading)) = names.split_last() else {
         // The root is always there.
         return match parents {
-            true => Ok(()),
+            true => Ok(made((root, false))),
             false => Err(filer_client::Error::Op(Errno::Exists).into()),
         };
     };
-    let mut at = session.walk("").await?;
+    let mut at = root;
     if !parents {
         for name in leading {
             at = lookup(&session, at.node, name).await?;
         }
-        return session
-            .attr(make_dir(at.node, last.clone()))
-            .await
-            .map(drop)
-            .map_err(Error::Filer);
+        let attr = session.attr(make_dir(at.node, last.clone())).await?;
+        return Ok(made((attr, true)));
     }
+    let mut created = false;
     for name in &names {
-        at = ensure_dir(&session, at.node, name).await?;
+        (at, created) = ensure_dir(&session, at.node, name).await?;
     }
-    Ok(())
+    Ok(made((at, created)))
 }
 
 fn make_dir(parent: NodeId, name: Name) -> Request {
@@ -570,34 +708,43 @@ async fn lookup(session: &Session, parent: NodeId, name: &Name) -> Result<Attr, 
         .map_err(Error::Filer)
 }
 
-/// The directory `name` in `parent`, made if it is missing.
-async fn ensure_dir(session: &Session, parent: NodeId, name: &Name) -> Result<Attr, Error> {
-    let found = match lookup(session, parent, name).await {
+/// The directory `name` in `parent`, made if it is missing, and whether
+/// this made it.
+async fn ensure_dir(session: &Session, parent: NodeId, name: &Name) -> Result<(Attr, bool), Error> {
+    let (found, created) = match lookup(session, parent, name).await {
         Err(Error::Filer(e)) if e.errno() == Some(Errno::NotFound) => {
             match session.attr(make_dir(parent, name.clone())).await {
                 // Made by someone else since the lookup.
-                Err(e) if e.errno() == Some(Errno::Exists) => lookup(session, parent, name).await,
-                made => made.map_err(Error::Filer),
+                Err(e) if e.errno() == Some(Errno::Exists) => {
+                    (lookup(session, parent, name).await?, false)
+                }
+                made => (made?, true),
             }
         }
-        found => found,
-    }?;
+        found => (found?, false),
+    };
     match found.kind {
-        Kind::Dir => Ok(found),
+        Kind::Dir => Ok((found, created)),
         Kind::File | Kind::Symlink => Err(filer_client::Error::Op(Errno::NotDir).into()),
     }
 }
 
-async fn rm(session: Session, path: &str) -> Result<(), Error> {
+/// `path`'s last segment as a name, and the directory it is in; `None`
+/// for the root.
+async fn entry(session: &Session, path: &str) -> Result<Option<(Attr, Name)>, Error> {
+    let (parent, last) = split_last(path);
+    if last.is_empty() {
+        return Ok(None);
+    }
+    let name = Name::try_new(last).map_err(|_| filer_client::Error::Op(Errno::Invalid))?;
+    Ok(Some((session.walk(parent).await?, name)))
+}
+
+async fn rm(session: Session, path: &str) -> Result<Removed, Error> {
     let is_dir = || Error::IsDir {
         path: path.to_owned(),
     };
-    let (parent, last) = split_last(path);
-    if last.is_empty() {
-        return Err(is_dir());
-    }
-    let name = Name::try_new(last).map_err(|_| filer_client::Error::Op(Errno::Invalid))?;
-    let parent = session.walk(parent).await?;
+    let (parent, name) = entry(&session, path).await?.ok_or_else(is_dir)?;
     session
         .done(Request::Unlink(Unlink {
             parent: parent.node,
@@ -607,13 +754,48 @@ async fn rm(session: Session, path: &str) -> Result<(), Error> {
         .map_err(|e| match e.errno() {
             Some(Errno::IsDir) => is_dir(),
             _ => Error::Filer(e),
-        })
+        })?;
+    Ok(Removed {
+        removed: absolute(path),
+    })
+}
+
+async fn rmdir(session: Session, path: &str) -> Result<Removed, Error> {
+    let (parent, name) = entry(&session, path).await?.ok_or(Error::RemoveRoot)?;
+    session
+        .done(Request::Rmdir(Rmdir {
+            parent: parent.node,
+            name,
+        }))
+        .await?;
+    Ok(Removed {
+        removed: absolute(path),
+    })
+}
+
+async fn chmod(session: Session, path: &str, mode: Perms) -> Result<At, Error> {
+    let node = session.walk(path).await?.node;
+    let attr = session
+        .attr(Request::SetAttr(SetAttr {
+            node,
+            mode: Some(mode.bits()),
+            size: None,
+            atime: None,
+            mtime: None,
+        }))
+        .await?;
+    Ok(At {
+        path: absolute(path),
+        node: (&attr).into(),
+    })
 }
 
 #[cfg(target_os = "linux")]
 async fn mount(
     session: Session,
     mountpoint: PathBuf,
+    format: Format,
+    out: &mut impl Write,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
     // Dialled before mounting, so a volume that leads nowhere, or a filer
@@ -630,7 +812,12 @@ async fn mount(
         mountpoint: mountpoint.clone(),
         source,
     })?;
-    eprintln!("{volume} mounted at {} ({mode})", mountpoint.display());
+    match format {
+        Format::Text => eprintln!("{volume} mounted at {} ({mode})", mountpoint.display()),
+        Format::Json => report::json(out, &report::Mounted::new(&volume, &mountpoint, mode))
+            .and_then(|()| out.flush())
+            .map_err(Error::Output)?,
+    }
 
     shutdown.await;
     tokio::task::spawn_blocking(move || mounted.umount_and_join())
@@ -643,6 +830,12 @@ async fn mount(
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn mount(_: Session, _: PathBuf, _: impl Future<Output = ()>) -> Result<(), Error> {
+async fn mount(
+    _: Session,
+    _: PathBuf,
+    _: Format,
+    _: &mut impl Write,
+    _: impl Future<Output = ()>,
+) -> Result<(), Error> {
     Err(Error::MountUnsupported)
 }

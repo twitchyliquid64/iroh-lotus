@@ -14,21 +14,6 @@ fn main() -> ExitCode {
         .build()
         .expect("a runtime needs no resources to start");
 
-    let res = runtime.block_on(async_main());
-    drop(runtime);
-
-    match res {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::iter::successors(std::error::Error::source(&e), |e| (*e).source())
-                .for_each(|cause| eprintln!("  caused by: {cause}"));
-            ExitCode::FAILURE
-        }
-    }
-}
-
-async fn async_main() -> Result<(), cli::Error> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
@@ -37,13 +22,23 @@ async fn async_main() -> Result<(), cli::Error> {
         .init();
 
     let cli = Cli::parse();
-    cli::execute(
+    let format = cli.format();
+    let res = runtime.block_on(cli::execute(
         cli,
         tokio::io::stdin(),
         &mut std::io::stdout(),
         interrupted(),
-    )
-    .await
+    ));
+    drop(runtime);
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // Nowhere left to report a failure to report.
+            let _ = e.report(format, &mut std::io::stderr());
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Resolves on the first interrupt or terminate signal; never, where the

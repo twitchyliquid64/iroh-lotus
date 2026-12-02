@@ -6,3 +6,6 @@
 
 pub mod cli;
 pub mod fuse;
+mod report;
+
+pub use report::Format;
