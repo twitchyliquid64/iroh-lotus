@@ -554,6 +554,113 @@ async fn the_tagged_form_writes_a_key() {
     );
 }
 
+/// What `get --tagged` prints, fed back to `set --tagged`, writes the
+/// same value: a namespace holding every value type, and the schema that
+/// governs it, both copy under a new name exactly — the copy held to the
+/// copied schema.
+#[tokio::test]
+async fn what_the_tagged_form_reads_writes_back_exactly() {
+    let node = alone().await;
+    let key = |byte: u8| {
+        serde_json::json!({
+            "type": "key",
+            "value": {
+                "public_key": {"type": "ed25519", "value": format!("{byte:02x}").repeat(32)},
+                "weight": 3,
+                "metadata": {"operator": "alice"},
+            },
+        })
+    };
+    let original = serde_json::json!({"type": "map", "value": {
+        "admin": key(0xab),
+        "servers": {"type": "array", "value": [
+            {"type": "map", "value": {
+                "host": {"type": "string", "value": "a.example"},
+                "port": {"type": "int", "value": 443},
+            }},
+            {"type": "map", "value": {
+                "host": {"type": "string", "value": "ünïcode"},
+            }},
+        ]},
+        "offset": {"type": "int", "value": i64::MIN},
+        "on": {"type": "bool", "value": false},
+        "tags": {"type": "map", "value": {}},
+        "empty": {"type": "array", "value": []},
+        "blank": {"type": "string", "value": ""},
+    }});
+    let schema = r#"{
+        "type": "struct",
+        "description": "a namespace of every type",
+        "fields": {
+            "admin": {"type": "key"},
+            "servers": {"type": "array", "items": {
+                "type": "struct",
+                "fields": {
+                    "host": {"type": "string", "min_len": 1},
+                    "port": {"type": "int", "min": 1, "max": 65535}
+                },
+                "required": ["host"]
+            }},
+            "offset": {"type": "int"},
+            "on": {"type": "bool"},
+            "tags": {"type": "map", "values": {"type": "string"}},
+            "empty": {"type": "array"},
+            "blank": {"type": "string", "max_len": 0}
+        },
+        "required": ["admin", "servers"]
+    }"#;
+    json(
+        &node.dir,
+        &["set", "cfg", "--tagged", &original.to_string()],
+    )
+    .await;
+    json(
+        &node.dir,
+        &["set", "_lotus_schema", &format!(r#"{{"cfg": {schema}}}"#)],
+    )
+    .await;
+
+    let dumped_schema = json(&node.dir, &["get", "_lotus_schema", "cfg", "--tagged"]).await;
+    let dumped = json(&node.dir, &["get", "cfg", "--tagged"]).await;
+    assert_eq!(dumped["value"], original);
+
+    json(
+        &node.dir,
+        &[
+            "set",
+            "_lotus_schema",
+            "copy",
+            "--tagged",
+            &dumped_schema["value"].to_string(),
+        ],
+    )
+    .await;
+    json(
+        &node.dir,
+        &["set", "copy", "--tagged", &dumped["value"].to_string()],
+    )
+    .await;
+
+    let copied_schema = node.stored("_lotus_schema", Some("copy")).await;
+    assert!(copied_schema.is_some());
+    assert_eq!(
+        copied_schema,
+        node.stored("_lotus_schema", Some("cfg")).await
+    );
+    assert_eq!(
+        node.stored("copy", None).await,
+        node.stored("cfg", None).await
+    );
+    assert_eq!(
+        json(&node.dir, &["get", "copy", "--tagged"]).await["value"],
+        original
+    );
+
+    let (ok, _, err) = run(&node.dir, &["set", "copy", "on", "1"]).await;
+    assert!(!ok, "the copied schema should refuse an int for `on`");
+    assert!(err.contains("schema"), "got {err}");
+}
+
 /// An Ed25519 key of `byte` repeated, and how the CLI spells it.
 fn ed25519(byte: u8) -> (PublicKey, String) {
     let key = PublicKey::Ed25519(Ed25519PublicKey::from_bytes([byte; 32]));
