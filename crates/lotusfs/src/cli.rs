@@ -5,9 +5,9 @@
 //! read the arguments, set up logging and listen for signals.
 
 use std::{
-    fmt,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
+    fmt,
     future::Future,
     io::{self, Write},
     num::NonZeroUsize,
@@ -742,7 +742,13 @@ struct Listed {
 type Segments = Vec<Name>;
 
 fn spelled(segments: &[Name]) -> String {
-    absolute(&segments.iter().map(Name::as_ref).collect::<Vec<&str>>().join("/"))
+    absolute(
+        &segments
+            .iter()
+            .map(Name::as_ref)
+            .collect::<Vec<&str>>()
+            .join("/"),
+    )
 }
 
 /// One local file `put --from` writes, and where.
@@ -764,11 +770,7 @@ struct Plan {
 
 /// Reads the list and checks each path in it against the local
 /// filesystem, touching nothing on the volume.
-async fn plan(
-    listed: &Listed,
-    dest: &str,
-    stdin: impl AsyncRead + Unpin,
-) -> Result<Plan, Error> {
+async fn plan(listed: &Listed, dest: &str, stdin: impl AsyncRead + Unpin) -> Result<Plan, Error> {
     let read_err = |origin: &Origin| {
         let origin = origin.clone();
         move |source| Error::Input { origin, source }
@@ -797,7 +799,10 @@ async fn plan(
         dirs: leading(&dest).chain([dest.clone()]).collect(),
         files: BTreeMap::new(),
     };
-    for entry in text.split(|b| *b == listed.separator).filter(|e| !e.is_empty()) {
+    for entry in text
+        .split(|b| *b == listed.separator)
+        .filter(|e| !e.is_empty())
+    {
         let entry = Path::new(OsStr::from_bytes(entry));
         let to = [dest.clone(), relative(entry)?].concat();
         let local = listed.base.join(entry);

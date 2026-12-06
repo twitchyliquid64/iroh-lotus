@@ -511,7 +511,10 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
     assert_eq!(on_volume("docs/v1/index.html"), b"<html>2");
     let mut lines: Vec<&str> = printed.lines().collect();
     lines.sort_unstable();
-    assert_eq!(lines, ["/docs/v1/crate/src/lib.rs.html", "/docs/v1/index.html"]);
+    assert_eq!(
+        lines,
+        ["/docs/v1/crate/src/lib.rs.html", "/docs/v1/index.html"]
+    );
 
     // A path that climbs out, or a file that is not there, is refused
     // before anything is written.
@@ -537,7 +540,10 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
     world.permit("ro").await;
     let refused = eventually(async || {
         world
-            .lotusfs_fed(&["put", "--from", "-", &ticket, "docs/v1", base], b"index.html\n")
+            .lotusfs_fed(
+                &["put", "--from", "-", &ticket, "docs/v1", base],
+                b"index.html\n",
+            )
             .await
             .err()
     })
