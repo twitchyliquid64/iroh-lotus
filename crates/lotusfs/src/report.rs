@@ -178,6 +178,24 @@ impl Report for Made {
     }
 }
 
+/// One step of `put --from`, printed as it is taken: a file written, or a
+/// directory made.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Step {
+    Wrote(At),
+    Made(Made),
+}
+
+impl Report for Step {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        match self {
+            Step::Wrote(at) => writeln!(out, "{}", at.path),
+            Step::Made(made) => writeln!(out, "{}/", made.path.trim_end_matches('/')),
+        }
+    }
+}
+
 /// What `rm` or `rmdir` removed.
 #[derive(Debug, Serialize)]
 pub struct Removed {

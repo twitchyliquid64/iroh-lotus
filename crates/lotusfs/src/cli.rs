@@ -6,10 +6,14 @@
 
 use std::{
     fmt,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     future::Future,
     io::{self, Write},
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    num::NonZeroUsize,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -27,11 +31,14 @@ use iroh::{
     endpoint::{default_relay_mode, presets},
     tls::CaTlsConfig,
 };
-use tokio::io::AsyncRead;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    task::{JoinError, JoinSet},
+};
 
 use crate::report::{
     self, At, Contents, Enrollment, Entry, Failure, Format, Identity, Listing, Made, Perms,
-    Removed, Report, TicketFor,
+    Removed, Report, Step, TicketFor,
 };
 
 /// The directory under the user's state directory the client keeps its key
@@ -131,7 +138,18 @@ enum Op {
         The file is created where it is missing and truncated where it is not, \
         as a shell's `>` would. A path naming a directory takes a local file \
         under its own name, as `cp` would. A write cut off part way leaves the \
-        file holding what arrived."
+        file holding what arrived.\n\n\
+        With --from, PATH is a directory and the local files are the ones a \
+        list names, one path per line (NUL-separated with -0), relative to \
+        FILE (default: the current directory), as rsync's --files-from reads \
+        it: `find . -type f | lotusfs put --from - VOLUME DIR`. Each is \
+        written to the same path under PATH, directories along the way made \
+        as `mkdir -p` would, over one connection and --jobs at a time. A \
+        listed directory is made, never copied whole. Every listed path is \
+        checked before the volume is touched; the first write that fails \
+        stops the rest, once those under way have finished. Each file \
+        written and directory made is printed as it is, under --json as a \
+        line of JSON each."
     )]
     Put(PutArgs),
     /// Makes a directory of a volume
@@ -201,8 +219,19 @@ struct PutArgs {
     volume: Volume,
     /// The path inside the volume to write to
     path: String,
-    /// The local file to copy; standard input when absent or `-`
+    /// The local file to copy; standard input when absent or `-`. With
+    /// --from, the local directory the listed paths are relative to
     file: Option<PathBuf>,
+    /// Copy the local files listed in LIST (`-` for standard input) into
+    /// the directory PATH
+    #[arg(long, value_name = "LIST")]
+    from: Option<PathBuf>,
+    /// The list separates its paths with NUL, as `find -print0` writes them
+    #[arg(short = '0', long, requires = "from")]
+    null: bool,
+    /// How many files of a list are written at once
+    #[arg(short, long, default_value = "8", requires = "from")]
+    jobs: NonZeroUsize,
 }
 
 #[derive(Debug, Args)]
@@ -293,6 +322,14 @@ pub enum Error {
     },
     #[error("{} has no name a volume can hold", .0.display())]
     Unnamed(PathBuf),
+    #[error("{} is not a relative path a volume can hold", .0.display())]
+    Unlistable(PathBuf),
+    #[error("putting {path}")]
+    Listed {
+        path: String,
+        #[source]
+        source: Box<Error>,
+    },
     #[cfg(target_os = "linux")]
     #[error("mounting at {}", mountpoint.display())]
     Mount {
@@ -317,7 +354,16 @@ impl Error {
         match self {
             Error::Filer(e) => e.errno(),
             Error::IsDir { .. } => Some(Errno::IsDir),
+            Error::Listed { source, .. } => source.errno(),
             _ => None,
+        }
+    }
+
+    /// The failure, as one of putting `path` in a batch.
+    fn at(self, path: String) -> Self {
+        Error::Listed {
+            path,
+            source: Box::new(self),
         }
     }
 
@@ -408,6 +454,21 @@ pub async fn execute(
         match op {
             Op::Ls(args) => show(out, format, &ls(session(args.volume)?, &args.path).await?),
             Op::Cat(args) => cat(session(args.volume)?, &args.path, format, out).await,
+            Op::Put(PutArgs {
+                volume,
+                path,
+                file,
+                from: Some(list),
+                null,
+                jobs,
+            }) => {
+                let listed = Listed {
+                    origin: Origin::new(Some(list)),
+                    separator: if null { b'\0' } else { b'\n' },
+                    base: file.unwrap_or_else(|| PathBuf::from(".")),
+                };
+                put_listed(session(volume)?, &path, listed, jobs, stdin, format, out).await
+            }
             Op::Put(args) => {
                 let written = put(
                     session(args.volume)?,
@@ -622,9 +683,27 @@ async fn put(
         }
     };
 
+    let attr = write_file(&session, parent.node, name, mode, input, &origin).await?;
+    Ok(At {
+        path: written,
+        node: (&attr).into(),
+    })
+}
+
+/// Writes `input`, read from `origin`, to `name` in `parent`: created with
+/// `mode` where missing, truncated where not. Gives the file as it was
+/// left.
+async fn write_file(
+    session: &Session,
+    parent: NodeId,
+    name: Name,
+    mode: u32,
+    input: impl AsyncRead + Unpin,
+    origin: &Origin,
+) -> Result<Attr, Error> {
     let node = session
         .attr(Request::Create(Create {
-            parent: parent.node,
+            parent,
             name,
             mode,
             exclusive: false,
@@ -641,14 +720,214 @@ async fn put(
         }))
         .await?;
     session.write_all(node, input).await.map_err(|e| match e {
-        CopyError::Read(source) => read_err(source),
+        CopyError::Read(source) => Error::Input {
+            origin: origin.clone(),
+            source,
+        },
         CopyError::Filer(e) => Error::Filer(e),
     })?;
     session.done(Request::Fsync(Fsync { node })).await?;
-    let attr = session.attr(Request::GetAttr(GetAttr { node })).await?;
+    Ok(session.attr(Request::GetAttr(GetAttr { node })).await?)
+}
+
+/// Where `put --from` reads its list, and what it lists.
+struct Listed {
+    origin: Origin,
+    separator: u8,
+    /// The local directory the listed paths are relative to.
+    base: PathBuf,
+}
+
+/// A path inside the volume, as the names leading to it from the root.
+type Segments = Vec<Name>;
+
+fn spelled(segments: &[Name]) -> String {
+    absolute(&segments.iter().map(Name::as_ref).collect::<Vec<&str>>().join("/"))
+}
+
+/// One local file `put --from` writes, and where.
+struct Upload {
+    local: PathBuf,
+    to: Segments,
+    mode: u32,
+}
+
+/// What `put --from` makes of a list: the directories to have, and the
+/// files to write into them.
+struct Plan {
+    /// Every directory a file goes into, and every one listed, with the
+    /// ones leading to it; a parent sorts before what it holds.
+    dirs: BTreeSet<Segments>,
+    /// By destination, so a file listed twice is written once.
+    files: BTreeMap<Segments, Upload>,
+}
+
+/// Reads the list and checks each path in it against the local
+/// filesystem, touching nothing on the volume.
+async fn plan(
+    listed: &Listed,
+    dest: &str,
+    stdin: impl AsyncRead + Unpin,
+) -> Result<Plan, Error> {
+    let read_err = |origin: &Origin| {
+        let origin = origin.clone();
+        move |source| Error::Input { origin, source }
+    };
+    let text = match &listed.origin {
+        Origin::Stdin => {
+            let mut text = Vec::new();
+            let mut stdin = stdin;
+            stdin
+                .read_to_end(&mut text)
+                .await
+                .map_err(read_err(&listed.origin))?;
+            text
+        }
+        Origin::File(list) => tokio::fs::read(list)
+            .await
+            .map_err(read_err(&listed.origin))?,
+    };
+    let dest = dest
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| Name::try_new(segment).map_err(|_| filer_client::Error::Op(Errno::Invalid)))
+        .collect::<Result<Segments, _>>()?;
+
+    let mut plan = Plan {
+        dirs: leading(&dest).chain([dest.clone()]).collect(),
+        files: BTreeMap::new(),
+    };
+    for entry in text.split(|b| *b == listed.separator).filter(|e| !e.is_empty()) {
+        let entry = Path::new(OsStr::from_bytes(entry));
+        let to = [dest.clone(), relative(entry)?].concat();
+        let local = listed.base.join(entry);
+        let meta = tokio::fs::metadata(&local)
+            .await
+            .map_err(read_err(&Origin::File(local.clone())))?;
+        plan.dirs.extend(leading(&to));
+        if meta.is_dir() {
+            plan.dirs.insert(to);
+        } else {
+            let mode = meta.permissions().mode() & 0o7777;
+            plan.files.insert(to.clone(), Upload { local, to, mode });
+        }
+    }
+    // Planned where the list or the destination names it; always there.
+    plan.dirs.remove(&Segments::new());
+    Ok(plan)
+}
+
+/// The directories leading to `segments`, the root's excluded.
+fn leading(segments: &[Name]) -> impl Iterator<Item = Segments> + '_ {
+    (1..segments.len()).map(|len| segments[..len].to_vec())
+}
+
+/// A listed path as the names it is made of, `.` dropped.
+fn relative(entry: &Path) -> Result<Segments, Error> {
+    let unlistable = || Error::Unlistable(entry.to_owned());
+    entry
+        .components()
+        .filter(|component| *component != Component::CurDir)
+        .map(|component| match component {
+            Component::Normal(segment) => segment
+                .to_str()
+                .and_then(|segment| Name::try_new(segment).ok())
+                .ok_or_else(unlistable),
+            _ => Err(unlistable()),
+        })
+        .collect()
+}
+
+/// `put --from`: makes the directories the list needs, then writes its
+/// files `jobs` at a time over the one session, printing each step as it
+/// is done.
+async fn put_listed(
+    session: Session,
+    dest: &str,
+    listed: Listed,
+    jobs: NonZeroUsize,
+    stdin: impl AsyncRead + Unpin,
+    format: Format,
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    let Plan { dirs, files } = plan(&listed, dest, stdin).await?;
+
+    let root = session.walk("").await?;
+    let mut nodes = BTreeMap::from([(Segments::new(), root.node)]);
+    for dir in dirs {
+        let (name, leading) = dir.split_last().expect("the root is never planned");
+        let parent = nodes[leading];
+        let (attr, created) = ensure_dir(&session, parent, name)
+            .await
+            .map_err(|e| e.at(spelled(&dir)))?;
+        if created {
+            let made = Made {
+                path: spelled(&dir),
+                created,
+                node: (&attr).into(),
+            };
+            show(out, format, &Step::Made(made))?;
+        }
+        nodes.insert(dir, attr.node);
+    }
+
+    let session = Arc::new(session);
+    let spawn = |running: &mut JoinSet<_>, upload: Upload| {
+        let (name, leading) = upload.to.split_last().expect("a file is never the root");
+        let parent = nodes[leading];
+        let name = name.clone();
+        running.spawn(upload_file(Arc::clone(&session), parent, name, upload));
+    };
+    let mut pending = files.into_values();
+    let mut running = JoinSet::new();
+    pending
+        .by_ref()
+        .take(jobs.get())
+        .for_each(|upload| spawn(&mut running, upload));
+    // The first failure stops new writes; the ones under way finish, so
+    // none is cut off part way.
+    let mut failed = None;
+    while let Some(done) = running.join_next().await {
+        let shown = joined(done).and_then(|at| show(out, format, &Step::Wrote(at)));
+        if let Err(e) = shown {
+            failed.get_or_insert(e);
+        }
+        if failed.is_none()
+            && let Some(upload) = pending.next()
+        {
+            spawn(&mut running, upload);
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// What a write task came to; a task panics only on a broken invariant,
+/// so its panic is carried on.
+fn joined(done: Result<Result<At, Error>, JoinError>) -> Result<At, Error> {
+    done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+async fn upload_file(
+    session: Arc<Session>,
+    parent: NodeId,
+    name: Name,
+    upload: Upload,
+) -> Result<At, Error> {
+    let path = spelled(&upload.to);
+    let written = async {
+        let input = tokio::fs::File::open(&upload.local).await;
+        let origin = Origin::File(upload.local);
+        let input = input.map_err(|source| Error::Input {
+            origin: origin.clone(),
+            source,
+        })?;
+        write_file(&session, parent, name, upload.mode, input, &origin).await
+    }
+    .await
+    .map_err(|e| e.at(path.clone()))?;
     Ok(At {
-        path: written,
-        node: (&attr).into(),
+        path,
+        node: (&written).into(),
     })
 }
 

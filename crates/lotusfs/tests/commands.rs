@@ -433,6 +433,128 @@ async fn put_writes_stdin_or_a_local_file_into_a_volume() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn put_from_a_list_writes_each_file_under_the_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::new().await;
+    let filer = world.start_filer();
+    let ticket = world.ticket().await;
+    world.permit("rw").await;
+    world.admitted(&["ls", &ticket]).await;
+    let on_volume = |path: &str| std::fs::read(world.volume.path().join(path)).unwrap();
+
+    let local = TempDir::new().unwrap();
+    let base = local.path().to_str().unwrap();
+    std::fs::create_dir_all(local.path().join("crate/src")).unwrap();
+    std::fs::create_dir(local.path().join("empty")).unwrap();
+    std::fs::write(local.path().join("index.html"), b"<html>").unwrap();
+    std::fs::write(local.path().join("crate/src/lib.rs.html"), b"lib").unwrap();
+    let script = local.path().join("crate/run.sh");
+    std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+    // As `find .` lists them: `./`-led, a directory among them, the
+    // destination missing, and more files than run at once.
+    let list = b"./index.html\n./crate/src/lib.rs.html\n./crate/run.sh\n./empty\n";
+    let printed = world
+        .lotusfs_fed(
+            &["put", "--from", "-", "-j", "2", &ticket, "docs/v1", base],
+            list,
+        )
+        .await
+        .unwrap();
+    assert_eq!(on_volume("docs/v1/index.html"), b"<html>");
+    assert_eq!(on_volume("docs/v1/crate/src/lib.rs.html"), b"lib");
+    assert_eq!(on_volume("docs/v1/crate/run.sh"), b"#!/bin/sh\n");
+    let mode = std::fs::metadata(world.volume.path().join("docs/v1/crate/run.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o750);
+    assert!(world.volume.path().join("docs/v1/empty").is_dir());
+
+    // Each step is printed once; the files in the order they finished.
+    let mut lines: Vec<&str> = printed.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "/docs/",
+            "/docs/v1/",
+            "/docs/v1/crate/",
+            "/docs/v1/crate/run.sh",
+            "/docs/v1/crate/src/",
+            "/docs/v1/crate/src/lib.rs.html",
+            "/docs/v1/empty/",
+            "/docs/v1/index.html",
+        ]
+    );
+
+    // Again, from a NUL-separated list file: what is there is overwritten
+    // and no directory is reported made.
+    std::fs::write(local.path().join("index.html"), b"<html>2").unwrap();
+    let list_file = TempDir::new().unwrap();
+    let list = list_file.path().join("list");
+    std::fs::write(&list, b"index.html\0crate/src/lib.rs.html\0").unwrap();
+    let printed = world
+        .lotusfs(&[
+            "put",
+            "--from",
+            list.to_str().unwrap(),
+            "-0",
+            &ticket,
+            "/docs/v1/",
+            base,
+        ])
+        .await
+        .unwrap();
+    assert_eq!(on_volume("docs/v1/index.html"), b"<html>2");
+    let mut lines: Vec<&str> = printed.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["/docs/v1/crate/src/lib.rs.html", "/docs/v1/index.html"]);
+
+    // A path that climbs out, or a file that is not there, is refused
+    // before anything is written.
+    for (list, refused) in [
+        (&b"index.html\n../escape\n"[..], "climbs"),
+        (b"index.html\n/etc/passwd\n", "absolute"),
+        (b"index.html\nmissing\n", "missing"),
+    ] {
+        let failed = world
+            .lotusfs_fed(&["put", "--from", "-", &ticket, "never", base], list)
+            .await;
+        assert!(
+            matches!(
+                failed,
+                Err(lotusfs::cli::Error::Unlistable(_) | lotusfs::cli::Error::Input { .. })
+            ),
+            "{refused}: {failed:?}"
+        );
+    }
+    assert!(!world.volume.path().join("never").exists());
+
+    // A failed write names the file it was putting.
+    world.permit("ro").await;
+    let refused = eventually(async || {
+        world
+            .lotusfs_fed(&["put", "--from", "-", &ticket, "docs/v1", base], b"index.html\n")
+            .await
+            .err()
+    })
+    .await;
+    assert!(
+        matches!(
+            refused,
+            lotusfs::cli::Error::Listed { ref path, .. } if path == "/docs/v1/index.html"
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(refused.errno(), Some(Errno::ReadOnly));
+
+    filer.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mkdir_makes_a_directory_and_with_parents_the_way_to_it() {
     let world = World::new().await;
     std::fs::write(world.volume.path().join("file"), b"").unwrap();
