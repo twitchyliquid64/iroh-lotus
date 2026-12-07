@@ -56,7 +56,7 @@ ed25519-zebra = "5.0"
 # The FUSE mount in lotusfs. Linux only, without libfuse: the kernel protocol
 # is spoken directly and `fusermount3` does the mounting.
 fuser = { version = "0.19", default-features = false }
-iroh = { version = "1.5", features = ["platform-verifier"] }
+iroh = { version = "1.6", features = ["platform-verifier"] }
 # Compile-time HTML templates for lotusweb; `axum` makes a rendered page a response.
 # errno values for the FUSE mount's replies.
 libc = "0.2"
