@@ -22,18 +22,27 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use filer_proto::{
     Close, Hello, Mode, VolumeName, Welcome,
-    fs::{Errno, Reply, Request},
+    fs::{Attr, Errno, Reply, Request},
+    push::{Digest, Put, Sealed},
     read_frame, write_frame,
 };
 use iroh::{
     Endpoint, EndpointId,
     endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt},
 };
-use tokio::{sync::watch, task::JoinSet, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+    task::JoinSet,
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::{backing::Backing, view::View};
+use crate::{
+    backing::{Backing, errno as backing_errno},
+    view::View,
+};
 
 /// The directories behind the volumes a filer serves.
 pub(crate) type Volumes = Arc<BTreeMap<VolumeName, Arc<Backing>>>;
@@ -271,7 +280,7 @@ async fn admit(
         tracing::debug!(volume = %hello.volume, reason = ?reason, "refusing client");
         Some(reason)
     })?;
-    write_frame(&mut send, &Welcome { mode })
+    write_frame(&mut send, &Welcome::new(mode))
         .await
         .map_err(|_| None)?;
     // Finished rather than dropped: a dropped stream is reset, and a reset
@@ -289,17 +298,18 @@ async fn operation(backing: Arc<Backing>, held: Mode, mut send: SendStream, mut 
             return;
         }
     };
-    let reply = if held < Mode::ReadWrite && request.mutates() {
-        Reply::Error(Errno::ReadOnly)
-    } else {
-        // The backing filesystem blocks.
-        tokio::task::spawn_blocking(move || backing.handle(request))
+    let reply = match request {
+        request if held < Mode::ReadWrite && request.mutates() => Reply::Error(Errno::ReadOnly),
+        Request::Put(put) => put_file(backing, put, &mut recv)
             .await
-            .unwrap_or_else(|e| {
-                tracing::error!(error = %e, "operation panicked");
-                Reply::Error(Errno::Io)
-            })
+            .map_or_else(Reply::Error, Reply::Attr),
+        request => blocking(move || Ok(backing.handle(request)))
+            .await
+            .unwrap_or_else(Reply::Error),
     };
+    // Whatever of a put's bytes went unread is not wanted. Failing only
+    // where the stream is already done with.
+    let _ = recv.stop(VarInt::from_u32(0));
     if let Err(error) = write_frame(&mut send, &reply).await {
         tracing::debug!(%error, "writing a reply");
         return;
@@ -308,6 +318,70 @@ async fn operation(backing: Arc<Backing>, held: Mode, mut send: SendStream, mut 
     if let Err(error) = send.finish() {
         tracing::debug!(%error, "finishing a reply");
     }
+}
+
+/// Runs `work` against the backing filesystem, which blocks.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Errno> + Send + 'static,
+) -> Result<T, Errno> {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "operation panicked");
+        Err(Errno::Io)
+    })
+}
+
+/// Serves a put: its bytes, then the digest they must hash to, into a
+/// partial file put in place only once both are in.
+async fn put_file(backing: Arc<Backing>, put: Put, recv: &mut RecvStream) -> Result<Attr, Errno> {
+    let (partial, file) = {
+        let (backing, put) = (Arc::clone(&backing), put.clone());
+        blocking(move || backing.begin_put(&put)).await?
+    };
+    let mut file = tokio::fs::File::from_std(file);
+    let digest = receive(recv, put.size, &mut file).await?;
+    file.flush().await.map_err(|_| Errno::Io)?;
+    let file = file.into_std().await;
+
+    let sealed: Sealed = read_frame(recv).await.map_err(|error| {
+        tracing::debug!(%error, "reading a put's digest");
+        Errno::Invalid
+    })?;
+    if sealed.digest != digest {
+        tracing::debug!(name = %put.name, "a put's bytes do not match its digest");
+        return Err(Errno::Invalid);
+    }
+    blocking(move || backing.finish_put(partial, file, &put, digest)).await
+}
+
+/// Copies exactly `size` bytes from `recv` into `file`, and gives their
+/// digest.
+async fn receive(
+    recv: &mut RecvStream,
+    size: u64,
+    file: &mut tokio::fs::File,
+) -> Result<Digest, Errno> {
+    let mut hasher = blake3::Hasher::new();
+    let mut body = recv.take(size);
+    let mut buf = vec![0; 256 * 1024];
+    loop {
+        let n = body.read(&mut buf).await.map_err(|error| {
+            tracing::debug!(%error, "reading a put's bytes");
+            Errno::Io
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n]).await.map_err(|error| {
+            tracing::debug!(%error, "writing a put's bytes");
+            backing_errno(error)
+        })?;
+    }
+    // Ended short of what the header said.
+    if body.limit() > 0 {
+        return Err(Errno::Invalid);
+    }
+    Ok(hasher.finalize().into())
 }
 
 #[cfg(test)]

@@ -25,9 +25,14 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod fs;
+pub mod push;
 
 /// The ALPN a filer connection is opened under.
 pub const ALPN: &[u8] = b"lotus-filer/0";
+
+/// What this build of the protocol speaks, as a [`Welcome`] says it: 0
+/// for the operations of [`fs`] alone, 1 for [`push`] besides.
+pub const REVISION: u32 = 1;
 
 /// The largest frame body either side will read or write.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
@@ -102,6 +107,25 @@ pub struct Welcome {
     /// grant that later widens is picked up by reconnecting.
     #[cbor(key = 1)]
     pub mode: Mode,
+    /// The [`REVISION`] the filer speaks. `None` from a filer that
+    /// predates saying: revision 0.
+    #[cbor(key = 2)]
+    pub revision: Option<u32>,
+}
+
+impl Welcome {
+    /// A welcome at `mode` from a filer of this build.
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            revision: Some(REVISION),
+        }
+    }
+
+    /// The revision the filer speaks.
+    pub fn revision(&self) -> u32 {
+        self.revision.unwrap_or(0)
+    }
 }
 
 /// Why the filer closed a connection, as the QUIC application close code
@@ -247,23 +271,37 @@ mod tests {
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &hello).await.unwrap();
-        write_frame(
-            &mut buf,
-            &Welcome {
-                mode: Mode::ReadOnly,
-            },
-        )
-        .await
-        .unwrap();
+        write_frame(&mut buf, &Welcome::new(Mode::ReadOnly))
+            .await
+            .unwrap();
 
         let mut reader = buf.as_slice();
         assert_eq!(read_frame::<Hello, _>(&mut reader).await.unwrap(), hello);
         assert_eq!(
             read_frame::<Welcome, _>(&mut reader).await.unwrap(),
-            Welcome {
-                mode: Mode::ReadOnly
-            }
+            Welcome::new(Mode::ReadOnly)
         );
+    }
+
+    /// A filer that predates revisions sends a welcome without one.
+    #[tokio::test]
+    async fn a_welcome_without_a_revision_is_revision_zero() {
+        #[derive(Cbor)]
+        struct Old {
+            #[cbor(key = 1)]
+            mode: Mode,
+        }
+        let mut buf = Vec::new();
+        write_frame(
+            &mut buf,
+            &Old {
+                mode: Mode::ReadWrite,
+            },
+        )
+        .await
+        .unwrap();
+        let welcome = read_frame::<Welcome, _>(&mut buf.as_slice()).await.unwrap();
+        assert_eq!((welcome.mode, welcome.revision()), (Mode::ReadWrite, 0));
     }
 
     #[tokio::test]

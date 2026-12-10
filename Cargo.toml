@@ -49,6 +49,8 @@ clap_complete = { version = "4.6" }
 # Invite strings: base32, no padding.
 data-encoding = "2.11"
 dirs = "7.0"
+# Stream combinators: the pipeline of `lotusfs put --from`.
+futures = "0.3"
 # ZIP 215 verification: see "Signature verification" in AGENTS.md.
 ed25519-zebra = "5.0"
 # `platform-verifier`: relay, pkarr and DNS-over-HTTPS TLS trust the host's CA

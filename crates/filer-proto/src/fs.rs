@@ -16,6 +16,8 @@
 
 use cbor2::Cbor;
 use nutype::nutype;
+
+use crate::push::{Offers, OffersResponse, Put};
 /// File contents on the wire: one byte string.
 pub use serde_bytes::ByteBuf;
 
@@ -327,6 +329,11 @@ pub enum Request {
     Symlink(Symlink),
     ReadLink(ReadLink),
     Fsync(Fsync),
+    /// From [`REVISION`](crate::REVISION) 1.
+    Offers(Offers),
+    /// From [`REVISION`](crate::REVISION) 1. Its stream carries the file's
+    /// bytes after it; see [`push`](crate::push).
+    Put(Put),
 }
 
 impl Request {
@@ -338,7 +345,8 @@ impl Request {
             | Request::GetAttr(_)
             | Request::ReadDir(_)
             | Request::Read(_)
-            | Request::ReadLink(_) => false,
+            | Request::ReadLink(_)
+            | Request::Offers(_) => false,
             Request::SetAttr(_)
             | Request::Write(_)
             | Request::Create(_)
@@ -347,7 +355,8 @@ impl Request {
             | Request::Rmdir(_)
             | Request::Rename(_)
             | Request::Symlink(_)
-            | Request::Fsync(_) => true,
+            | Request::Fsync(_)
+            | Request::Put(_) => true,
         }
     }
 }
@@ -381,6 +390,7 @@ pub enum Reply {
     Link(String),
     Done(Done),
     Error(Errno),
+    Offers(OffersResponse),
 }
 
 /// The operation was carried out and has nothing to say.

@@ -28,7 +28,7 @@ use tokio::{sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 pub mod backing;
-pub use backing::Backing;
+pub use backing::{Backing, PARTIAL_SUFFIX};
 
 pub mod cli;
 pub use filer_ledger as ledger;

@@ -17,11 +17,12 @@ use filer_proto::{
         Attr, ByteBuf, DirEntry, DirPage, Errno, Lookup, MAX_DIR_PAGE, MAX_IO_LEN, Name, NodeId,
         ReadDir, Reply, Request, Write,
     },
+    push::{Offer, Offers, Put, Sealed, Verdict},
     read_frame, write_frame,
 };
 use iroh::{
     Endpoint,
-    endpoint::{Connection, ConnectionError},
+    endpoint::{Connection, ConnectionError, SendStream},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -55,6 +56,9 @@ pub enum Error {
     /// The filer answered with something the operation does not end in.
     #[error("the filer answered out of turn")]
     Unexpected,
+    /// The filer predates the operation.
+    #[error("the filer speaks protocol revision {has}; this needs {needs}: upgrade filerd")]
+    Outdated { has: u32, needs: u32 },
 }
 
 impl Error {
@@ -78,6 +82,51 @@ pub enum CopyError {
     Filer(#[from] Error),
 }
 
+/// How an attempt at a put failed short of an answer.
+enum PutCut {
+    /// What was being put could not be read.
+    Read(io::Error),
+    Cut(Error),
+}
+
+/// Sends `put`'s header, `put.size` bytes of `input` and their digest.
+async fn send_put(
+    send: &mut SendStream,
+    put: &Put,
+    input: impl AsyncRead + Unpin,
+) -> Result<(), PutCut> {
+    write_frame(send, &Request::Put(put.clone()))
+        .await
+        .map_err(|e| PutCut::Cut(Error::Frame(e)))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut body = input.take(put.size);
+    let mut buf = vec![0; MAX_IO_LEN as usize];
+    loop {
+        let n = body.read(&mut buf).await.map_err(PutCut::Read)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        send.write_all(&buf[..n])
+            .await
+            .map_err(|e| PutCut::Cut(Error::Frame(FrameError::Io(e.into()))))?;
+    }
+    if body.limit() > 0 {
+        return Err(PutCut::Read(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the file shrank while it was being put",
+        )));
+    }
+    let sealed = Sealed {
+        digest: hasher.finalize().into(),
+    };
+    write_frame(send, &sealed)
+        .await
+        .map_err(|e| PutCut::Cut(Error::Frame(e)))?;
+    send.finish()
+        .map_err(|e| PutCut::Cut(Error::Frame(FrameError::Io(io::Error::other(e)))))
+}
+
 /// How an attempt at an operation failed short of an answer.
 struct Cut {
     error: Error,
@@ -91,9 +140,9 @@ pub struct Session {
     endpoint: Endpoint,
     volume: VolumeName,
     locate: Box<dyn Locate>,
-    /// The connection in use and the mode it was welcomed at; `None`
-    /// until first needed and after it is lost.
-    link: Mutex<Option<(Connection, Mode)>>,
+    /// The connection in use and how it was welcomed; `None` until first
+    /// needed and after it is lost.
+    link: Mutex<Option<(Connection, Welcome)>>,
 }
 
 impl Session {
@@ -117,17 +166,31 @@ impl Session {
     /// Makes sure there is a connection, and says what the filer permits
     /// on it.
     pub async fn connect(&self) -> Result<Mode, Error> {
-        self.link().await.map(|(_, mode)| mode)
+        self.welcome().await.map(|welcome| welcome.mode)
+    }
+
+    /// Makes sure there is a connection, and gives the filer's welcome on
+    /// it: what it permits, and what it speaks.
+    pub async fn welcome(&self) -> Result<Welcome, Error> {
+        self.link().await.map(|(_, welcome)| welcome)
+    }
+
+    /// Fails unless the filer speaks protocol revision `needs`.
+    pub async fn require(&self, needs: u32) -> Result<(), Error> {
+        match self.welcome().await?.revision() {
+            has if has < needs => Err(Error::Outdated { has, needs }),
+            _ => Ok(()),
+        }
     }
 
     /// The connection in use, dialled and welcomed first where there is
     /// none.
-    async fn link(&self) -> Result<(Connection, Mode), Error> {
+    async fn link(&self) -> Result<(Connection, Welcome), Error> {
         let mut link = self.link.lock().await;
-        if let Some((conn, mode)) = link.as_ref()
+        if let Some((conn, welcome)) = link.as_ref()
             && conn.close_reason().is_none()
         {
-            return Ok((conn.clone(), *mode));
+            return Ok((conn.clone(), *welcome));
         }
         let filer = self
             .locate
@@ -139,14 +202,19 @@ impl Session {
             .connect(filer, ALPN)
             .await
             .map_err(|e| Error::Connect(Box::new(e)))?;
-        let mode = Self::greet(&conn, &self.volume).await?;
-        tracing::debug!(volume = %self.volume, %mode, "connected to the filer");
-        *link = Some((conn.clone(), mode));
-        Ok((conn, mode))
+        let welcome = Self::greet(&conn, &self.volume).await?;
+        tracing::debug!(
+            volume = %self.volume,
+            mode = %welcome.mode,
+            revision = welcome.revision(),
+            "connected to the filer"
+        );
+        *link = Some((conn.clone(), welcome));
+        Ok((conn, welcome))
     }
 
     /// Names the volume and reads the filer's welcome.
-    async fn greet(conn: &Connection, volume: &VolumeName) -> Result<Mode, Error> {
+    async fn greet(conn: &Connection, volume: &VolumeName) -> Result<Welcome, Error> {
         let greeted = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(lost)?;
             write_frame(
@@ -162,7 +230,7 @@ impl Session {
                 .map_err(Error::Frame)
         };
         match greeted.await {
-            Ok(welcome) => Ok(welcome.mode),
+            Ok(welcome) => Ok(welcome),
             // A filer that refuses says so by closing, which reads here as
             // a broken stream; the close itself has the reason.
             Err(error) => Err(match timeout(CLOSE_GRACE, conn.closed()).await {
@@ -287,6 +355,82 @@ impl Session {
             if !more {
                 return Ok(entries);
             }
+        }
+    }
+
+    /// What the filer holds where each of `offers` would go, in their
+    /// order. [`MAX_OFFERS`](filer_proto::push::MAX_OFFERS) at most.
+    pub async fn offers(&self, offers: Vec<Offer>) -> Result<Vec<Verdict>, Error> {
+        self.require(1).await?;
+        let count = offers.len();
+        match self.call(Request::Offers(Offers { offers })).await? {
+            Reply::Offers(response) if response.verdicts.len() == count => Ok(response.verdicts),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Writes the file `put` names whole, from what `open` gives: exactly
+    /// `put.size` bytes of it, which the filer puts in place only once
+    /// they are all in. A put cut off with its connection is made again
+    /// once, from a fresh `open`: it replaces the file whole or not at
+    /// all, so making it twice is making it once.
+    pub async fn put<R: AsyncRead + Unpin>(
+        &self,
+        put: Put,
+        open: impl AsyncFn() -> io::Result<R>,
+    ) -> Result<Attr, CopyError> {
+        self.require(1).await?;
+        let reply = match self.attempt_put(&put, &open).await {
+            Err(PutCut::Cut(error)) => {
+                tracing::debug!(%error, "putting again on a fresh connection");
+                self.attempt_put(&put, &open).await
+            }
+            first => first,
+        };
+        match reply {
+            Ok(Reply::Attr(attr)) => Ok(attr),
+            Ok(other) => Err(unexpected(other).into()),
+            Err(PutCut::Read(e)) => Err(CopyError::Read(e)),
+            Err(PutCut::Cut(e)) => Err(e.into()),
+        }
+    }
+
+    /// One attempt at `put` over the connection in use.
+    async fn attempt_put<R: AsyncRead + Unpin>(
+        &self,
+        put: &Put,
+        open: &impl AsyncFn() -> io::Result<R>,
+    ) -> Result<Reply, PutCut> {
+        let input = open().await.map_err(PutCut::Read)?;
+        let (conn, _) = self.link().await.map_err(PutCut::Cut)?;
+        let (mut send, mut recv) = match conn.open_bi().await {
+            Ok(stream) => stream,
+            Err(e) => {
+                self.drop_link(&conn).await;
+                return Err(PutCut::Cut(lost(e)));
+            }
+        };
+        let unsent = match send_put(&mut send, put, input).await {
+            Ok(()) => None,
+            Err(PutCut::Cut(e)) => Some(e),
+            Err(PutCut::Read(e)) => {
+                // Unsealed, the filer never puts what it got in place.
+                // Failing only on a stream already gone.
+                let _ = send.reset(0u32.into());
+                return Err(PutCut::Read(e));
+            }
+        };
+        // A filer that refuses part way stops the stream and answers at
+        // once, so its answer is read whether or not the bytes all went.
+        match read_frame::<Reply, _>(&mut recv).await {
+            Ok(reply) => Ok(reply),
+            Err(error) => Err(PutCut::Cut(match conn.close_reason() {
+                Some(closed) => {
+                    self.drop_link(&conn).await;
+                    lost(closed)
+                }
+                None => unsent.unwrap_or(Error::Frame(error)),
+            })),
         }
     }
 

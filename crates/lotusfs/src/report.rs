@@ -178,19 +178,45 @@ impl Report for Made {
     }
 }
 
-/// One step of `put --from`, printed as it is taken: a file written, or a
-/// directory made.
+/// What `put --from` did with a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// Sent it: the filer held something else, or nothing.
+    Wrote,
+    /// Set its mode and modification time: the filer held its contents.
+    Touched,
+    /// Nothing: the filer held it as it is.
+    Kept,
+}
+
+/// A file as `put --from` left it.
+#[derive(Debug, Serialize)]
+pub struct Pushed {
+    pub path: String,
+    pub action: Action,
+    #[serde(flatten)]
+    pub node: Node,
+}
+
+/// One step of `put --from`, printed as it is taken: a file settled, or a
+/// directory made. In text, only a file written is.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Step {
-    Wrote(At),
+    File(Pushed),
     Made(Made),
 }
 
 impl Report for Step {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         match self {
-            Step::Wrote(at) => writeln!(out, "{}", at.path),
+            Step::File(Pushed {
+                path,
+                action: Action::Wrote,
+                ..
+            }) => writeln!(out, "{path}"),
+            Step::File(_) => Ok(()),
             Step::Made(made) => writeln!(out, "{}/", made.path.trim_end_matches('/')),
         }
     }

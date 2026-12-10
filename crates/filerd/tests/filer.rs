@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use filer_client::Session;
 use filer_proto::{
-    Close, Hello, Mode, VolumeName, Welcome,
-    fs::{Create, Errno, Lookup, Name, NodeId, Read, Reply, Request, Write},
+    Close, Hello, Mode, REVISION, VolumeName, Welcome,
+    fs::{Create, Errno, Lookup, Name, NodeId, Read, Reply, Request, Time, Write},
+    push::{Digest, Offer, Put, Sealed, Verdict},
     read_frame, write_frame,
 };
 use filerd::{
@@ -649,6 +650,226 @@ async fn a_session_refused_says_why() {
             Err(filer_client::Error::Refused(Close::NotPermitted))
         ),
         "{refused:?}"
+    );
+
+    handle.shutdown().await;
+}
+
+fn offer(name_: &str, contents: &[u8]) -> Offer {
+    Offer {
+        parent: NodeId::ROOT,
+        name: name(name_),
+        size: contents.len() as u64,
+        digest: Digest::of(contents),
+    }
+}
+
+fn put_of(name_: &str, contents: &[u8]) -> Put {
+    Put {
+        parent: NodeId::ROOT,
+        name: name(name_),
+        size: contents.len() as u64,
+        mode: 0o640,
+        mtime: Time {
+            secs: 1_000_000,
+            nanos: 7,
+        },
+    }
+}
+
+/// The partial files left in the volume's root.
+fn partials(daemon: &Daemon) -> Vec<String> {
+    std::fs::read_dir(daemon.volume.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(filerd::PARTIAL_SUFFIX))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_session_puts_only_what_the_filer_lacks() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let endpoint = endpoint(&network, secret(1)).await;
+    let writer = client_endpoint(&network, 2).await;
+    let reader = client_endpoint(&network, 3).await;
+    let handle = shared(&daemon, &endpoint, writer.id(), reader.id()).await;
+    let at = |name: &str| daemon.volume.path().join(name);
+    std::fs::write(at("same"), b"unchanged").unwrap();
+    std::fs::write(at("longer"), b"was longer than now").unwrap();
+    std::fs::write(at("edited"), b"old text").unwrap();
+    std::fs::create_dir(at("dir")).unwrap();
+    let session = session(&writer, endpoint.id());
+    assert_eq!(session.welcome().await.unwrap().revision(), REVISION);
+
+    let verdicts = session
+        .offers(vec![
+            offer("same", b"unchanged"),
+            offer("longer", b"short"),
+            offer("edited", b"new text"),
+            offer("missing", b"fresh"),
+            offer("dir", b"x"),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        matches!(&verdicts[0], Verdict::Same(attr) if attr.size == 9),
+        "{verdicts:?}"
+    );
+    assert!(
+        matches!(&verdicts[1], Verdict::Differs(d) if d.digest.is_none()),
+        "a size that differs is not hashed: {verdicts:?}"
+    );
+    assert!(
+        matches!(&verdicts[2], Verdict::Differs(d) if d.digest == Some(Digest::of(b"old text"))),
+        "{verdicts:?}"
+    );
+    assert!(matches!(verdicts[3], Verdict::Missing(_)), "{verdicts:?}");
+    assert_eq!(verdicts[4], Verdict::Refused(Errno::IsDir));
+
+    for (name, contents) in [("edited", &b"new text"[..]), ("missing", b"fresh")] {
+        let put = put_of(name, contents);
+        let attr = session
+            .put(put.clone(), async || Ok(contents))
+            .await
+            .unwrap();
+        assert_eq!(
+            (attr.size, attr.mode, attr.mtime),
+            (contents.len() as u64, 0o640, put.mtime)
+        );
+        assert_eq!(std::fs::read(at(name)).unwrap(), contents);
+    }
+    let verdicts = session
+        .offers(vec![
+            offer("edited", b"new text"),
+            offer("missing", b"fresh"),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        verdicts.iter().all(|v| matches!(v, Verdict::Same(_))),
+        "{verdicts:?}"
+    );
+    assert_eq!(partials(&daemon), Vec::<String>::new());
+
+    handle.shutdown().await;
+}
+
+/// The bytes a put sends, then `sealed` as their digest.
+async fn raw_put(conn: &Connection, put: &Put, contents: &[u8], sealed: Digest) -> Reply {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Put(put.clone()))
+        .await
+        .unwrap();
+    send.write_all(contents).await.unwrap();
+    write_frame(&mut send, &Sealed { digest: sealed })
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    timeout(GRACE, read_frame(&mut recv))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_put_whose_bytes_do_not_match_its_digest_leaves_what_was_there() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let endpoint = endpoint(&network, secret(1)).await;
+    let writer = client_endpoint(&network, 2).await;
+    let reader = client_endpoint(&network, 3).await;
+    let handle = shared(&daemon, &endpoint, writer.id(), reader.id()).await;
+    std::fs::write(daemon.volume.path().join("notes"), b"as it was").unwrap();
+    let (conn, _) = connect(&writer, endpoint.id()).await.unwrap();
+
+    let put = put_of("notes", b"tampered");
+    let reply = raw_put(&conn, &put, b"tampered", Digest::of(b"something else")).await;
+
+    assert_eq!(reply, Reply::Error(Errno::Invalid));
+    assert_eq!(
+        std::fs::read(daemon.volume.path().join("notes")).unwrap(),
+        b"as it was"
+    );
+    assert_eq!(partials(&daemon), Vec::<String>::new());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_put_cut_off_leaves_what_was_there() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let endpoint = endpoint(&network, secret(1)).await;
+    let writer = client_endpoint(&network, 2).await;
+    let reader = client_endpoint(&network, 3).await;
+    let handle = shared(&daemon, &endpoint, writer.id(), reader.id()).await;
+    std::fs::write(daemon.volume.path().join("notes"), b"as it was").unwrap();
+    let (conn, _) = connect(&writer, endpoint.id()).await.unwrap();
+
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Request::Put(put_of("notes", &[0; 1000])))
+        .await
+        .unwrap();
+    send.write_all(&[0; 10]).await.unwrap();
+    // The partial is made before the bytes arrive; wait for it.
+    timeout(GRACE, async {
+        while partials(&daemon).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    send.reset(0u32.into()).unwrap();
+
+    timeout(GRACE, async {
+        while !partials(&daemon).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read(daemon.volume.path().join("notes")).unwrap(),
+        b"as it was"
+    );
+
+    handle.shutdown().await;
+}
+
+/// Refused at once, without the filer reading what would be written —
+/// more than a stream's window, so the client would stall were it not
+/// told.
+#[tokio::test]
+async fn a_read_only_client_cannot_put() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let endpoint = endpoint(&network, secret(1)).await;
+    let writer = client_endpoint(&network, 2).await;
+    let reader = client_endpoint(&network, 3).await;
+    let handle = shared(&daemon, &endpoint, writer.id(), reader.id()).await;
+    let session = session(&reader, endpoint.id());
+    let big = vec![7u8; 8 << 20];
+
+    let refused = timeout(
+        GRACE,
+        session.put(put_of("planted", &big), async || Ok(big.as_slice())),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(
+            refused,
+            Err(filer_client::CopyError::Filer(ref e)) if e.errno() == Some(Errno::ReadOnly)
+        ),
+        "{refused:?}"
+    );
+    assert!(!daemon.volume.path().join("planted").exists());
+    let verdicts = session.offers(vec![offer("planted", b"x")]).await.unwrap();
+    assert!(
+        matches!(verdicts[0], Verdict::Missing(_)),
+        "offers change nothing, so a reader may make them"
     );
 
     handle.shutdown().await;

@@ -490,7 +490,7 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
         ]
     );
 
-    // Again, from a NUL-separated list file: what is there is overwritten
+    // Again, from a NUL-separated list file: only what changed is sent,
     // and no directory is reported made.
     std::fs::write(local.path().join("index.html"), b"<html>2").unwrap();
     let list_file = TempDir::new().unwrap();
@@ -509,12 +509,48 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
         .await
         .unwrap();
     assert_eq!(on_volume("docs/v1/index.html"), b"<html>2");
-    let mut lines: Vec<&str> = printed.lines().collect();
-    lines.sort_unstable();
+    assert_eq!(printed, "/docs/v1/index.html\n");
+
+    // Under --json every file is reported, with what was done to it: a
+    // file whose contents the filer holds is not sent again, only given
+    // its mode.
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(local.path().join("crate/src/lib.rs.html"), b"lib2").unwrap();
+    let printed = world
+        .lotusfs_fed(
+            &["put", "--json", "--from", "-", &ticket, "docs/v1", base],
+            b"index.html\ncrate/run.sh\ncrate/src/lib.rs.html\n",
+        )
+        .await
+        .unwrap();
+    let mut actions: Vec<(String, String)> = printed
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|step| {
+            (
+                step["path"].as_str().unwrap().to_owned(),
+                step["action"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    actions.sort_unstable();
     assert_eq!(
-        lines,
-        ["/docs/v1/crate/src/lib.rs.html", "/docs/v1/index.html"]
+        actions,
+        [
+            ("/docs/v1/crate/run.sh".to_owned(), "touched".to_owned()),
+            (
+                "/docs/v1/crate/src/lib.rs.html".to_owned(),
+                "wrote".to_owned()
+            ),
+            ("/docs/v1/index.html".to_owned(), "kept".to_owned()),
+        ]
     );
+    let mode = std::fs::metadata(world.volume.path().join("docs/v1/crate/run.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert_eq!(on_volume("docs/v1/crate/src/lib.rs.html"), b"lib2");
 
     // A path that climbs out, or a file that is not there, is refused
     // before anything is written.
@@ -537,6 +573,7 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
     assert!(!world.volume.path().join("never").exists());
 
     // A failed write names the file it was putting.
+    std::fs::write(local.path().join("index.html"), b"<html>3").unwrap();
     world.permit("ro").await;
     let refused = eventually(async || {
         world
@@ -556,6 +593,95 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
         "{refused:?}"
     );
     assert_eq!(refused.errno(), Some(Errno::ReadOnly));
+
+    filer.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn put_of_several_local_files_sends_only_what_changed() {
+    let world = World::new().await;
+    let filer = world.start_filer();
+    let ticket = world.ticket().await;
+    world.permit("rw").await;
+    world.admitted(&["ls", &ticket]).await;
+    let on_volume = |path: &str| std::fs::read(world.volume.path().join(path)).unwrap();
+
+    let local = TempDir::new().unwrap();
+    let at = |name: &str| local.path().join(name);
+    std::fs::create_dir(at("sub")).unwrap();
+    std::fs::write(at("a.txt"), b"alpha").unwrap();
+    std::fs::write(at("sub/b.txt"), b"beta").unwrap();
+    let (a, b) = (
+        at("a.txt").to_str().unwrap().to_owned(),
+        at("sub/b.txt").to_str().unwrap().to_owned(),
+    );
+
+    // Into a directory made for them, each under its own name.
+    let printed = world
+        .lotusfs(&["put", &ticket, "out/new", &a, &b])
+        .await
+        .unwrap();
+    assert_eq!(on_volume("out/new/a.txt"), b"alpha");
+    assert_eq!(on_volume("out/new/b.txt"), b"beta");
+    let mut lines: Vec<&str> = printed.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        ["/out/", "/out/new/", "/out/new/a.txt", "/out/new/b.txt"]
+    );
+
+    // Again, with one changed: only that one is sent.
+    std::fs::write(at("a.txt"), b"alpha2").unwrap();
+    let printed = world
+        .lotusfs(&["put", &ticket, "out/new", &a, &b])
+        .await
+        .unwrap();
+    assert_eq!(printed, "/out/new/a.txt\n");
+    assert_eq!(on_volume("out/new/a.txt"), b"alpha2");
+
+    // One alone, unchanged, under another name: sent, then kept.
+    for action in ["wrote", "kept"] {
+        let printed = world
+            .lotusfs(&["put", "--json", &ticket, "out/renamed", &b])
+            .await
+            .unwrap();
+        let step: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(
+            (step["path"].as_str(), step["action"].as_str()),
+            (Some("/out/renamed"), Some(action))
+        );
+    }
+    assert_eq!(on_volume("out/renamed"), b"beta");
+
+    // What makes no sense says so before the volume is touched.
+    std::fs::write(at("b.txt"), b"another beta").unwrap();
+    let other_b = at("b.txt").to_str().unwrap().to_owned();
+    let sub = at("sub").to_str().unwrap().to_owned();
+    for (args, what) in [
+        (vec![a.as_str(), "-"], "standard input among files"),
+        (vec![b.as_str(), other_b.as_str()], "two files of one name"),
+        (vec![a.as_str(), sub.as_str()], "a directory"),
+    ] {
+        let failed = world
+            .lotusfs(&[&["put", &ticket, "never"][..], &args].concat())
+            .await;
+        assert!(
+            matches!(
+                failed,
+                Err(lotusfs::cli::Error::StdinAmongFiles
+                    | lotusfs::cli::Error::Collides { .. }
+                    | lotusfs::cli::Error::Input { .. })
+            ),
+            "{what}: {failed:?}"
+        );
+    }
+    assert!(!world.volume.path().join("never").exists());
+    assert!(matches!(
+        world
+            .lotusfs(&["put", "--from", "-", &ticket, "never", &a, &b])
+            .await,
+        Err(lotusfs::cli::Error::ManyBases)
+    ));
 
     filer.stop().await;
 }

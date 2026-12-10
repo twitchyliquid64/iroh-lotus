@@ -37,10 +37,13 @@ use cap_std::{
         OpenOptionsExt, Permissions, PermissionsExt,
     },
 };
-use filer_proto::fs::{
-    Attr, ByteBuf, Create, DirEntry, DirPage, Done, Errno, Fsync, GetAttr, Kind, Lookup,
-    MAX_DIR_PAGE, MAX_IO_LEN, MAX_TARGET_LEN, Mkdir, Name, NodeId, Read, ReadDir, ReadLink, Rename,
-    Reply, Request, Rmdir, SetAttr, Symlink, Time, Unlink, Write,
+use filer_proto::{
+    fs::{
+        Attr, ByteBuf, Create, DirEntry, DirPage, Done, Errno, Fsync, GetAttr, Kind, Lookup,
+        MAX_DIR_PAGE, MAX_IO_LEN, MAX_TARGET_LEN, Mkdir, Name, NodeId, Read, ReadDir, ReadLink,
+        Rename, Reply, Request, Rmdir, SetAttr, Symlink, Time, Unlink, Write,
+    },
+    push::{Differs, Digest, MAX_OFFERS, Missing, Offer, Offers, OffersResponse, Put, Verdict},
 };
 
 /// The permission bits a client may set.
@@ -49,6 +52,10 @@ const MODE_MASK: u32 = 0o7777;
 /// How deep a remembered place may sit below the root before it is taken
 /// for a loop in the memory rather than a path.
 const MAX_DEPTH: usize = 4096;
+
+/// What a put is written to until it is complete: `.<random>` then this,
+/// beside its destination.
+pub const PARTIAL_SUFFIX: &str = ".lotusfs-part";
 
 /// Where a node was last found.
 #[derive(Debug, Clone)]
@@ -69,6 +76,52 @@ pub struct Backing {
     /// Never pruned: an entry is a few dozen bytes, and one for a file
     /// that is gone only costs that.
     places: Mutex<HashMap<NodeId, Place>>,
+    /// The digests of files' contents, as they stood when hashed. Never
+    /// pruned, as `places` is not.
+    digests: Mutex<HashMap<NodeId, (Stamp, Digest)>>,
+}
+
+/// What a file's contents are known by between hashings: any write
+/// moves its ctime, and nobody can set a ctime back.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    mtime: Time,
+    ctime: Time,
+}
+
+impl From<&Attr> for Stamp {
+    fn from(attr: &Attr) -> Self {
+        Self {
+            size: attr.size,
+            mtime: attr.mtime,
+            ctime: attr.ctime,
+        }
+    }
+}
+
+/// A put under way: the partial file beside its destination, removed when
+/// dropped unless it was put in place.
+#[derive(Debug)]
+pub struct Partial {
+    /// The directory the file goes in, held open so neither the partial
+    /// nor its rename is resolved by path again.
+    dir: Dir,
+    parent: NodeId,
+    temp: String,
+    name: Name,
+    done: bool,
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        // A single unlink, on whatever thread drops it.
+        if !self.done
+            && let Err(error) = self.dir.remove_file(&self.temp)
+        {
+            tracing::warn!(%error, temp = %self.temp, "removing a partial put");
+        }
+    }
 }
 
 impl Backing {
@@ -81,6 +134,7 @@ impl Backing {
             dev: meta.dev(),
             root,
             places: Mutex::new(HashMap::new()),
+            digests: Mutex::new(HashMap::new()),
         })
     }
 
@@ -101,6 +155,10 @@ impl Backing {
             Request::Symlink(r) => self.symlink(r).map(Reply::Attr),
             Request::ReadLink(r) => self.read_link(r).map(Reply::Link),
             Request::Fsync(r) => self.fsync(r).map(done),
+            Request::Offers(r) => self.offers(r).map(Reply::Offers),
+            // Its bytes follow it on the stream, which is the caller's to
+            // read: see `begin_put`.
+            Request::Put(_) => Err(Errno::Invalid),
         };
         outcome.unwrap_or_else(Reply::Error)
     }
@@ -109,6 +167,12 @@ impl Backing {
         self.places
             .lock()
             .expect("nothing panics while holding the places")
+    }
+
+    fn digests(&self) -> std::sync::MutexGuard<'_, HashMap<NodeId, (Stamp, Digest)>> {
+        self.digests
+            .lock()
+            .expect("nothing panics while holding the digests")
     }
 
     /// The id of the node `meta` describes.
@@ -437,6 +501,137 @@ impl Backing {
             .sync_all()
             .map_err(errno)
     }
+
+    fn offers(&self, r: Offers) -> Result<OffersResponse, Errno> {
+        if r.offers.len() > MAX_OFFERS as usize {
+            return Err(Errno::Invalid);
+        }
+        let verdicts = r
+            .offers
+            .into_iter()
+            .map(|offer| self.verdict(offer).unwrap_or_else(Verdict::Refused))
+            .collect();
+        Ok(OffersResponse { verdicts })
+    }
+
+    /// What is where `offer` would go, against what it offers.
+    fn verdict(&self, offer: Offer) -> Result<Verdict, Errno> {
+        let path = self.child(offer.parent, &offer.name)?;
+        let meta = match self.stat(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Verdict::Missing(Missing {}));
+            }
+            Err(e) => return Err(errno(e)),
+        };
+        let attr = self.enter(offer.parent, offer.name, &meta)?;
+        let digest = match attr.kind {
+            Kind::Dir => return Err(Errno::IsDir),
+            Kind::File if attr.size == offer.size => Some(self.digest(&attr)?),
+            Kind::File | Kind::Symlink => None,
+        };
+        Ok(match digest {
+            Some(digest) if digest == offer.digest => Verdict::Same(attr),
+            digest => Verdict::Differs(Differs { attr, digest }),
+        })
+    }
+
+    /// The digest of the file `attr` describes, hashed again only where
+    /// it changed since it last was.
+    fn digest(&self, attr: &Attr) -> Result<Digest, Errno> {
+        let stamp = Stamp::from(attr);
+        if let Some((known, digest)) = self.digests().get(&attr.node)
+            && *known == stamp
+        {
+            return Ok(*digest);
+        }
+        let mut file = self.open_file(attr.node, OpenOptions::new().read(true))?;
+        let digest = blake3::Hasher::new()
+            .update_reader(&mut file)
+            .map_err(errno)?
+            .finalize()
+            .into();
+        // Kept only where nothing wrote to it while it was read.
+        let after = self.get_attr(GetAttr { node: attr.node })?;
+        if Stamp::from(&after) == stamp {
+            self.digests().insert(attr.node, (stamp, digest));
+        }
+        Ok(digest)
+    }
+
+    /// Starts `put`: opens the partial file its bytes are written to,
+    /// beside where it goes.
+    pub fn begin_put(&self, put: &Put) -> Result<(Partial, std::fs::File), Errno> {
+        let (path, meta) = self.find(put.parent)?;
+        if !meta.is_dir() {
+            return Err(Errno::NotDir);
+        }
+        match self.stat(path.join(put.name.as_str())) {
+            Ok(there) if there.is_dir() => return Err(Errno::IsDir),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(errno(e)),
+        }
+        let dir = self.root.open_dir_nofollow(&path).map_err(errno)?;
+        let opened = dir.dir_metadata().map_err(errno)?;
+        if opened.ino() != meta.ino() || opened.dev() != meta.dev() {
+            return Err(Errno::Stale);
+        }
+        let temp = format!(".{:016x}{PARTIAL_SUFFIX}", rand::random::<u64>());
+        // Writable whatever mode it is to be left with; that is set last.
+        let file = dir
+            .open_with(
+                &temp,
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .follow(FollowSymlinks::No),
+            )
+            .map_err(errno)?
+            .into_std();
+        let partial = Partial {
+            dir,
+            parent: put.parent,
+            temp,
+            name: put.name.clone(),
+            done: false,
+        };
+        Ok((partial, file))
+    }
+
+    /// Finishes a put whose bytes are all in `file` and hash to `digest`:
+    /// leaves it with `put`'s mode and mtime, makes it durable, and moves
+    /// it in place of what was there.
+    pub fn finish_put(
+        &self,
+        mut partial: Partial,
+        file: std::fs::File,
+        put: &Put,
+        digest: Digest,
+    ) -> Result<Attr, Errno> {
+        let mtime = system_time(put.mtime)?;
+        file.set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .map_err(errno)?;
+        let mode = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(
+            put.mode & MODE_MASK,
+        );
+        file.set_permissions(mode).map_err(errno)?;
+        file.sync_all().map_err(errno)?;
+        partial
+            .dir
+            .rename(&partial.temp, &partial.dir, partial.name.as_str())
+            .map_err(errno)?;
+        partial.done = true;
+        let meta = partial
+            .dir
+            .symlink_metadata(partial.name.as_str())
+            .map_err(errno)?;
+        let attr = self.enter(partial.parent, partial.name.clone(), &meta)?;
+        self.digests()
+            .insert(attr.node, (Stamp::from(&attr), digest));
+        Ok(attr)
+    }
 }
 
 /// Which holder of its inode number the file `meta` describes is: its
@@ -471,6 +666,11 @@ fn done(_: ()) -> Reply {
 
 /// The time `time` names, as the filesystem is asked to set it.
 fn time_spec(time: Time) -> Result<SystemTimeSpec, Errno> {
+    system_time(time).map(|at| SystemTimeSpec::Absolute(cap_std::time::SystemTime::from_std(at)))
+}
+
+/// The time `time` names.
+fn system_time(time: Time) -> Result<SystemTime, Errno> {
     if time.nanos >= 1_000_000_000 {
         return Err(Errno::Invalid);
     }
@@ -481,12 +681,11 @@ fn time_spec(time: Time) -> Result<SystemTimeSpec, Errno> {
         UNIX_EPOCH.checked_sub(since)
     };
     at.and_then(|at| at.checked_add(Duration::new(0, time.nanos)))
-        .map(|at| SystemTimeSpec::Absolute(cap_std::time::SystemTime::from_std(at)))
         .ok_or(Errno::Invalid)
 }
 
 /// What a failure of the backing filesystem is called on the wire.
-fn errno(error: io::Error) -> Errno {
+pub(crate) fn errno(error: io::Error) -> Errno {
     use io::ErrorKind as K;
     match error.kind() {
         K::NotFound => Errno::NotFound,
@@ -966,6 +1165,88 @@ mod tests {
             v.read(dir.node, 0, 10),
             Err(Errno::Stale | Errno::Invalid)
         ));
+    }
+
+    fn verdict(v: &Volume, name: &str, contents: &[u8]) -> Verdict {
+        match v.backing.handle(Request::Offers(Offers {
+            offers: vec![Offer {
+                parent: ROOT,
+                name: n(name),
+                size: contents.len() as u64,
+                digest: Digest::of(contents),
+            }],
+        })) {
+            Reply::Offers(mut response) => response.verdicts.remove(0),
+            other => panic!("expected verdicts, got {other:?}"),
+        }
+    }
+
+    /// The digest a filer remembers is of the contents as they were: a
+    /// rewrite behind its back is noticed, even one that puts the size
+    /// and modification time back.
+    #[test]
+    fn a_remembered_digest_does_not_outlive_its_contents() {
+        let v = Volume::new();
+        let at = v.dir().join("notes");
+        std::fs::write(&at, b"aaaa").unwrap();
+        assert!(matches!(verdict(&v, "notes", b"aaaa"), Verdict::Same(_)));
+
+        let mtime = std::fs::metadata(&at).unwrap().modified().unwrap();
+        // Past a tick of any filesystem's clock, so the ctime moves.
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(&at, b"bbbb").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&at)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+
+        assert!(
+            matches!(
+                verdict(&v, "notes", b"aaaa"),
+                Verdict::Differs(Differs { digest: Some(d), .. }) if d == Digest::of(b"bbbb")
+            ),
+            "the old digest was trusted"
+        );
+    }
+
+    #[test]
+    fn an_offer_where_no_directory_is_is_refused() {
+        let v = Volume::new();
+        let file = v.create(ROOT, "file");
+        let refused = v.backing.handle(Request::Offers(Offers {
+            offers: vec![Offer {
+                parent: file.node,
+                name: n("inside"),
+                size: 0,
+                digest: Digest::of(b""),
+            }],
+        }));
+        assert_eq!(
+            refused,
+            Reply::Offers(OffersResponse {
+                verdicts: vec![Verdict::Refused(Errno::NotDir)]
+            })
+        );
+    }
+
+    #[test]
+    fn a_put_given_up_on_leaves_no_partial() {
+        let v = Volume::new();
+        let put = Put {
+            parent: ROOT,
+            name: n("notes"),
+            size: 1,
+            mode: 0o644,
+            mtime: Time { secs: 0, nanos: 0 },
+        };
+        let (partial, _file) = v.backing.begin_put(&put).unwrap();
+        assert_eq!(std::fs::read_dir(v.dir()).unwrap().count(), 1);
+
+        drop(partial);
+
+        assert_eq!(std::fs::read_dir(v.dir()).unwrap().count(), 0);
     }
 
     #[test]

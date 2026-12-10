@@ -1030,6 +1030,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 name = "filer-client"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "cbor2",
  "data-encoding",
  "filer-proto",
@@ -1060,6 +1061,7 @@ dependencies = [
 name = "filer-proto"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "cbor2",
  "nutype",
  "serde",
@@ -1073,6 +1075,7 @@ dependencies = [
 name = "filerd"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "cap-fs-ext",
  "cap-std",
  "clap",
@@ -1083,6 +1086,7 @@ dependencies = [
  "iroh",
  "lotus-sdk",
  "lotusd",
+ "rand",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2197,6 +2201,7 @@ dependencies = [
 name = "lotusfs"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "chrono",
  "clap",
  "data-encoding",
@@ -2206,6 +2211,7 @@ dependencies = [
  "filer-proto",
  "filerd",
  "fuser",
+ "futures",
  "iroh",
  "libc",
  "lotus-sdk",
