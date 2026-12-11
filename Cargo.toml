@@ -71,7 +71,7 @@ rand = "0.10"
 # `bundled` pins the SQLite version instead of trusting whatever the host ships.
 # The hostname an enrolling client names itself by.
 rustix = "1.1"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 # File contents as CBOR byte strings rather than arrays of integers.
 serde_bytes = "0.11"
