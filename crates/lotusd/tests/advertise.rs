@@ -1,6 +1,7 @@
-//! A node keeping its own `cluster-nodes` listing in step with where its
-//! endpoint is reachable: what `Core::advertise` writes and refuses, and
-//! the daemon doing it unprompted over a real endpoint.
+//! Tests of a node that keeps its own `cluster-nodes` entry the same as the
+//! addresses at which its endpoint is reachable. The tests cover the writes
+//! and refusals of `Core::advertise`, and the daemon that does these updates
+//! automatically over a real endpoint.
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -15,12 +16,13 @@ use wire::{
     subkey::{Subkey, SubkeyPath},
 };
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The maximum time for a step before the test fails as hung. The value is
+/// large because it only limits a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(10);
 
-/// How long to let the daemon act on something it should ignore before
-/// concluding it did.
+/// The time that a test gives the daemon to act on an input that it must
+/// ignore. If the daemon does nothing in this time, the test concludes that
+/// it ignored the input.
 const SETTLE: Duration = Duration::from_millis(300);
 
 async fn core() -> (TempDir, Core) {
@@ -35,12 +37,13 @@ fn nodes_key() -> NamespaceKey {
     NamespaceKey::try_new(CLUSTER_NODES_KEY).unwrap()
 }
 
-/// An address for this node's own endpoint with one transport on it.
+/// An address for the endpoint of this node, with one transport.
 fn with_transport(core: &Core, port: u16) -> EndpointAddr {
     with_transports(core, [port])
 }
 
-/// An address for this node's own endpoint with one IP transport per port.
+/// An address for the endpoint of this node, with one IP transport for each
+/// port.
 fn with_transports(core: &Core, ports: impl IntoIterator<Item = u16>) -> EndpointAddr {
     EndpointAddr::from_parts(
         core.iroh_secret().public(),
@@ -50,9 +53,9 @@ fn with_transports(core: &Core, ports: impl IntoIterator<Item = u16>) -> Endpoin
     )
 }
 
-/// An address for this node's own endpoint with one relay per number.
-/// A relay makes a longer entry than an IP address does, which is what
-/// tips a wider change towards being written entry by entry.
+/// An address for the endpoint of this node, with one relay for each number.
+/// A relay entry is longer than an IP address entry. Thus a larger change is
+/// written entry by entry, and not as one array.
 fn with_relays(core: &Core, relays: impl IntoIterator<Item = u16>) -> EndpointAddr {
     EndpointAddr::from_parts(
         core.iroh_secret().public(),
@@ -66,7 +69,7 @@ fn with_relays(core: &Core, relays: impl IntoIterator<Item = u16>) -> EndpointAd
     )
 }
 
-/// The envelopes the chain gained past `head`, oldest first.
+/// Returns the envelopes that the chain added after `head`, oldest first.
 fn written_since(core: &Core, head: EnvelopeDigest) -> Vec<Envelope> {
     core.canonical_chain(None, None)
         .unwrap()
@@ -77,7 +80,7 @@ fn written_since(core: &Core, head: EnvelopeDigest) -> Vec<Envelope> {
         .collect()
 }
 
-/// The path each envelope writes, as a person reads it.
+/// Returns the path that each envelope writes, in human-readable form.
 fn written_paths(envelopes: &[Envelope]) -> Vec<String> {
     envelopes
         .iter()
@@ -93,7 +96,7 @@ fn written_paths(envelopes: &[Envelope]) -> Vec<String> {
         .collect()
 }
 
-/// What a run of envelopes costs stored and gossiped.
+/// Returns the size of a sequence of envelopes when stored and gossiped.
 fn written_bytes(envelopes: &[Envelope]) -> usize {
     envelopes
         .iter()
@@ -101,17 +104,19 @@ fn written_bytes(envelopes: &[Envelope]) -> usize {
         .sum()
 }
 
-/// The path of this node's transport array, as a person reads it.
+/// Returns the path of the transport array of this node, in human-readable
+/// form.
 fn addrs_path(core: &Core) -> String {
     format!("{}.iroh.addrs", core.key_id().to_hex().as_ref())
 }
 
-/// The `iroh` address the ledger lists this node at, if it lists it.
+/// Returns the `iroh` address of this node in the ledger, if the ledger lists
+/// the node.
 fn listed(core: &Core) -> Option<EndpointAddr> {
     core.peer_addresses().unwrap().get(&core.key_id()).cloned()
 }
 
-/// This node's whole `cluster-nodes` entry.
+/// Returns the whole `cluster-nodes` entry of this node.
 fn own_entry(core: &Core) -> Option<Value> {
     let path = SubkeyPath::try_new(vec![Subkey::Key(
         core.key_id().to_hex().as_ref().to_owned(),
@@ -223,8 +228,9 @@ async fn a_listing_under_another_endpoint_is_left_alone() {
 #[tokio::test]
 async fn a_node_that_cannot_sign_alone_leaves_the_listing_stale() {
     let (_dir, mut core) = core().await;
-    // The founding key weighs 2; a floor above it makes any lone write
-    // insufficient — including the one that would lower it back.
+    // The founding key has weight 2. A floor above 2 makes each write with
+    // one signature insufficient. This includes the write that would lower
+    // the floor again.
     core.sign_write(|prev| {
         Msg::SetNamespace(SetNamespace {
             prev,
@@ -248,15 +254,15 @@ async fn a_node_that_cannot_sign_alone_leaves_the_listing_stale() {
     assert_eq!(listed(&core), Some(stale));
 }
 
-/// A daemon on an endpoint bound to its own iroh key, on the loopback and
-/// LAN addresses of this machine: the one setup where the endpoint reports
-/// transports the genesis does not yet list.
+/// A daemon on an endpoint bound to its own iroh key, on the loopback and LAN
+/// addresses of this machine. Only in this setup does the endpoint report
+/// transports that the genesis does not list yet.
 struct Node {
     handle: ServerHandle,
     join: JoinHandle<()>,
     endpoint: Endpoint,
     id: wire::KeyId,
-    /// The key it signs the envelopes these tests write with.
+    /// The key with which the node signs the envelopes that these tests write.
     keys: lotusd::NodeKeys,
     _dir: TempDir,
 }
@@ -270,7 +276,7 @@ impl Node {
             .unwrap();
         let id = core.key_id();
         let keys = core.keys().clone();
-        // Short name on purpose: a unix socket path has to fit in SUN_LEN.
+        // The name is short because a unix socket path must fit in SUN_LEN.
         let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(core.iroh_secret().clone())
@@ -295,7 +301,7 @@ impl Node {
         }
     }
 
-    /// The address the endpoint reports right now.
+    /// Returns the address that the endpoint reports now.
     fn addr(&self) -> EndpointAddr {
         self.endpoint.addr()
     }
@@ -315,7 +321,8 @@ impl Node {
         .expect("a local endpoint reports its interface addresses")
     }
 
-    /// What the ledger lists this node at, if it lists it.
+    /// Returns the address of this node in the ledger, if the ledger lists
+    /// the node.
     async fn listed(&self) -> Option<EndpointAddr> {
         self.handle
             .peer_addresses()
@@ -347,7 +354,7 @@ impl Node {
         .unwrap_or_else(|_| panic!("timed out waiting for the publisher to be {state}"));
     }
 
-    /// Replaces this node's `cluster-nodes` with `entries`.
+    /// Replaces the `cluster-nodes` of this node with `entries`.
     async fn list(&self, entries: impl IntoIterator<Item = (wire::KeyId, EndpointAddr)>) {
         let prev = self.handle.head().await.unwrap();
         let envelope = Envelope::new(Msg::SetNamespace(SetNamespace {
@@ -458,7 +465,7 @@ async fn a_transport_that_moved_is_written_over_where_it_stands() {
 
     core.advertise(&moved).unwrap();
 
-    // Entries stand in transport order, so the lowest port is the first.
+    // The entries are in transport order, so the lowest port is first.
     assert_eq!(
         written_paths(&written_since(&core, head)),
         [format!("{}[0]", addrs_path(&core))],
@@ -516,8 +523,8 @@ async fn an_address_that_moved_wholesale_is_written_as_one_array() {
 
     core.advertise(&moved).unwrap();
 
-    // Four entries written one at a time would cost four envelopes, and
-    // an envelope costs more than the entries it saves.
+    // Four separate entry writes would need four envelopes. An envelope is
+    // larger than the entries that it saves.
     let written = written_since(&core, head);
     assert_eq!(written_paths(&written), [addrs_path(&core)]);
     let Msg::SetNamespaceKey(set) = written[0].payload() else {
@@ -536,8 +543,8 @@ async fn a_run_of_edits_is_written_gains_first_then_losses() {
     let (_dir, mut core) = core().await;
     core.advertise(&with_relays(&core, 0..10)).unwrap();
     let head = core.head();
-    // One relay moves and another goes away: two edits still cost less
-    // than restating the eight that stay.
+    // One relay moves and a different relay is removed. Two edits are still
+    // smaller than a new write of the eight relays that stay.
     let moved = with_relays(&core, (1..9).chain([99]));
 
     core.advertise(&moved).unwrap();
@@ -551,8 +558,8 @@ async fn a_run_of_edits_is_written_gains_first_then_losses() {
     assert_eq!(listed(&core), Some(moved));
 }
 
-/// What it costs to advertise the transports `to` over a listing of
-/// `from`: the bytes of every envelope it takes.
+/// Returns the cost to advertise the transports `to` over an entry of
+/// `from`: the bytes of all envelopes that the advertise needs.
 async fn cost_of_move(
     from: impl IntoIterator<Item = u16>,
     to: impl IntoIterator<Item = u16>,

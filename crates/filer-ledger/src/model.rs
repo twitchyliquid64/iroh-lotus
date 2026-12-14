@@ -1,6 +1,6 @@
-//! What the ledger says about volumes, and how it is spelled there.
+//! The ledger data about volumes, and its format in the ledger.
 //!
-//! The `filers` namespace maps a volume's name to its entry:
+//! The `filers` namespace maps the name of a volume to its entry:
 //!
 //! ```text
 //! filers.<volume>:
@@ -8,8 +8,8 @@
 //!   allowed_clients: { <name>: { endpoint_id, mode: ro | rw } } # an operator's, or an enrolled client's
 //! ```
 //!
-//! `endpoint` is an iroh address exactly as `_lotus_nodes` spells one.
-//! Everything here is pure: values in, what they mean out.
+//! `endpoint` is an iroh address, in the same format as in `_lotus_nodes`.
+//! All of this module is pure: it takes values and returns their meaning.
 
 use std::collections::BTreeMap;
 
@@ -17,31 +17,31 @@ use filer_proto::{Mode, VolumeName};
 use iroh::{EndpointAddr, EndpointId};
 use lotus_sdk::{NamespaceKey, Subkey, SubkeyPath, Value, wire::msg::ADDRS};
 
-/// The namespace volumes are listed in.
+/// The namespace that lists the volumes.
 pub const NAMESPACE: &str = "filers";
 
-/// The field of an entry naming the filer that serves the volume.
+/// The field of an entry that names the filer that serves the volume.
 pub const ENDPOINT: &str = "endpoint";
 
-/// The field of an entry naming who may connect.
+/// The field of an entry that names the clients that can connect.
 pub const ALLOWED_CLIENTS: &str = "allowed_clients";
 
-/// The field of an allowed client naming its endpoint.
+/// The field of an allowed client that names its endpoint.
 pub const ENDPOINT_ID: &str = "endpoint_id";
 
-/// The field of an allowed client saying what it may do.
+/// The field of an allowed client that gives its mode.
 pub const MODE: &str = "mode";
 
 const READ_ONLY: &str = "ro";
 const READ_WRITE: &str = "rw";
 
-/// The key of the namespace volumes are listed in.
+/// The key of the namespace that lists the volumes.
 pub fn namespace() -> NamespaceKey {
     NamespaceKey::try_new(NAMESPACE).expect("the namespace's name is static")
 }
 
-/// The path to `below` inside `volume`'s entry; the entry itself when
-/// `below` is empty.
+/// The path to `below` inside the entry of `volume`. If `below` is empty, it
+/// is the path of the entry.
 pub fn entry_path<'a>(
     volume: &'a VolumeName,
     below: impl IntoIterator<Item = &'a str>,
@@ -55,49 +55,50 @@ pub fn entry_path<'a>(
     .expect("the volume's name is a segment")
 }
 
-/// Which filer the ledger gives a volume to.
+/// The filer to which the ledger assigns a volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claim {
-    /// No filer is named.
+    /// The ledger names no filer.
     Unclaimed,
     /// The filer at this address.
     Endpoint(EndpointAddr),
-    /// Something is written where the filer is named, and it does not
-    /// read as an address. Holds why, for an operator.
+    /// The field for the filer contains a value that is not a valid address.
+    /// Contains the reason, for an operator.
     Unreadable(String),
 }
 
 impl Claim {
-    /// Whether the volume is given to the filer with endpoint id `id`.
+    /// Returns true if the volume is assigned to the filer with endpoint id `id`.
     pub fn is(&self, id: EndpointId) -> bool {
         matches!(self, Claim::Endpoint(addr) if addr.id == id)
     }
 }
 
-/// What one client may do on a volume.
+/// The permission of one client on a volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub mode: Mode,
-    /// The name the ledger lists the client under, for logs. The first,
-    /// where it is listed under several.
+    /// The name of the client in the ledger, for logs. If the ledger lists
+    /// the client under more than one name, this is the first name.
     pub name: String,
 }
 
-/// Who may connect to a volume, by the endpoint id iroh authenticates.
+/// The clients that can connect to a volume, by the endpoint id that iroh
+/// authenticates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowList(BTreeMap<EndpointId, Grant>);
 
 impl AllowList {
-    /// What `client` may do, or `None` when it is not listed.
+    /// The permission of `client`. Returns `None` if `client` is not listed.
     pub fn grant(&self, client: EndpointId) -> Option<&Grant> {
         self.0.get(&client)
     }
 
     /// Reads the `allowed_clients` map.
     ///
-    /// An entry that does not read grants nothing, and a client listed
-    /// under several names gets the least any of them grants: both err
-    /// towards refusing.
+    /// An entry that is not valid grants nothing. A client that is listed
+    /// under more than one name gets the lowest mode of those names. Both
+    /// rules prefer to refuse.
     fn parse(volume: &str, value: Option<&Value>) -> Self {
         let Some(Value::Map(clients)) = value else {
             return Self::default();
@@ -125,12 +126,12 @@ impl AllowList {
     }
 }
 
-/// An allowed client's entry, as the ledger spells one.
+/// The entry of an allowed client, in the ledger format.
 pub fn client(id: EndpointId, mode: Mode) -> Value {
     Value::from_iter([(ENDPOINT_ID, id.to_z32()), (MODE, mode_value(mode))])
 }
 
-/// A mode, as an allowed client's entry spells it.
+/// A mode, in the format of the entry of an allowed client.
 pub fn mode_value(mode: Mode) -> String {
     match mode {
         Mode::ReadOnly => READ_ONLY,
@@ -139,7 +140,7 @@ pub fn mode_value(mode: Mode) -> String {
     .to_owned()
 }
 
-/// Reads a mode as an allowed client's entry spells it: `ro` or `rw`.
+/// Reads a mode in the format of the entry of an allowed client: `ro` or `rw`.
 pub fn parse_mode(text: &str) -> Result<Mode, String> {
     match text {
         READ_ONLY => Ok(Mode::ReadOnly),
@@ -150,7 +151,7 @@ pub fn parse_mode(text: &str) -> Result<Mode, String> {
     }
 }
 
-/// Reads one allowed client's entry; `None` when it does not read.
+/// Reads the entry of one allowed client. Returns `None` if the entry is not valid.
 pub fn parse_client(client: &Value) -> Option<(EndpointId, Mode)> {
     let Value::Map(fields) = client else {
         return None;
@@ -166,7 +167,7 @@ pub fn parse_client(client: &Value) -> Option<(EndpointId, Mode)> {
     Some((id, mode))
 }
 
-/// What the ledger says about one volume.
+/// The ledger data about one volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub claim: Claim,
@@ -174,8 +175,8 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Reads `volume`'s entry out of the `filers` namespace's value;
-    /// `None` when the namespace does not list it.
+    /// Reads the entry of `volume` from the value of the `filers` namespace.
+    /// Returns `None` if the namespace does not list the volume.
     pub fn find(namespace: Option<&Value>, volume: &VolumeName) -> Option<Self> {
         match namespace {
             Some(Value::Map(volumes)) => volumes
@@ -203,8 +204,7 @@ impl Entry {
     }
 }
 
-/// The schema the `filers` namespace is held to, as `_lotus_schema` spells
-/// one.
+/// The schema of the `filers` namespace, in the format of `_lotus_schema`.
 pub fn schema() -> Value {
     fn described(kind: &str, description: &str) -> BTreeMap<String, Value> {
         BTreeMap::from([

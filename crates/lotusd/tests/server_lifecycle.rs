@@ -1,6 +1,6 @@
-//! The mainloop `Server::run` spawns must answer queries while it is up and
-//! come down cleanly, by either route out of the loop: an explicit shutdown,
-//! or the last handle being dropped.
+//! The mainloop that `Server::run` spawns must answer queries while it runs.
+//! It must stop cleanly by each of the two exits from the loop: an explicit
+//! shutdown, or the drop of the last handle.
 
 use std::time::Duration;
 
@@ -10,26 +10,27 @@ use tempfile::TempDir;
 use tokio::{net::UnixListener, task::JoinHandle, time::timeout};
 use wire::EnvelopeDigest;
 
-/// How long a lifecycle step gets before we call it hung. Generous: this
-/// bounds a test failure, it does not measure anything.
+/// The maximum time for a lifecycle step before the test fails as hung. The
+/// value is large because it only limits a test failure. It does not measure
+/// anything.
 const GRACE: Duration = Duration::from_secs(5);
 
-/// Starts a server on a fresh cluster in `dir`, alongside the head it began at.
+/// Starts a server on a new cluster in `dir`. Returns it with its first head.
 async fn serve(dir: &TempDir) -> (EnvelopeDigest, ServerHandle, JoinHandle<()>) {
     let core = Core::create_in_state_dir(dir.path().to_path_buf(), IfInitialized::Fail)
         .await
         .unwrap();
     let head = core.head();
 
-    // Short name on purpose: a unix socket path has to fit in SUN_LEN.
+    // The name is short because a unix socket path must fit in SUN_LEN.
     let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
     let (handle, join) = Server::new(core, listener).unwrap().run().await;
 
     (head, handle, join)
 }
 
-/// Starts a server serving peers on its own endpoint, so the mainloop has
-/// the child actors under it that a bare one has not.
+/// Starts a server that serves peers on its own endpoint. Thus the mainloop
+/// has child actors, which a bare mainloop does not have.
 async fn serve_with_peers(dir: &TempDir) -> (ServerHandle, JoinHandle<()>) {
     let core = Core::create_in_state_dir(dir.path().to_path_buf(), IfInitialized::Fail)
         .await
@@ -48,10 +49,10 @@ async fn serve_with_peers(dir: &TempDir) -> (ServerHandle, JoinHandle<()>) {
         .await
 }
 
-/// The first thing asked of a just-started server is answered — the
-/// child actors have not been polled yet, so an actor that had to ask
-/// the mainloop for anything before serving its own channel would wedge
-/// the pair: the mainloop waiting on the actor, the actor on the mainloop.
+/// A server answers the first request after it starts. The child actors are
+/// not polled yet. If an actor had to ask the mainloop for data before it
+/// serves its own channel, the two would deadlock: the mainloop waits for the
+/// actor, and the actor waits for the mainloop.
 #[tokio::test]
 async fn the_first_query_after_start_is_answered_before_the_actors_run() {
     let dir = TempDir::new().unwrap();
@@ -72,8 +73,8 @@ async fn the_first_query_after_start_is_answered_before_the_actors_run() {
         .unwrap();
 }
 
-/// Same race, on the way out: a shutdown that lands before the actors
-/// have run must still bring them down.
+/// The same race at shutdown: a shutdown that occurs before the actors run
+/// must still stop them.
 #[tokio::test]
 async fn shutdown_before_the_actors_run_still_completes() {
     let dir = TempDir::new().unwrap();
@@ -99,7 +100,7 @@ async fn root_answers_with_the_genesis_a_fresh_cluster_was_founded_on() {
     let dir = TempDir::new().unwrap();
     let (head, handle, _join) = serve(&dir).await;
 
-    // One envelope in, so the chain's oldest is also the head.
+    // The chain has one envelope, so the oldest envelope is also the head.
     assert_eq!(handle.root().await.unwrap(), head);
 }
 
@@ -128,7 +129,7 @@ async fn shutdown_resolves_once_the_mainloop_is_done() {
     let dir = TempDir::new().unwrap();
     let (_head, handle, join) = serve(&dir).await;
 
-    // The sequence `main` runs on SIGINT.
+    // The sequence that `main` runs on SIGINT.
     assert!(handle.shutdown().await.is_ok());
     timeout(GRACE, join)
         .await
@@ -154,7 +155,7 @@ async fn dropping_the_last_handle_stops_the_mainloop() {
 
     let clone = handle.clone();
     drop(handle);
-    // Still one handle alive, so the loop is still up.
+    // One handle still exists, so the loop still runs.
     assert!(clone.head().await.is_ok());
 
     drop(clone);

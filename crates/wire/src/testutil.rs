@@ -16,9 +16,9 @@ pub(crate) fn unhex(s: &str) -> Vec<u8> {
 }
 
 /// Asserts the exact wire bytes of a value, in both directions. The
-/// expected hex is hand-derived from RFC 8949, not captured from output, so
-/// a change in encoding fails the test rather than silently redefining the
-/// format.
+/// expected hex is derived by hand from RFC 8949, not copied from output.
+/// Thus a change in encoding fails the test, and does not silently change
+/// the format.
 #[track_caller]
 pub(crate) fn assert_wire<T>(value: &T, expected: &str)
 where

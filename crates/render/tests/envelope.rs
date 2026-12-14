@@ -1,7 +1,7 @@
-//! What an envelope looks like to a person, pinned line for line.
+//! Tests the text of a rendered envelope, line by line.
 //!
-//! One rendering serves the daemon and the CLI both, so the stanza is a
-//! contract between them rather than each one's private taste.
+//! The daemon and the CLI use the same rendering. Thus the stanza is a
+//! contract between them, and neither can change it alone.
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use render::{ColorChoice, Entry, Palette, Render};
@@ -15,13 +15,13 @@ use wire::{
     subkey::SubkeyPath,
 };
 
-/// The digest an envelope is filed under. Made up: what is rendered is the
-/// digest it is shown under, which the caller supplies.
+/// The digest of an envelope. It is not real: the rendering shows the digest
+/// that the caller supplies.
 fn digest(byte: u8) -> EnvelopeDigest {
     EnvelopeDigest::from_bytes([byte; 32])
 }
 
-/// A fixed reading, so what is rendered doesn't move with the clock.
+/// A fixed time, so the rendering does not change with the clock.
 fn stored_at() -> DateTime<Utc> {
     NaiveDate::from_ymd_opt(2026, 8, 27)
         .unwrap()
@@ -38,7 +38,7 @@ fn key(k: &str) -> NamespaceKey {
     NamespaceKey::try_new(k).unwrap()
 }
 
-/// A genesis carrying one namespace.
+/// A genesis that contains one namespace.
 fn genesis() -> Envelope {
     Envelope::new(Msg::Init(InitMsg {
         state: FullCheckpoint {
@@ -53,7 +53,7 @@ fn genesis() -> Envelope {
     }))
 }
 
-/// A write onto `prev`.
+/// A write after `prev`.
 fn set(prev: EnvelopeDigest) -> Envelope {
     Envelope::new(Msg::SetNamespace(SetNamespace {
         prev,
@@ -64,8 +64,8 @@ fn set(prev: EnvelopeDigest) -> Envelope {
     }))
 }
 
-/// An entry with nothing known about when it arrived, which is most of
-/// what these tests render.
+/// An entry with no known arrival time. Most of these tests render entries
+/// of this type.
 fn entry(digest_byte: u8, envelope: Envelope) -> Entry {
     Entry::new(digest(digest_byte), envelope)
 }
@@ -77,7 +77,7 @@ fn signed(envelope: Envelope, byte: u8) -> Envelope {
     )
 }
 
-/// Strips every SGR sequence, leaving what a terminal would actually show.
+/// Removes all SGR sequences. The result is the text that a terminal shows.
 fn plain(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -132,7 +132,7 @@ fn a_chain_renders_a_numbered_stanza_per_envelope() {
     );
 }
 
-/// The header says where the envelopes came from when the caller knows.
+/// The header shows the source of the envelopes when the caller knows it.
 #[test]
 fn a_header_names_where_the_chain_came_from() {
     let rendered = Render::new()
@@ -145,13 +145,13 @@ fn a_header_names_where_the_chain_came_from() {
     );
 }
 
-/// An empty chain still says so rather than printing nothing at all.
+/// An empty chain prints a line that shows it is empty. It does not print nothing.
 #[test]
 fn an_empty_chain_renders_only_its_count() {
     assert_eq!(Render::new().chain(&[]), "0 envelopes\n\n");
 }
 
-/// The two marks are independent, and a one-envelope chain wears both.
+/// The two marks are independent, and a chain of one envelope has both.
 #[test]
 fn an_envelope_that_is_both_ends_of_the_chain_is_marked_twice() {
     let rendered = Render::new()
@@ -162,8 +162,8 @@ fn an_envelope_that_is_both_ends_of_the_chain_is_marked_twice() {
     assert!(rendered.contains(&format!("#0 {}  [root, head]\n", hex(1))));
 }
 
-/// Nothing is marked when the caller says nothing about the chain's ends —
-/// which is the CLI fetching envelopes it has no range for.
+/// No envelope is marked when the caller does not give the ends of the chain.
+/// This occurs when the CLI gets envelopes without a range.
 #[test]
 fn nothing_is_marked_without_a_root_or_head() {
     let rendered = Render::new().chain(&[entry(1, genesis())]);
@@ -171,7 +171,7 @@ fn nothing_is_marked_without_a_root_or_head() {
     assert!(rendered.contains(&format!("#0 {}\n", hex(1))));
 }
 
-/// A lone envelope carries no number: nothing says where it sits.
+/// A single envelope has no number, because its position is not known.
 #[test]
 fn one_envelope_renders_unnumbered() {
     let rendered = Render::new().envelope(&entry(2, set(digest(1))));
@@ -196,8 +196,8 @@ fn one_envelope_renders_unnumbered() {
     );
 }
 
-/// The status is reported as stored, never recomputed here: what a node
-/// resolves forks on is what an operator has to be shown.
+/// The status is shown as it is stored. It is not calculated again here. The
+/// operator must see the status that the node uses to resolve forks.
 #[test]
 fn verification_is_reported_as_the_envelope_holds_it() {
     let statuses = [
@@ -234,7 +234,7 @@ fn verification_is_reported_as_the_envelope_holds_it() {
     }
 }
 
-/// Every signer gets a line, the label only on the first.
+/// Each signer gets a line. Only the first line has the label.
 #[test]
 fn signers_are_listed_one_per_line_under_a_single_label() {
     let envelope = signed(signed(genesis(), 0x11), 0xee);
@@ -252,9 +252,8 @@ fn signers_are_listed_one_per_line_under_a_single_label() {
     );
 }
 
-/// Colour is decoration and nothing else: strip it and the same rendering
-/// is left, so the two palettes can never drift into saying different
-/// things.
+/// Colour is only decoration. If you remove the colour, the rendering is the
+/// same. Thus the two palettes cannot show different data.
 #[test]
 fn colour_only_wraps_what_the_plain_rendering_already_says() {
     let chain = [
@@ -268,8 +267,8 @@ fn colour_only_wraps_what_the_plain_rendering_already_says() {
     assert_eq!(plain(&coloured), render.chain(&chain));
 }
 
-/// A label is padded before it is painted: escape bytes are not columns,
-/// so padding the painted label would shift every value on the line.
+/// A label is padded before it gets colour. Escape bytes are not columns, so
+/// padding after the colour would move all values on the line.
 #[test]
 fn colour_does_not_disturb_the_columns() {
     let coloured = Render::new()
@@ -283,16 +282,16 @@ fn colour_does_not_disturb_the_columns() {
     );
 }
 
-/// A path and the namespace it reaches into are painted apart, so a name
-/// in one never reads as a name in the other.
+/// A path and its namespace get different colours, so a name in one cannot
+/// look like a name in the other.
 #[test]
 fn the_path_and_the_namespace_are_painted_apart() {
     let coloured = Render::new()
         .with_palette(Palette::Ansi)
         .envelope(&entry(2, write(Some(Value::Int(1)))));
 
-    // Not through `field`: the escapes are the point, and it reads the
-    // labels a palette has painted over.
+    // Do not use `field`. This test checks the escapes, and `field` reads the
+    // labels after the palette adds colour.
     let message = coloured
         .lines()
         .find(|line| plain(line).starts_with("   message "))
@@ -308,8 +307,8 @@ fn the_path_and_the_namespace_are_painted_apart() {
     );
 }
 
-/// Both palettes reset what they set, so nothing bleeds past the value it
-/// was meant to colour.
+/// Both palettes reset the style that they set, so the colour does not
+/// continue after the value.
 #[test]
 fn every_sequence_is_closed() {
     let coloured = Render::new()
@@ -324,25 +323,26 @@ fn every_sequence_is_closed() {
     );
 }
 
-/// Something that is not a terminal is not coloured, whatever the terminal
-/// the process was started from does.
+/// Output that is not a terminal gets no colour, even if the process started
+/// from a terminal.
 #[test]
 fn auto_does_not_colour_what_is_not_a_terminal() {
-    // `IsTerminal` is sealed, so this takes a real handle that isn't one.
+    // `IsTerminal` is sealed, so this test uses a real handle that is not a terminal.
     let sink = std::fs::File::create("/dev/null").unwrap();
 
     assert_eq!(ColorChoice::Auto.palette(&sink), Palette::Plain);
     assert_eq!(ColorChoice::Never.palette(&sink), Palette::Plain);
-    // `Always` is what a caller redirecting to a pager or a test reaches for.
+    // A caller uses `Always` when it redirects output to a pager or a test.
     assert_eq!(ColorChoice::Always.palette(&sink), Palette::Ansi);
 }
 
-/// The time the log took an envelope is shown where it is known, and reads
-/// as absent where it is not — a log written before anything recorded one.
+/// The time when the log stored an envelope is shown if it is known. If it is
+/// not known, it is shown as absent. This occurs for a log written before
+/// this time was recorded.
 ///
-/// Read back through the offset it carries rather than compared against a
-/// fixed string: the zone is the one the machine running this is in, so
-/// the digits move with the host while the instant may not.
+/// The test parses the time with its offset and does not compare it with a
+/// fixed string. The time zone is the zone of the machine that runs the test,
+/// so the digits change with the host, but the instant does not.
 #[test]
 fn the_time_the_log_took_an_envelope_is_shown_where_it_is_known() {
     let stamped = Render::new().envelope(&entry(1, genesis()).with_stored_at(Some(stored_at())));
@@ -366,7 +366,7 @@ fn the_time_the_log_took_an_envelope_is_shown_where_it_is_known() {
     );
 }
 
-/// A write onto a path inside a namespace.
+/// A write to a path inside a namespace.
 fn write(value: Option<Value>) -> Envelope {
     Envelope::new(Msg::SetNamespaceKey(SetNamespaceKey {
         prev: digest(1),
@@ -386,8 +386,9 @@ fn amend(op: AmendOp) -> Envelope {
     }))
 }
 
-/// The lines of the field labelled `label`, unlabelled and undented — the
-/// label sits on the first alone, so the rest are found by their column.
+/// Returns the lines of the field with the label `label`, without the label
+/// and indent. Only the first line has the label, so the test finds the
+/// other lines by their column.
 fn field(rendered: &str, label: &str) -> Vec<String> {
     rendered
         .lines()
@@ -399,8 +400,8 @@ fn field(rendered: &str, label: &str) -> Vec<String> {
         .collect()
 }
 
-/// Small values are the point: an operator reading a write should see what
-/// it wrote without going back to the daemon for it.
+/// Small values are shown in full. An operator who reads a write sees the
+/// value without a second request to the daemon.
 #[test]
 fn a_value_that_fits_is_shown_whole_on_one_line() {
     let value = Value::Map(
@@ -421,8 +422,8 @@ fn a_value_that_fits_is_shown_whole_on_one_line() {
     );
 }
 
-/// A value too wide for a line is broken over them, JSON-shaped, so what
-/// it holds can still be read down the page.
+/// A value that is too wide for one line is broken over lines in a JSON
+/// shape, so its contents are still easy to read.
 #[test]
 fn a_value_too_wide_for_a_line_is_broken_over_lines() {
     let value = Value::Map(
@@ -458,8 +459,8 @@ fn a_value_too_wide_for_a_line_is_broken_over_lines() {
     );
 }
 
-/// The screen is the budget: a value with more in it than a stanza holds
-/// is cut off at a count of what was left out.
+/// The screen sets the line budget. A value that is larger than a stanza is
+/// cut, and a count of the omitted entries is shown.
 #[test]
 fn a_value_larger_than_the_stanza_is_elided() {
     let value = Value::Array(
@@ -489,8 +490,8 @@ fn a_value_larger_than_the_stanza_is_elided() {
     );
 }
 
-/// No line runs past the width a stanza is written to, however deep the
-/// value nests or however long one string in it runs.
+/// No line is wider than the stanza width, for all nesting depths and string
+/// lengths.
 #[test]
 fn no_previewed_line_runs_past_the_stanza_s_width() {
     let deep = (0..12).fold(Value::String("x".repeat(400)), |value, depth| {
@@ -499,8 +500,8 @@ fn no_previewed_line_runs_past_the_stanza_s_width() {
     let rendered = Render::new().envelope(&entry(2, write(Some(deep))));
     let lines = field(&rendered, "value");
 
-    // Wide enough to be worth reading, narrow enough that the 18 columns
-    // of label before it still leave the stanza inside 80.
+    // Wide enough to be useful, and narrow enough that with the 18 columns
+    // of label the stanza stays inside 80 columns.
     assert!(
         lines.iter().all(|line| line.chars().count() <= 60),
         "got {rendered}",
@@ -508,8 +509,8 @@ fn no_previewed_line_runs_past_the_stanza_s_width() {
     assert!(lines.len() > 1, "got {rendered}");
 }
 
-/// A long string is cut inside its quotes: one that ends mid-escape reads
-/// as a broken value rather than a shortened one.
+/// A long string is cut inside its quotes. A string that ends in the middle
+/// of an escape looks like a broken value, not a shortened value.
 #[test]
 fn a_long_string_is_elided_inside_its_quotes() {
     let value = Value::String("scootaloo ".repeat(20));
@@ -526,7 +527,7 @@ fn a_long_string_is_elided_inside_its_quotes() {
     );
 }
 
-/// Clearing a path writes no value, and the summary line already says so.
+/// A clear of a path writes no value, and the summary line already shows the clear.
 #[test]
 fn a_cleared_path_shows_no_value() {
     let rendered = Render::new().envelope(&entry(2, write(None)));
@@ -538,7 +539,7 @@ fn a_cleared_path_shows_no_value() {
     assert!(!rendered.contains("   value  "), "got {rendered}");
 }
 
-/// An appended entry is the whole of what the message writes.
+/// An append message writes only the appended entry.
 #[test]
 fn an_appended_entry_is_shown() {
     let entry_value =
@@ -548,8 +549,8 @@ fn an_appended_entry_is_shown() {
     assert_eq!(field(&rendered, "entry"), [r#"{"host": "10.0.0.9"}"#]);
 }
 
-/// A delete says what it matches on: the count in the summary line names
-/// how many conditions there are, never what they look for.
+/// A delete shows its match conditions. The summary line shows only the
+/// number of conditions, not their contents.
 #[test]
 fn the_conditions_of_a_delete_are_listed() {
     let predicate = Predicate::try_new(vec![
@@ -568,8 +569,8 @@ fn the_conditions_of_a_delete_are_listed() {
     );
 }
 
-/// The delta alone says what an increment does only while it is unclamped:
-/// where bounds are set, they are shown.
+/// The delta alone shows the effect of an increment only if there is no
+/// clamp. If bounds are set, they are shown.
 #[test]
 fn an_increment_shows_the_bounds_it_clamps_to() {
     let clamped = amend(AmendOp::IncrementDecrement(
@@ -601,8 +602,8 @@ fn init(namespaces: Vec<(&str, Value)>) -> Envelope {
     }))
 }
 
-/// A genesis establishes what the ledger starts as, which is more than
-/// the names it starts with.
+/// A genesis sets the initial state of the ledger. This is more than the
+/// initial namespace names.
 #[test]
 fn a_genesis_shows_what_its_namespaces_hold() {
     let rendered = Render::new().envelope(&entry(
@@ -619,9 +620,9 @@ fn a_genesis_shows_what_its_namespaces_hold() {
     );
 }
 
-/// The namespaces share the room one value gets, so a genesis carrying a
-/// whole cluster stays a stanza: no one namespace spends the lines the
-/// rest are shown in.
+/// The namespaces share the room of one value. Thus a genesis that contains
+/// a whole cluster stays one stanza. No single namespace uses the lines that
+/// the other namespaces need.
 #[test]
 fn the_namespaces_of_a_genesis_share_the_room_between_them() {
     let nodes = |count: u8| {
@@ -662,8 +663,8 @@ fn the_namespaces_of_a_genesis_share_the_room_between_them() {
     );
 }
 
-/// One namespace has the whole budget, and a value worth breaking over
-/// lines is broken over them.
+/// One namespace gets the whole budget. A value that is large enough is
+/// broken over lines.
 #[test]
 fn a_lone_namespace_is_shown_over_as_many_lines_as_it_takes() {
     let value = Value::Map(

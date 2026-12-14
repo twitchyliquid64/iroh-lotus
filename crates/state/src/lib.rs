@@ -1,17 +1,18 @@
-//! Ledger state, advanced one envelope at a time.
+//! Ledger state. The ledger advances one envelope at a time.
 //!
-//! [`wire`] owns the encoding; this crate owns what an envelope *means*.
-//! A [`Ledger`] is opened from the `Init` envelope that starts a chain and
-//! moved forward by [`Ledger::apply`], the way a database replays its log.
-//! Where the state lives is [`storage`]'s business: a [`Ledger`] is a
-//! cursor into a [`storage::Storage`], addressing state by head, so many
-//! ledgers can share one store and an apply touches only what its
-//! envelope addresses.
+//! [`wire`] defines the encoding. This crate defines the meaning of an envelope.
+//! A [`Ledger`] opens from the `Init` envelope that starts a chain.
+//! [`Ledger::apply`] moves the ledger forward, as a database replays its log.
+//! [`storage`] stores the state. A [`Ledger`] is a cursor into a
+//! [`storage::Storage`] and addresses state by head. Thus many ledgers can
+//! share one store, and an apply touches only the state that its envelope
+//! addresses.
 //!
-//! A [`Chain`] sits above the cursor: it stores every envelope a node has
-//! seen — competing forks included — into the store's log, and maintains
-//! the ledger on the canonical path through them, where at every fork the
-//! child with the lowest digest wins.
+//! A [`Chain`] is a layer above the cursor. It stores in the log of the store
+//! every envelope that a node has seen, competing forks included. It keeps the
+//! ledger on the canonical path through these envelopes. At every fork, the
+//! child with the highest verified signature weight wins. If the weights are
+//! equal, the child with the highest digest wins.
 
 mod chain;
 pub use chain::{Chain, Insert};

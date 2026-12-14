@@ -1,4 +1,4 @@
-//! The `filers` namespace through a lotusd's control socket.
+//! The `filers` namespace, through the control socket of a lotusd.
 
 use std::{fmt, path::PathBuf};
 
@@ -12,13 +12,14 @@ use crate::model::{
     self, ALLOWED_CLIENTS, Claim, Entry, MODE, entry_path, mode_value, namespace, parse_client,
 };
 
-/// The longest a [`ClientName`] may be, in bytes.
+/// The maximum length of a [`ClientName`], in bytes.
 const MAX_CLIENT_NAME_LEN: usize = 64;
 
-/// The name a client enrolls itself under in a volume's `allowed_clients`.
+/// The name with which a client enrolls itself in the `allowed_clients` of a
+/// volume.
 ///
-/// Spelled as a [`VolumeName`] is, so it reads the same as a ledger key
-/// and a command-line argument.
+/// It has the same format as a [`VolumeName`]. Thus it has the same spelling
+/// as a ledger key and a command-line argument.
 #[nutype(
     validate(predicate = |name| {
         !name.is_empty()
@@ -37,9 +38,9 @@ impl ClientName {
         self.as_ref()
     }
 
-    /// This machine's short hostname followed by `suffix`, lowercased and
-    /// with what a name cannot hold spelled `-`; `None` when nothing
-    /// usable is left.
+    /// The short hostname of this machine followed by `suffix`, in lowercase.
+    /// Each character that a name cannot contain becomes `-`. Returns `None`
+    /// if no usable name is left.
     pub fn of_host(suffix: &str) -> Option<Self> {
         let uname = rustix::system::uname();
         let host = uname.nodename().to_string_lossy();
@@ -57,7 +58,7 @@ impl ClientName {
     }
 }
 
-/// Why the ledger did not give what was asked of it.
+/// The reason why the ledger did not return the requested data.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("no lotus state directory found; pass --lotus-state-dir to set one")]
@@ -83,16 +84,16 @@ pub enum Error {
     Ticket(#[from] TicketError),
 }
 
-/// What enrolling did.
+/// The result of an enrollment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Enrolled {
-    /// The client is newly allowed, under this name.
+    /// The client is now allowed, under this name. It was not allowed before.
     Added { name: ClientName, mode: Mode },
-    /// The client was allowed already, under these names, and now has the
-    /// mode asked for under each.
+    /// The client was already allowed under these names. Each name now has
+    /// the requested mode.
     Changed { names: Vec<String>, mode: Mode },
-    /// The client was allowed already, under these names, at the mode
-    /// asked for: nothing was written.
+    /// The client was already allowed under these names, with the requested
+    /// mode. Nothing was written.
     Unchanged { names: Vec<String>, mode: Mode },
 }
 
@@ -115,13 +116,13 @@ impl fmt::Display for Enrolled {
 pub struct Ledger(Client);
 
 impl Ledger {
-    /// The ledger the lotusd at `client` holds.
+    /// The ledger of the lotusd at `client`.
     pub fn new(client: Client) -> Self {
         Self(client)
     }
 
-    /// The ledger of the lotusd kept in `state_dir`, or where lotusd keeps
-    /// its state by default when that is `None`.
+    /// The ledger of the lotusd whose state is in `state_dir`. If `state_dir`
+    /// is `None`, it uses the default state directory of lotusd.
     pub fn in_state_dir(state_dir: Option<PathBuf>) -> Result<Self, Error> {
         state_dir
             .or_else(lotus_sdk::find_state_dir)
@@ -129,12 +130,12 @@ impl Ledger {
             .ok_or(Error::NoStateDir)
     }
 
-    /// The control socket's client.
+    /// The client of the control socket.
     pub fn client(&self) -> &Client {
         &self.0
     }
 
-    /// The whole `filers` namespace, as it stands.
+    /// All of the `filers` namespace, as it is now.
     async fn namespace(&self) -> Result<Option<Value>, Error> {
         self.0
             .read(namespace(), None)
@@ -143,7 +144,7 @@ impl Ledger {
             .map_err(Error::Read)
     }
 
-    /// Where the filer serving `volume` is, as the ledger lists it now.
+    /// The address of the filer that serves `volume`, as the ledger lists it now.
     pub async fn filer(&self, volume: &VolumeName) -> Result<EndpointAddr, Error> {
         let namespace = self.namespace().await?;
         match Entry::find(namespace.as_ref(), volume).map(|entry| entry.claim) {
@@ -161,8 +162,8 @@ impl Ledger {
         }
     }
 
-    /// A ticket for `volume`, naming its filer where the ledger lists it
-    /// now: for a client that has no lotusd beside it.
+    /// A ticket for `volume`, with the filer address that the ledger lists
+    /// now. It is for a client that does not run next to a lotusd.
     pub async fn ticket(&self, volume: &VolumeName) -> Result<Ticket, Error> {
         Ok(Ticket {
             volume: volume.clone(),
@@ -172,10 +173,11 @@ impl Ledger {
 
     /// Allows the client `id` on `volume` at `mode`.
     ///
-    /// A client already allowed, under whatever names, keeps them and has
-    /// its mode set under each — the filer grants the least of them, so
-    /// adding another name could not widen it. One that is not is added
-    /// under `name`, which must not name another client already.
+    /// If the client is already allowed, it keeps all of its names, and each
+    /// name gets the mode. The filer grants the lowest mode of the names, so
+    /// a new name cannot increase the mode. If the client is not allowed, it
+    /// is added under `name`. `name` must not already name a different
+    /// client.
     pub async fn enroll(
         &self,
         volume: &VolumeName,
@@ -225,7 +227,7 @@ impl Ledger {
             });
         }
         let client = model::client(id, mode);
-        // A nested write creates nothing along its path.
+        // A nested write does not create missing parents on its path.
         let written = match listed {
             Some(_) => {
                 self.0
@@ -253,7 +255,7 @@ impl Ledger {
         })
     }
 
-    /// Sets `mode` under each of the names `ours` lists the client as.
+    /// Sets `mode` under each name of the client in `ours`.
     async fn set_mode(
         &self,
         volume: &VolumeName,
@@ -283,8 +285,8 @@ impl Ledger {
     }
 }
 
-/// The filer as the ledger lists it at each dial, so a session follows a
-/// filer that moves or a volume another filer takes over.
+/// Gives the filer that the ledger lists at each dial. Thus a session finds a
+/// filer that moves, and a volume that a different filer takes over.
 impl Locate for Ledger {
     fn locate<'a>(&'a self, volume: &'a VolumeName) -> Located<'a> {
         Box::pin(async move { self.filer(volume).await.map_err(Into::into) })

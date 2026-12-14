@@ -1,5 +1,6 @@
-//! A file's contents as an HTTP response: whole or one byte range of it,
-//! read from the filer a request at a time as the browser takes them.
+//! The contents of a file as an HTTP response: the full file or one byte
+//! range of it. The server reads the contents from the filer one request at
+//! a time, only as fast as the browser receives them.
 
 use std::ops::Range;
 
@@ -25,11 +26,12 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::place::SEGMENT;
 
-/// What a file's contents are sent as when its name says nothing a browser
-/// can safely show: downloaded, never rendered.
+/// The content type of a file whose name does not show a type that a
+/// browser can safely show. The browser downloads the file and never
+/// renders it.
 const OPAQUE: &str = "application/octet-stream";
 
-/// How much of a file a request wants.
+/// The part of a file that a request asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Wanted {
     Whole,
@@ -39,9 +41,10 @@ enum Wanted {
 }
 
 impl Wanted {
-    /// Reads a `Range` header against a file of `size` bytes. One this
-    /// does not understand — another unit, several ranges, no range at
-    /// all — is ignored, as a server may: the whole file answers it.
+    /// Reads a `Range` header for a file of `size` bytes. If this function
+    /// does not understand the header (a different unit, several ranges, or
+    /// no range), it ignores the header, as a server is permitted to do. The
+    /// response then contains the full file.
     fn parse(header: &str, size: u64) -> Self {
         let Some((first, last)) = header
             .strip_prefix("bytes=")
@@ -73,9 +76,9 @@ impl Wanted {
     }
 }
 
-/// The type a file named `name` is sent as, when it is one a browser shows
-/// without running anything from it. Anything else — HTML, SVG, a script —
-/// would run with the page's own reach over the volume.
+/// The content type for a file named `name`, if a browser shows this type
+/// without running anything from it. Other types (HTML, SVG, a script) can
+/// run code with the same access to the volume as the page.
 pub fn shown_as(name: &str) -> Option<&'static str> {
     let (_, extension) = name.rsplit_once('.')?;
     match extension.to_ascii_lowercase().as_str() {
@@ -96,13 +99,13 @@ pub fn shown_as(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether a file named `name` is an image a page can show in place.
+/// Whether a file named `name` is an image that a page can show inline.
 pub fn is_image(name: &str) -> bool {
     shown_as(name).is_some_and(|kind| kind.starts_with("image/"))
 }
 
-/// A validator for the file as `attr` describes it: another file under
-/// the name, or the same one since written to, has another.
+/// A validator for the file that `attr` describes. A different file under
+/// the same name, or the same file after a write, has a different validator.
 fn etag(attr: &Attr) -> String {
     format!(
         "\"{:x}-{:x}-{:x}.{:x}-{:x}\"",
@@ -114,13 +117,13 @@ fn etag(attr: &Attr) -> String {
     )
 }
 
-/// The contents of the file `attr` describes, named `name`, as `headers`
-/// ask for them.
+/// The contents of the file that `attr` describes, named `name`, as
+/// `headers` request them.
 pub fn respond(session: Arc<Session>, attr: &Attr, name: &str, headers: &HeaderMap) -> Response {
     let size = attr.size;
     let etag = etag(attr);
     let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    // A range asked of another version of the file is answered whole.
+    // If the range is for a different version of the file, send the full file.
     let current = text(IF_RANGE).is_none_or(|validator| validator == etag);
     let wanted = match text(RANGE) {
         Some(range) if current => Wanted::parse(range, size),
@@ -172,7 +175,7 @@ pub fn respond(session: Arc<Session>, attr: &Attr, name: &str, headers: &HeaderM
             (CONTENT_LENGTH, HeaderValue::from(range.end - range.start)),
             (CONTENT_DISPOSITION, ascii(&disposition)),
             (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
-            // Whatever a browser makes of the bytes, it runs none of them.
+            // The browser does not run any of the bytes, whatever it thinks they are.
             (CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox")),
         ],
         contents(session, attr.node, range),
@@ -184,7 +187,8 @@ fn ascii(text: &str) -> HeaderValue {
     HeaderValue::from_str(text).expect("built from ASCII")
 }
 
-/// Why a file's contents stopped short of what the response promised.
+/// The reason that the contents of a file stopped before the length that the
+/// response gave.
 #[derive(Debug, thiserror::Error)]
 enum Cut {
     #[error(transparent)]
@@ -193,10 +197,11 @@ enum Cut {
     Shrunk(u64),
 }
 
-/// The bytes of `node` in `range`, as a body that reads them from the
-/// filer no faster than they are taken: one chunk waits to be sent while
-/// the next is read. A file that turns out shorter than `range` ends the
-/// body in an error, so the response is seen to be cut off, not complete.
+/// The bytes of `node` in `range`, as a body. The body reads the bytes from
+/// the filer only as fast as the browser receives them: one chunk waits to
+/// be sent while the next chunk is read. If the file is shorter than
+/// `range`, the body ends with an error, so the browser knows that the
+/// response is incomplete.
 fn contents(session: Arc<Session>, node: NodeId, range: Range<u64>) -> Body {
     let (chunks, body) = mpsc::channel::<Result<Bytes, Cut>>(1);
     tokio::spawn(async move {
@@ -218,7 +223,7 @@ fn contents(session: Arc<Session>, node: NodeId, range: Range<u64>) -> Body {
                 })
                 .inspect_err(|error| tracing::warn!(%error, offset, "a download was cut off"));
             let read = chunk.as_ref().map_or(0, |chunk| chunk.len() as u64);
-            // Nobody is taking the body any more: the browser went away.
+            // Nothing receives the body now: the browser disconnected.
             if chunks.send(chunk).await.is_err() || read == 0 {
                 return;
             }
@@ -238,7 +243,7 @@ mod tests {
         assert_eq!(Wanted::parse("bytes=2-5", 10), Wanted::Part(2..6));
         assert_eq!(Wanted::parse("bytes=2-", 10), Wanted::Part(2..10));
         assert_eq!(Wanted::parse("bytes=-3", 10), Wanted::Part(7..10));
-        // Past the end, a range is cut to what there is.
+        // A range past the end of the file is cut to the end of the file.
         assert_eq!(Wanted::parse("bytes=2-99", 10), Wanted::Part(2..10));
         assert_eq!(Wanted::parse("bytes=-99", 10), Wanted::Part(0..10));
         assert_eq!(

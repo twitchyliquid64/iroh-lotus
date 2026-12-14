@@ -1,9 +1,9 @@
-//! How `Core::canonical_chain` bounds the walk it returns.
+//! Tests of the bounds that `Core::canonical_chain` applies to the walk that
+//! it returns.
 //!
-//! The window is asked about with cutoffs taken from the log's own stamps
-//! rather than from the clock. What the walk does at a boundary is a
-//! question about ordering, and asking it with a cutoff read off `now()`
-//! would be asking how long the test itself took to get there.
+//! The tests take the window cutoffs from the stamps of the log, not from the
+//! clock. The behavior of the walk at a boundary depends on order. A cutoff
+//! from `now()` would make the result depend on the duration of the test.
 
 use std::time::Duration;
 
@@ -15,10 +15,9 @@ use wire::{
     msg::{Namespace, NamespaceKey, SetNamespace, Value},
 };
 
-/// Long enough that the clock has moved on between two inserts. A cutoff
-/// can only fall between two stamps that differ, so the envelopes have to
-/// land in different milliseconds — nothing here depends on how long it
-/// actually takes.
+/// A time long enough for the clock to change between two inserts. A cutoff
+/// can only be between two different stamps, so the envelopes must be stored
+/// in different milliseconds. No test here depends on the real duration.
 const GAP: Duration = Duration::from_millis(20);
 
 fn set_ns(prev: EnvelopeDigest, value: &str) -> Envelope {
@@ -31,7 +30,8 @@ fn set_ns(prev: EnvelopeDigest, value: &str) -> Envelope {
     }))
 }
 
-/// A cluster of three envelopes, each stored a moment after the last.
+/// A cluster of three envelopes. Each envelope is stored a short time after
+/// the previous envelope.
 async fn stamped_chain(dir: &TempDir) -> Core {
     let mut core = Core::create_in_state_dir(dir.path().to_path_buf(), IfInitialized::Fail)
         .await
@@ -39,7 +39,7 @@ async fn stamped_chain(dir: &TempDir) -> Core {
 
     for value in ["one", "two"] {
         tokio::time::sleep(GAP).await;
-        // Signed: the chain takes no envelope without one.
+        // Signed, because the chain accepts no envelope without a signature.
         let envelope = core.keys().sign(set_ns(core.head(), value)).unwrap();
         core.insert([envelope]).unwrap();
     }
@@ -47,13 +47,13 @@ async fn stamped_chain(dir: &TempDir) -> Core {
     core
 }
 
-/// The reading one millisecond after `at` — a cutoff just past an
-/// envelope, where the walk must have stopped.
+/// Returns the time one millisecond after `at`. This is a cutoff immediately
+/// after an envelope, where the walk must stop.
 fn just_after(at: StoredAt) -> StoredAt {
     StoredAt::from_timestamp_millis(at.timestamp_millis() + 1).expect("a millisecond later")
 }
 
-/// The digests `since` leaves in the walk.
+/// Returns the digests that stay in the walk with `since`.
 fn walk(core: &Core, since: Option<StoredAt>) -> Vec<EnvelopeDigest> {
     core.canonical_chain(None, since)
         .unwrap()
@@ -62,8 +62,8 @@ fn walk(core: &Core, since: Option<StoredAt>) -> Vec<EnvelopeDigest> {
         .collect()
 }
 
-/// A cutoff keeps everything stored at or after it, and the answer is
-/// always the newest end of the chain.
+/// A cutoff keeps all envelopes stored at or after it. The result is always
+/// the newest end of the chain.
 #[tokio::test]
 async fn a_window_keeps_the_envelopes_stored_at_or_after_its_cutoff() {
     let dir = TempDir::new().unwrap();
@@ -77,25 +77,25 @@ async fn a_window_keeps_the_envelopes_stored_at_or_after_its_cutoff() {
         "the envelopes have to be distinguishable in time: {stamps:?}",
     );
 
-    // A cutoff at an envelope's own stamp keeps that envelope: the walk
-    // stops at what is older than the cutoff, not at what fails to be
-    // newer than it.
+    // A cutoff at the stamp of an envelope keeps that envelope. The walk stops
+    // at envelopes older than the cutoff, not at envelopes that are not newer
+    // than the cutoff.
     assert_eq!(walk(&core, Some(stamps[0])), all);
     assert_eq!(walk(&core, Some(stamps[1])), all[1..]);
     assert_eq!(walk(&core, Some(stamps[2])), all[2..]);
 
-    // Just past each stamp, that envelope drops out too.
+    // A cutoff immediately after each stamp also removes that envelope.
     assert_eq!(walk(&core, Some(just_after(stamps[0]))), all[1..]);
     assert_eq!(walk(&core, Some(just_after(stamps[2]))), Vec::new());
 
-    // No cutoff is the whole chain, which is what a bound has to differ
-    // from to be doing anything.
+    // Without a cutoff, the result is the whole chain. A bound must give a
+    // different result to have an effect.
     assert_eq!(walk(&core, None), all);
 }
 
-/// The answer is a run ending at the head, never a chain with holes: an
-/// envelope inside the window whose parent is outside it cannot be
-/// returned on its own.
+/// The result is a sequence that ends at the head, never a chain with gaps.
+/// If an envelope is inside the window and its parent is outside it, the walk
+/// cannot return the envelope alone.
 #[tokio::test]
 async fn a_window_answers_with_a_contiguous_run_ending_at_the_head() {
     let dir = TempDir::new().unwrap();
@@ -122,8 +122,8 @@ async fn a_window_answers_with_a_contiguous_run_ending_at_the_head() {
     }
 }
 
-/// Both bounds may be set at once, and the tighter one wins whichever it
-/// is.
+/// The two bounds can be set together. The stricter bound applies, whichever
+/// bound it is.
 #[tokio::test]
 async fn a_window_and_a_limit_bound_the_same_walk() {
     let dir = TempDir::new().unwrap();
@@ -141,10 +141,10 @@ async fn a_window_and_a_limit_bound_the_same_walk() {
             .collect::<Vec<_>>()
     };
 
-    // The window would have kept two; the limit keeps one.
+    // The window alone keeps two. The limit keeps one.
     assert_eq!(bounded(Some(1), Some(stamps[1])), all[2..]);
-    // The limit would have kept three; the window keeps two.
+    // The limit alone keeps three. The window keeps two.
     assert_eq!(bounded(Some(3), Some(stamps[1])), all[1..]);
-    // Neither bites.
+    // Neither bound has an effect.
     assert_eq!(bounded(Some(3), Some(stamps[0])), all);
 }

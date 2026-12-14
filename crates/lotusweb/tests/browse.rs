@@ -1,5 +1,5 @@
-//! The pages, driven against a real daemon over a real control socket:
-//! browsing down a namespace, and every write the forms make.
+//! Tests of the pages against a real daemon over a real control socket. They
+//! cover navigation down a namespace, and every write that the forms make.
 
 use axum::{
     Router,
@@ -13,15 +13,15 @@ use tempfile::TempDir;
 use tokio::{net::UnixListener, task::JoinHandle};
 use tower::ServiceExt;
 
-/// A daemon on a fresh state dir, the router over it, and a client beside
-/// it to check what the pages did.
+/// A daemon on a fresh state dir, the router over it, and a separate client
+/// to check the changes that the pages made.
 struct Node {
-    // Held so the socket outlives the test.
+    // Kept so that the socket exists until the test ends.
     _dir: TempDir,
     client: Client,
     router: Router,
-    // Both held so the mainloop outlives the test: the server stops when
-    // its last handle drops.
+    // Both kept so that the mainloop runs until the test ends. The server
+    // stops when its last handle is dropped.
     _handle: ServerHandle,
     _join: JoinHandle<()>,
 }
@@ -44,7 +44,7 @@ async fn node() -> Node {
     }
 }
 
-/// A node holding one namespace, `cfg`, with a map and an array inside.
+/// A node with one namespace, `cfg`, that contains a map and an array.
 async fn seeded() -> Node {
     let node = node().await;
     node.client
@@ -73,7 +73,7 @@ fn path(text: &str) -> SubkeyPath {
     text.parse().unwrap()
 }
 
-/// A request from inside the page: what an htmx link or form sends.
+/// A request from inside the page, as an htmx link or form sends it.
 fn htmx(request: Request<Body>) -> Request<Body> {
     let (mut parts, body) = request.into_parts();
     parts.headers.insert("hx-request", "true".parse().unwrap());
@@ -106,7 +106,7 @@ fn form(method: &str, uri: &str, fields: &[(&str, &str)]) -> Request<Body> {
         .unwrap()
 }
 
-/// What the router answered `request` with.
+/// The response of the router to `request`.
 async fn send(node: &Node, request: Request<Body>) -> (StatusCode, HeaderMap, String) {
     let response = node.router.clone().oneshot(request).await.unwrap();
     let (parts, body) = response.into_parts();
@@ -131,8 +131,9 @@ async fn the_home_page_lists_the_namespaces_in_the_sidebar() {
     assert!(body.starts_with("<!DOCTYPE html>"), "{body}");
     assert!(body.contains(r#"href="/ns/cfg""#), "{body}");
     assert!(body.contains("Pick a namespace"), "{body}");
-    // The ledger's own namespaces are marked internal, behind a toggle
-    // that is off to begin with and sits outside the swapped sidebar.
+    // The internal namespaces of the ledger are marked internal. A toggle
+    // shows them. The toggle is off at the start and is outside the swapped
+    // sidebar.
     assert!(
         body.contains(r#"internal"><a href="/ns/_lotus_nodes""#),
         "{body}"
@@ -144,7 +145,7 @@ async fn the_home_page_lists_the_namespaces_in_the_sidebar() {
     );
     let nav = body.find(r#"<nav id="sidebar""#).expect("a sidebar");
     assert!(body[..nav].contains("show-internal"), "{body}");
-    // htmx 4 inherits nothing on its own: the target is marked inherited.
+    // htmx 4 inherits nothing implicitly, so the target is marked inherited.
     assert!(
         body.contains(r##"<body hx-target:inherited="#main">"##),
         "{body}"
@@ -166,7 +167,7 @@ async fn a_namespace_opens_on_its_entries_with_a_link_each() {
     assert!(body.contains("a.example"), "{body}");
     assert!(body.contains("array · 2"), "{body}");
     assert!(body.contains("Delete namespace"), "{body}");
-    // Each row can be deleted where it is listed.
+    // Each row has a delete button in the listing.
     assert!(
         body.contains(r#"hx-delete="/ns/cfg/host" hx-confirm="Delete cfg › host?""#),
         "{body}"
@@ -190,7 +191,7 @@ async fn a_path_is_walked_a_level_at_a_time_with_breadcrumbs_back() {
 
     let (status, _, body) = send(&node, get("/ns/cfg/servers%5B1%5D")).await;
     assert_eq!(status, StatusCode::OK);
-    // The crumbs: the namespace and the array as links, the index as text.
+    // The breadcrumbs: the namespace and the array are links, the index is text.
     assert!(
         body.contains(r#"<a href="/ns/cfg" hx-get="/ns/cfg""#),
         "{body}"
@@ -203,7 +204,7 @@ async fn a_path_is_walked_a_level_at_a_time_with_breadcrumbs_back() {
         body.contains(r#"<span class="current">[1]</span>"#),
         "{body}"
     );
-    // A leaf is shown in its editor.
+    // The page shows a leaf in its editor.
     assert!(body.contains(r#"<textarea name="value""#), "{body}");
     assert!(body.contains("&quot;s2&quot;"), "{body}");
 }
@@ -224,7 +225,7 @@ async fn an_htmx_request_gets_the_pane_with_the_sidebar_out_of_band() {
     assert!(!body.contains("show-internal"), "{body}");
 }
 
-/// htmx restores history by fetching the page whole and swapping its body.
+/// htmx restores history: it fetches the whole page and swaps its body.
 #[tokio::test]
 async fn a_history_restore_gets_the_whole_document() {
     let node = seeded().await;
@@ -247,7 +248,7 @@ async fn a_leaf_is_replaced_from_its_editor() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("Wrote cfg › host"), "{body}");
     assert!(body.contains("&quot;b.example&quot;"), "{body}");
-    // Same URL as before: nothing to push.
+    // The URL did not change, so there is no URL to push.
     assert_eq!(pushed_to(&headers), None);
 
     let at = node.client.read(key("cfg"), path("host")).await.unwrap();
@@ -294,7 +295,7 @@ async fn an_integer_is_incremented_by_a_delta() {
     let (_, _, body) = send(&node, get("/ns/cfg/port")).await;
     assert!(body.contains("Increment"), "{body}");
     assert!(body.contains(r#"hx-patch="/ns/cfg/port""#), "{body}");
-    // Only an integer offers it.
+    // Only an integer has the increment form.
     let (_, _, body) = send(&node, get("/ns/cfg/host")).await;
     assert!(!body.contains("Increment"), "{body}");
 
@@ -315,7 +316,7 @@ async fn an_integer_is_incremented_by_a_delta() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.contains("not a whole number to add"), "{body}");
 
-    // What is not an integer refuses the delta on the chain's word.
+    // The chain refuses the delta for a value that is not an integer.
     let request = htmx(form("PATCH", "/ns/cfg/host", &[("delta", "1")]));
     let (status, _, _) = send(&node, request).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -325,7 +326,8 @@ async fn an_integer_is_incremented_by_a_delta() {
 async fn a_map_entry_is_renamed_and_the_page_moves_with_it() {
     let node = seeded().await;
 
-    // Every map entry offers it, its key prefilled; an array item does not.
+    // Each map entry has the rename form, with its key as the initial value.
+    // An array item does not have it.
     let (_, _, body) = send(&node, get("/ns/cfg/servers")).await;
     assert!(body.contains("Rename key"), "{body}");
     assert!(
@@ -407,7 +409,7 @@ async fn a_user_in_an_auth_map_gets_a_password_set_as_its_hash() {
         .await
         .unwrap();
 
-    // Only a user's entry offers it.
+    // Only the entry of a user has the password form.
     let (_, _, body) = send(&node, get("/ns/blue/auth.users.alice")).await;
     assert!(body.contains("Set password"), "{body}");
     for uri in [
@@ -504,7 +506,7 @@ async fn a_namespace_is_created_from_the_home_page() {
     assert_eq!(pushed_to(&headers), Some("/ns/new"));
     assert!(body.contains(r#"hx-get="/ns/new/a""#), "{body}");
 
-    // Alongside the namespaces a blank ledger starts with.
+    // The new namespace is listed with the namespaces of a blank ledger.
     let list = node.client.list_namespaces().await.unwrap();
     assert!(list.namespaces.iter().any(|entry| entry.key == key("new")));
 }
@@ -542,8 +544,8 @@ async fn deleting_lands_on_the_parent() {
     let at = node.client.read(key("cfg"), path("servers")).await.unwrap();
     assert_eq!(at.value, Some(Value::from_iter([Value::from("s2")])));
 
-    // Deleted from the row in the table listing it, the browser is already
-    // on the parent: nothing to push.
+    // After a delete from a row in the table of the parent, the browser
+    // already shows the parent. There is no URL to push.
     let mut request = htmx(
         Request::delete("/ns/cfg/servers%5B0%5D")
             .body(Body::empty())
@@ -568,8 +570,8 @@ async fn deleting_lands_on_the_parent() {
     assert_eq!(at.value, None);
 }
 
-/// Without htmx, a write is answered by a redirect to what it changed, so
-/// a reload of the page never repeats it.
+/// Without htmx, the response to a write is a redirect to the changed
+/// location. Thus a reload of the page never repeats the write.
 #[tokio::test]
 async fn a_plain_form_submission_is_redirected() {
     let node = seeded().await;
@@ -599,7 +601,7 @@ async fn text_that_is_not_a_value_is_refused_and_nothing_is_written() {
         let (status, _, body) = send(&node, request).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}: {body}");
         assert!(body.contains(why), "{text}: {body}");
-        // The error stays inside the page: the crumbs lead back.
+        // The error is shown inside the page, with breadcrumbs back.
         assert!(body.contains(r#"hx-get="/ns/cfg""#), "{body}");
     }
 
@@ -610,7 +612,7 @@ async fn text_that_is_not_a_value_is_refused_and_nothing_is_written() {
 async fn what_the_chain_refuses_is_reported() {
     let node = seeded().await;
 
-    // Appending to a string.
+    // An append to a string.
     let request = htmx(form("POST", "/ns/cfg/host", &[("value", "\"x\"")]));
     let (status, _, body) = send(&node, request).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -634,7 +636,8 @@ async fn a_daemon_that_is_not_there_is_a_bad_gateway() {
         router: lotusweb::router(Client::in_state_dir(dir.path())),
         _dir: dir,
         _handle: {
-            // No daemon: a throwaway server, so the struct can be built.
+            // No daemon runs on the socket. This temporary server exists only
+            // so that the struct can be built.
             let throwaway = TempDir::new().unwrap();
             let core =
                 Core::create_in_state_dir(throwaway.path().to_path_buf(), IfInitialized::Fail)
@@ -657,13 +660,13 @@ async fn a_daemon_that_is_not_there_is_a_bad_gateway() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(body.contains("could not connect to the daemon"), "{body}");
 
-    // The home page still draws, saying why the sidebar is empty.
+    // The home page is still drawn, and it shows why the sidebar is empty.
     let (status, _, body) = send(&node, get("/")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("could not connect to the daemon"), "{body}");
 
-    // The peers page keeps polling through the failure, to pick back up
-    // when the daemon does.
+    // The peers page continues to poll after the failure, so that it
+    // recovers when the daemon recovers.
     let (status, _, body) = send(&node, get("/peers")).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(
@@ -700,26 +703,26 @@ async fn the_chain_page_lists_the_envelopes_newest_first_with_the_ends_marked() 
     assert_eq!(status, StatusCode::OK);
     assert!(body.starts_with("<!DOCTYPE html>"), "{body}");
     assert!(body.contains("<title>chain · lotusweb</title>"), "{body}");
-    // The head at the top, the genesis at the bottom, each marked.
+    // The head is at the top and the genesis is at the bottom. Each has a mark.
     let head = body.find(range.head.to_hex().as_ref()).expect("the head");
     let root = body.find(range.root.to_hex().as_ref()).expect("the root");
     assert!(head < root, "{body}");
     assert!(body.contains(r#"<span class="mark">head</span>"#), "{body}");
     assert!(body.contains(r#"<span class="mark">root</span>"#), "{body}");
     assert!(body.contains("— (genesis)"), "{body}");
-    // What each message did, its target a link into the browser.
+    // A summary of each message. Its target links into the browser.
     assert!(
         body.contains(r#"set <a href="/ns/cfg/host" hx-get="/ns/cfg/host" hx-push-url="true">host</a> in namespace <a href="/ns/cfg""#),
         "{body}"
     );
     assert!(body.contains("&quot;b.example&quot;"), "{body}");
     assert!(body.contains("all matched, weight"), "{body}");
-    // The whole chain is on the page, so a prev links to its stanza.
+    // The page shows the whole chain, so a prev links to its stanza.
     assert!(
         body.contains(&format!(r##"<a href="#e-{}""##, short(&range.root))),
         "{body}"
     );
-    // The chain is marked in the sidebar, at the bottom, apart from the
+    // The sidebar marks the chain, at the bottom and apart from the
     // namespaces.
     assert!(
         body.contains(r#"<ul class="tools"><li class="active"><a href="/chain""#),
@@ -747,7 +750,7 @@ async fn the_chain_page_is_bounded_by_its_query_string() {
         body.contains("Older envelopes are held but not shown"),
         "{body}"
     );
-    // The form shows the bounds in force.
+    // The form shows the current bounds.
     assert!(
         body.contains(r#"name="limit" min="1" step="1" placeholder="all" value="1""#),
         "{body}"
@@ -757,12 +760,12 @@ async fn the_chain_page_is_bounded_by_its_query_string() {
         "{body}"
     );
 
-    // A window nothing was stored in shows nothing, not a failure.
+    // A window with no stored envelopes shows no envelopes, not a failure.
     let (status, _, body) = send(&node, get("/chain?since=0s")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Nothing in this window."), "{body}");
 
-    // A bound that is not one is answered in the page.
+    // The page reports a bound that is not valid.
     let (status, _, body) = send(&node, get("/chain?since=soon")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("`soon` is not a window"), "{body}");
@@ -786,7 +789,7 @@ async fn the_chain_pane_is_swapped_in_like_any_other() {
         body.contains(r#"<nav id="sidebar" hx-swap-oob="outerHTML""#),
         "{body}"
     );
-    // The head in the sidebar leads to the chain too.
+    // The head in the sidebar also links to the chain.
     assert!(body.contains(r#"head <a href="/chain""#), "{body}");
 }
 
@@ -804,9 +807,9 @@ async fn the_peers_page_shows_the_node_and_polls_for_itself() {
     );
     assert!(body.contains(status.node.to_hex().as_ref()), "{body}");
     assert!(body.contains("0 of 0 connected"), "{body}");
-    // The test daemon runs without an endpoint, and the page says so.
+    // The test daemon runs without an endpoint, and the page shows this.
     assert!(body.contains("keeps no peers"), "{body}");
-    // Marked in the sidebar, beside the chain.
+    // The sidebar marks the peers page, beside the chain.
     assert!(
         body.contains(r#"<li class="active"><a href="/peers""#),
         "{body}"
@@ -840,8 +843,8 @@ fn value(text: &str) -> Value {
     from(serde_json::from_str(text).unwrap())
 }
 
-/// A node whose `site` namespace is held to a schema: a struct of a
-/// required map of routes, and an optional array, bool and int.
+/// A node whose `site` namespace must conform to a schema. The schema is a
+/// struct of a required map of routes, and an optional array, bool and int.
 async fn governed() -> Node {
     let node = node().await;
     let schema = value(
@@ -892,13 +895,13 @@ async fn a_struct_lists_the_fields_its_schema_declares() {
     let (status, _, body) = send(&node, get("/ns/site")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("One web site."), "{body}");
-    // Every field has a row, set or not, saying what it is held to.
+    // Each field has a row, set or not, that shows its schema.
     assert!(body.contains("int · 1 to 65535"), "{body}");
     assert!(body.contains(r#"href="/ns/site/tls""#), "{body}");
     assert!(body.contains("Whether to serve HTTPS."), "{body}");
     assert!(body.contains("not set"), "{body}");
-    // A struct's keys are the schema's: there is none to add, and a
-    // required one cannot go.
+    // The schema sets the keys of a struct. The user cannot add a key or
+    // delete a required key.
     assert!(!body.contains("Add entry"), "{body}");
     assert!(body.contains(r#"hx-delete="/ns/site/port""#), "{body}");
     assert!(!body.contains(r#"hx-delete="/ns/site/routes""#), "{body}");
@@ -918,7 +921,7 @@ async fn a_leaf_is_shown_and_edited_as_its_schema_types_it() {
         "{body}"
     );
     assert!(!body.contains(r#"name="value""#), "{body}");
-    // A struct's field keeps its name.
+    // A field of a struct cannot be renamed.
     assert!(!body.contains("Rename key"), "{body}");
 
     let request = htmx(form("PUT", "/ns/site/port", &[("f", "8443")]));
@@ -927,7 +930,7 @@ async fn a_leaf_is_shown_and_edited_as_its_schema_types_it() {
     let at = node.client.read(key("site"), path("port")).await.unwrap();
     assert_eq!(at.value, Some(Value::Int(8443)));
 
-    // What the schema refuses, the ledger says.
+    // The ledger reports a value that the schema refuses.
     let request = htmx(form("PUT", "/ns/site/port", &[("f", "70000")]));
     let (status, _, body) = send(&node, request).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -941,7 +944,8 @@ async fn a_map_entry_is_added_from_a_form_typed_by_the_schema() {
     let (_, _, body) = send(&node, get("/ns/site/routes")).await;
     assert!(body.contains("What serves each path prefix."), "{body}");
     assert!(body.contains("One route."), "{body}");
-    // In the page, not folded away, with an input per field.
+    // The form is open in the page, not in a closed section, with one input
+    // per field.
     assert!(body.contains(r#"<section class="add">"#), "{body}");
     assert!(!body.contains(r#"<details class="add">"#), "{body}");
     assert!(
@@ -949,7 +953,7 @@ async fn a_map_entry_is_added_from_a_form_typed_by_the_schema() {
         "{body}"
     );
     assert!(body.contains(r#"name="f.status""#), "{body}");
-    // The required map itself stays.
+    // The required map itself cannot be deleted.
     assert!(body.contains("cannot be deleted"), "{body}");
 
     let request = htmx(form(
@@ -987,7 +991,7 @@ async fn an_unset_field_is_created_and_appended_to_as_its_schema_types_it() {
     let (status, _, body) = send(&node, request).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // An array of strings is typed a line each.
+    // An array of strings is typed one item per line.
     let request = htmx(form(
         "PUT",
         "/ns/site/aliases",

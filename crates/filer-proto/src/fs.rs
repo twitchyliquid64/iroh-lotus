@@ -1,47 +1,49 @@
-//! The filesystem operations of a connection, once it is welcomed.
+//! The filesystem operations of a connection, after the filer sends a welcome.
 //!
-//! Each operation is one bidirectional stream: the client opens it, sends
-//! one [`Request`] frame, and reads one [`Reply`] frame back. Streams are
-//! independent, so operations run concurrently and none waits on another.
+//! Each operation is one bidirectional stream. The client opens the stream,
+//! sends one [`Request`] frame, and reads one [`Reply`] frame. Streams are
+//! independent, so operations run concurrently and no operation waits for
+//! another.
 //!
-//! The filer keeps nothing per connection. A file is named by its
-//! [`NodeId`] in every operation that touches it — there is no open and no
-//! handle — so a client that reconnects carries on with the ids it has.
-//! An id the filer no longer knows answers [`Errno::Stale`]: the client
-//! looks the file up again from a directory it still holds, the root at
-//! the last.
+//! The filer keeps no state per connection. Each operation names its file by
+//! the [`NodeId`] of the file. There is no open and no handle. Thus a client
+//! that reconnects continues with the ids that it has. If the filer does not
+//! know an id, it replies [`Errno::Stale`]. The client then looks up the file
+//! again from a directory that it still knows. The root is the last fallback.
 //!
-//! Ownership does not travel. The filer serves every client as one local
-//! user, and a client shows what it mounts as owned by whoever mounted it.
+//! The protocol does not send ownership. The filer serves all clients as one
+//! local user. A client shows the files that it mounts as owned by the user
+//! that mounted them.
 
 use cbor2::Cbor;
 use nutype::nutype;
 
 use crate::push::{Offers, OffersResponse, Put};
-/// File contents on the wire: one byte string.
+/// File contents on the wire, as one byte string.
 pub use serde_bytes::ByteBuf;
 
-/// The most bytes one [`Read`] returns or one [`Write`] carries.
+/// The maximum number of bytes that one [`Read`] returns or one [`Write`] contains.
 pub const MAX_IO_LEN: u32 = 512 * 1024;
 
-/// The most entries one [`DirPage`] holds.
+/// The maximum number of entries in one [`DirPage`].
 pub const MAX_DIR_PAGE: u32 = 1024;
 
-/// The longest a [`Name`] may be, in bytes.
+/// The maximum length of a [`Name`], in bytes.
 pub const MAX_NAME_LEN: usize = 255;
 
-/// The longest a symlink's target may be, in bytes.
+/// The maximum length of the target of a symlink, in bytes.
 pub const MAX_TARGET_LEN: usize = 4096;
 
 /// A file, directory or symlink on a volume.
 ///
-/// Stable for as long as the file exists, across connections and filer
-/// restarts. Opaque otherwise: a client compares ids and hands them back.
+/// The id does not change while the file exists, across connections and
+/// filer restarts. Otherwise the id is opaque: a client only compares ids and
+/// sends them back to the filer.
 ///
-/// Two parts, as a FUSE inode has. The number is reused once a file is
-/// gone; the generation tells the file that then gets it apart from the
-/// one that had it, so an id held past its file's removal goes
-/// [`Errno::Stale`] instead of reaching the newcomer.
+/// The id has two parts, as a FUSE inode has. After a file is removed, its
+/// number can go to a new file. The generation makes the new file different
+/// from the old file. Thus if a client keeps an id after its file is removed,
+/// the id gets [`Errno::Stale`] and does not get to the new file.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId {
     #[cbor(key = 1)]
@@ -51,7 +53,7 @@ pub struct NodeId {
 }
 
 impl NodeId {
-    /// The volume's root directory.
+    /// The root directory of the volume.
     pub const ROOT: NodeId = NodeId::new(1, 0);
 
     /// The id with the number `ino` and the generation `generation`.
@@ -59,21 +61,22 @@ impl NodeId {
         Self { ino, generation }
     }
 
-    /// The id's number: unique among the files a volume holds at one time.
+    /// The number of the id. At one time, no two files on a volume have the same number.
     pub const fn ino(self) -> u64 {
         self.ino
     }
 
-    /// Which holder of the number this is; 0 where the filer cannot tell.
+    /// Tells apart the files that had this number at different times. It is 0
+    /// if the filer cannot tell them apart.
     pub const fn generation(self) -> u64 {
         self.generation
     }
 }
 
-/// One entry's name in a directory: not empty, no `/` or NUL, and neither
-/// `.` nor `..` — so a name is never a path.
+/// The name of one entry in a directory. A name is not empty, has no `/` or
+/// NUL, and is not `.` or `..`. Thus a name is never a path.
 ///
-/// UTF-8 only. A file whose name is not is not served.
+/// A name must be UTF-8. The filer does not serve a file whose name is not UTF-8.
 #[nutype(
     validate(predicate = |name| {
         !name.is_empty()
@@ -105,8 +108,8 @@ impl Name {
     }
 }
 
-/// What a node is. Anything else a directory may hold — devices, sockets,
-/// fifos — is not served.
+/// The kind of a node. The filer does not serve other kinds that a directory
+/// can contain, such as devices, sockets and fifos.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -124,17 +127,17 @@ pub struct Time {
     pub nanos: u32,
 }
 
-/// What the filer knows of a node.
+/// The attributes of a node, as the filer knows them.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct Attr {
     #[cbor(key = 1)]
     pub node: NodeId,
     #[cbor(key = 2)]
     pub kind: Kind,
-    /// Length in bytes; of the target, for a symlink.
+    /// The length in bytes. For a symlink, the length of the target.
     #[cbor(key = 3)]
     pub size: u64,
-    /// The permission bits alone, `0o7777` at most.
+    /// Only the permission bits. The maximum is `0o7777`.
     #[cbor(key = 4)]
     pub mode: u32,
     #[cbor(key = 5)]
@@ -147,7 +150,7 @@ pub struct Attr {
     pub ctime: Time,
 }
 
-/// Finds `name` in the directory `parent`. Answered with [`Reply::Attr`].
+/// Finds `name` in the directory `parent`. The reply is [`Reply::Attr`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Lookup {
     #[cbor(key = 1)]
@@ -156,15 +159,15 @@ pub struct Lookup {
     pub name: Name,
 }
 
-/// Describes `node`. Answered with [`Reply::Attr`].
+/// Gets the attributes of `node`. The reply is [`Reply::Attr`].
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct GetAttr {
     #[cbor(key = 1)]
     pub node: NodeId,
 }
 
-/// Changes what is set of `node`'s attributes, leaving the rest. Answered
-/// with [`Reply::Attr`], the node as it then stands.
+/// Changes the attributes of `node` that are set here. The other attributes
+/// do not change. The reply is [`Reply::Attr`], with the node after the change.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct SetAttr {
     #[cbor(key = 1)]
@@ -181,49 +184,50 @@ pub struct SetAttr {
     pub mtime: Option<Time>,
 }
 
-/// Lists the directory `node`, in name order. Answered with [`Reply::Dir`].
+/// Lists the directory `node`, in name order. The reply is [`Reply::Dir`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct ReadDir {
     #[cbor(key = 1)]
     pub node: NodeId,
-    /// The last name of the page before, to carry on after it; `None` to
-    /// start. A cursor by name, so a listing survives the directory
-    /// changing under it.
+    /// The last name of the previous page. The listing continues after this
+    /// name. `None` starts at the beginning. The cursor is a name, so a
+    /// listing continues correctly when the directory changes.
     #[cbor(key = 2)]
     pub after: Option<Name>,
-    /// The most entries wanted; [`MAX_DIR_PAGE`] caps it.
+    /// The maximum number of entries to return. The limit is [`MAX_DIR_PAGE`].
     #[cbor(key = 3)]
     pub limit: u32,
 }
 
-/// Reads up to `len` bytes of the file `node` from `offset`. Answered with
-/// [`Reply::Data`], shorter than asked only at the end of the file.
+/// Reads a maximum of `len` bytes of the file `node`, from `offset`. The
+/// reply is [`Reply::Data`]. It is shorter than `len` only at the end of the
+/// file.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct Read {
     #[cbor(key = 1)]
     pub node: NodeId,
     #[cbor(key = 2)]
     pub offset: u64,
-    /// [`MAX_IO_LEN`] caps it.
+    /// The limit is [`MAX_IO_LEN`].
     #[cbor(key = 3)]
     pub len: u32,
 }
 
-/// Writes `data` into the file `node` at `offset`, all of it or none.
-/// Answered with [`Reply::Done`].
+/// Writes `data` into the file `node` at `offset`. It writes all of `data` or
+/// none of it. The reply is [`Reply::Done`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Write {
     #[cbor(key = 1)]
     pub node: NodeId,
     #[cbor(key = 2)]
     pub offset: u64,
-    /// [`MAX_IO_LEN`] bytes at most.
+    /// A maximum of [`MAX_IO_LEN`] bytes.
     #[cbor(key = 3)]
     pub data: ByteBuf,
 }
 
-/// Creates the file `name` in `parent`, or finds the one already there.
-/// Answered with [`Reply::Attr`].
+/// Creates the file `name` in `parent`, or finds the file that is already
+/// there. The reply is [`Reply::Attr`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Create {
     #[cbor(key = 1)]
@@ -232,12 +236,12 @@ pub struct Create {
     pub name: Name,
     #[cbor(key = 3)]
     pub mode: u32,
-    /// Refuse with [`Errno::Exists`] when the name is taken.
+    /// Refuse with [`Errno::Exists`] if the name is already used.
     #[cbor(key = 4)]
     pub exclusive: bool,
 }
 
-/// Creates the directory `name` in `parent`. Answered with [`Reply::Attr`].
+/// Creates the directory `name` in `parent`. The reply is [`Reply::Attr`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Mkdir {
     #[cbor(key = 1)]
@@ -248,7 +252,7 @@ pub struct Mkdir {
     pub mode: u32,
 }
 
-/// Removes the file or symlink `name` from `parent`. Answered with
+/// Removes the file or symlink `name` from `parent`. The reply is
 /// [`Reply::Done`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Unlink {
@@ -258,7 +262,7 @@ pub struct Unlink {
     pub name: Name,
 }
 
-/// Removes the empty directory `name` from `parent`. Answered with
+/// Removes the empty directory `name` from `parent`. The reply is
 /// [`Reply::Done`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Rmdir {
@@ -268,8 +272,9 @@ pub struct Rmdir {
     pub name: Name,
 }
 
-/// Moves `name` in `parent` to `new_name` in `new_parent`, replacing what
-/// is there. The node keeps its id. Answered with [`Reply::Done`].
+/// Moves `name` in `parent` to `new_name` in `new_parent`. It replaces the
+/// node that is already there. The node keeps its id. The reply is
+/// [`Reply::Done`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Rename {
     #[cbor(key = 1)]
@@ -282,8 +287,8 @@ pub struct Rename {
     pub new_name: Name,
 }
 
-/// Creates the symlink `name` in `parent`, pointing at `target`. The
-/// filer stores the target and never follows it. Answered with
+/// Creates the symlink `name` in `parent`, which points to `target`. The
+/// filer stores the target and never follows it. The reply is
 /// [`Reply::Attr`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Symlink {
@@ -291,19 +296,19 @@ pub struct Symlink {
     pub parent: NodeId,
     #[cbor(key = 2)]
     pub name: Name,
-    /// [`MAX_TARGET_LEN`] bytes at most.
+    /// A maximum of [`MAX_TARGET_LEN`] bytes.
     #[cbor(key = 3)]
     pub target: String,
 }
 
-/// Reads where the symlink `node` points. Answered with [`Reply::Link`].
+/// Reads the target of the symlink `node`. The reply is [`Reply::Link`].
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct ReadLink {
     #[cbor(key = 1)]
     pub node: NodeId,
 }
 
-/// Has the file `node`'s contents reach stable storage. Answered with
+/// Writes the contents of the file `node` to stable storage. The reply is
 /// [`Reply::Done`].
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct Fsync {
@@ -329,16 +334,16 @@ pub enum Request {
     Symlink(Symlink),
     ReadLink(ReadLink),
     Fsync(Fsync),
-    /// From [`REVISION`](crate::REVISION) 1.
+    /// Available from [`REVISION`](crate::REVISION) 1.
     Offers(Offers),
-    /// From [`REVISION`](crate::REVISION) 1. Its stream carries the file's
-    /// bytes after it; see [`push`](crate::push).
+    /// Available from [`REVISION`](crate::REVISION) 1. Its stream contains
+    /// the bytes of the file after the request. See [`push`](crate::push).
     Put(Put),
 }
 
 impl Request {
-    /// Whether the operation changes the volume, and so needs
-    /// [`Mode::ReadWrite`](crate::Mode::ReadWrite).
+    /// Returns true if the operation changes the volume. Such an operation
+    /// needs [`Mode::ReadWrite`](crate::Mode::ReadWrite).
     pub fn mutates(&self) -> bool {
         match self {
             Request::Lookup(_)
@@ -375,12 +380,12 @@ pub struct DirEntry {
 pub struct DirPage {
     #[cbor(key = 1)]
     pub entries: Vec<DirEntry>,
-    /// Whether names follow the last one here.
+    /// True if there are more names after the last name on this page.
     #[cbor(key = 2)]
     pub more: bool,
 }
 
-/// The answer to a [`Request`].
+/// The reply to a [`Request`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
@@ -393,43 +398,44 @@ pub enum Reply {
     Offers(OffersResponse),
 }
 
-/// The operation was carried out and has nothing to say.
+/// The operation was done and has no data to return.
 #[derive(Debug, Copy, Clone, Default, Cbor, PartialEq, Eq)]
 pub struct Done {}
 
-/// Why an operation was refused or failed.
+/// The reason why an operation was refused or failed.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Errno {
-    /// Nothing is there under that name.
+    /// No entry has that name.
     NotFound,
-    /// The name is taken.
+    /// The name is already used.
     Exists,
-    /// A directory was needed.
+    /// The node is not a directory, but the operation needs a directory.
     NotDir,
-    /// A directory will not do.
+    /// The node is a directory, but the operation cannot use a directory.
     IsDir,
-    /// The directory still holds entries.
+    /// The directory is not empty.
     NotEmpty,
-    /// The filer does not know the node id, or what it named is gone. Look
-    /// it up again.
+    /// The filer does not know the node id, or the node of the id was removed.
+    /// Look up the node again.
     Stale,
-    /// The client is permitted to read only.
+    /// The client has only read permission.
     ReadOnly,
-    /// The filer's own user may not do this to the file.
+    /// The local user of the filer does not have permission for this operation on the file.
     Access,
-    /// The request makes no sense for what it names.
+    /// The request is not valid for the node that it names.
     Invalid,
     /// The volume is full.
     NoSpace,
-    /// The file would be larger than the volume allows.
+    /// The file would be larger than the maximum file size of the volume.
     TooLarge,
-    /// The operation would reach another filesystem mounted inside the
-    /// volume, which is not served.
+    /// The operation would get to a different filesystem that is mounted
+    /// inside the volume. The filer does not serve that filesystem.
     CrossDevice,
-    /// The filer does not do this, or not to this kind of node.
+    /// The filer does not support this operation, or does not support it on
+    /// this kind of node.
     Unsupported,
-    /// The filer's storage failed.
+    /// The storage of the filer failed.
     Io,
 }
 
@@ -498,7 +504,7 @@ mod tests {
         );
     }
 
-    /// File contents travel as one byte string, not an array of integers.
+    /// File contents are sent as one byte string, not an array of integers.
     #[test]
     fn data_is_a_byte_string() {
         let data = vec![200u8; 1000];

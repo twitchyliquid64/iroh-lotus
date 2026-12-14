@@ -15,17 +15,18 @@ const HX_REQUEST: &str = "hx-request";
 const HX_HISTORY_RESTORE: &str = "hx-history-restore-request";
 const HX_CURRENT_URL: &str = "hx-current-url";
 
-/// Whether a request is answered with the whole document or the main
-/// pane alone.
+/// Whether the response to a request is the whole document or only the main
+/// pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
-    /// The whole document: a plain navigation, or htmx restoring history,
-    /// which fetches the page again and selects what it needs from it.
+    /// The whole document. It is for a plain navigation, or for htmx when it
+    /// restores history: htmx fetches the page again and selects the parts it
+    /// needs.
     Document,
-    /// The main pane, with the sidebar riding along out of band: what an
-    /// htmx link or form swaps in.
+    /// The main pane, with the sidebar sent out of band. An htmx link or form
+    /// swaps this in.
     Pane {
-        /// The path the browser shows, when htmx said.
+        /// The path that the browser shows, if htmx sent it.
         current: Option<String>,
     },
 }
@@ -45,12 +46,12 @@ impl Frame {
         }
     }
 
-    /// Whether the browser already shows `path`, as far as htmx said.
+    /// Whether the browser already shows `path`, according to the htmx headers.
     pub fn shows(&self, path: &str) -> bool {
         matches!(self, Frame::Pane { current: Some(current) } if current == path)
     }
 
-    /// Renders `page` as this frame asks for it.
+    /// Renders `page` in the form that this frame requires.
     pub fn render(&self, status: StatusCode, page: Page<'_>) -> Response {
         let markup = match self {
             Frame::Document => view::document(page),
@@ -60,7 +61,7 @@ impl Frame {
     }
 }
 
-/// The path of an absolute URL, query and fragment dropped.
+/// The path of an absolute URL, without the query and fragment.
 fn path_of(url: &str) -> Option<&str> {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let path = &rest[rest.find('/')?..];
@@ -115,8 +116,8 @@ mod tests {
         assert!(!Frame::Document.shows("/ns/cfg"));
     }
 
-    /// htmx restores history by fetching the page whole and picking the
-    /// body out of it, so a fragment would leave it nothing to pick.
+    /// htmx restores history: it fetches the whole page and selects the body
+    /// from it. A fragment does not contain the body for htmx to select.
     #[test]
     fn a_history_restore_gets_the_document() {
         assert_eq!(

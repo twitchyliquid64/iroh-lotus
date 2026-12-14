@@ -1,6 +1,6 @@
-//! Daemons reaching each other over real iroh endpoints on an in-memory
-//! network: the ingress actor's accept path, its bounds, and its place in
-//! the server's lifecycle.
+//! Tests of daemons that connect to each other over real iroh endpoints on an
+//! in-memory network. The tests cover the accept path of the ingress actor,
+//! its limits, and its part in the lifecycle of the server.
 
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
@@ -23,12 +23,12 @@ use wire::{
     msg::{Namespace, NamespaceKey, SetNamespace, Value},
 };
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The maximum time for a step before the test fails as hung. The value is
+/// large because it only limits a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(10);
 
-/// A write onto `prev`, signed by the cluster's one node key — both nodes
-/// here run off a copy of the same state dir.
+/// A write onto `prev`, signed by the one node key of the cluster. The two
+/// nodes here run from a copy of the same state dir.
 fn set_ns(keys: &NodeKeys, prev: EnvelopeDigest, k: &str, v: &str) -> Envelope {
     keys.sign(Envelope::new(Msg::SetNamespace(SetNamespace {
         prev,
@@ -40,7 +40,7 @@ fn set_ns(keys: &NodeKeys, prev: EnvelopeDigest, k: &str, v: &str) -> Envelope {
     .unwrap()
 }
 
-/// A linear run of `n` envelopes chaining onto `prev`.
+/// A linear sequence of `n` envelopes, chained onto `prev`.
 fn run_of(keys: &NodeKeys, prev: EnvelopeDigest, label: &str, n: usize) -> Vec<Envelope> {
     let mut cursor = prev;
     (0..n)
@@ -52,7 +52,7 @@ fn run_of(keys: &NodeKeys, prev: EnvelopeDigest, label: &str, n: usize) -> Vec<E
         .collect()
 }
 
-/// The `cluster-nodes` value listing `entries`.
+/// The `cluster-nodes` value that lists `entries`.
 fn cluster_nodes(entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) -> Value {
     Value::Map(
         entries
@@ -70,8 +70,8 @@ fn cluster_nodes(entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) -> Va
     )
 }
 
-/// Copies every regular file in `from` into `to` — how a second node
-/// comes to share a genesis before any join mechanism exists.
+/// Copies each regular file in `from` into `to`. A second node gets the same
+/// genesis in this way, without a join mechanism.
 fn copy_state_dir(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -79,8 +79,8 @@ fn copy_state_dir(from: &Path, to: &Path) {
     }
 }
 
-/// An endpoint on `network` only: no sockets, no relay, and the network's
-/// own address lookup, so peers dial each other by id alone.
+/// An endpoint on `network` only: no sockets, no relay, and the address
+/// lookup of the network. Thus peers dial each other by id only.
 async fn endpoint(network: &TestNetwork, secret: SecretKey) -> Endpoint {
     let transport = network.create_transport(secret.public()).unwrap();
     Endpoint::builder(presets::Minimal)
@@ -94,7 +94,7 @@ async fn endpoint(network: &TestNetwork, secret: SecretKey) -> Endpoint {
         .unwrap()
 }
 
-/// A running node: its server, and the endpoint peers reach it on.
+/// A running node: its server, and the endpoint on which peers connect to it.
 struct Node {
     handle: ServerHandle,
     join: JoinHandle<()>,
@@ -103,8 +103,8 @@ struct Node {
 }
 
 impl Node {
-    /// Starts a server over the cluster state in `dir`, serving peers on
-    /// `secret`'s endpoint on `network`.
+    /// Starts a server over the cluster state in `dir`. The server serves
+    /// peers on the endpoint of `secret` on `network`.
     async fn start(
         dir: TempDir,
         network: &TestNetwork,
@@ -114,7 +114,7 @@ impl Node {
         let core = Core::init_with_state_dir(dir.path().to_path_buf())
             .await
             .unwrap();
-        // Short name on purpose: a unix socket path has to fit in SUN_LEN.
+        // The name is short because a unix socket path must fit in SUN_LEN.
         let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
         let endpoint = endpoint(network, secret).await;
         let server = Server::new(core, listener)
@@ -133,7 +133,7 @@ impl Node {
         }
     }
 
-    /// Replaces this node's `cluster-nodes` with `entries`.
+    /// Replaces the `cluster-nodes` of this node with `entries`.
     async fn list(
         &self,
         keys: &NodeKeys,
@@ -152,14 +152,14 @@ impl Node {
         self.handle.insert([envelope]).await.unwrap();
     }
 
-    /// This node's address as the ledger would carry it: id only, since
-    /// the test network resolves ids itself.
+    /// The address of this node, as the ledger contains it. It is the id only,
+    /// because the test network resolves ids.
     fn addr(&self) -> EndpointAddr {
         EndpointAddr::new(self.endpoint.id())
     }
 
-    /// Pulls from `other` over a connection of its own, giving back
-    /// nothing at all if any step of it was refused.
+    /// Pulls from `other` over a new connection. Returns nothing if `other`
+    /// refused a step of the pull.
     async fn try_pull(&self, other: &Node) -> Option<PullOutcome> {
         let conn = self
             .endpoint
@@ -173,7 +173,7 @@ impl Node {
             .ok()
     }
 
-    /// Opens a sync connection to `other`, as a puller would.
+    /// Opens a sync connection to `other`, as a puller does.
     async fn connect(&self, other: &Node) -> Connection {
         self.endpoint
             .connect(other.endpoint.id(), sync::ALPN)
@@ -189,8 +189,8 @@ impl Node {
             .outcome
     }
 
-    /// Waits for `other` to be serving `n` connections: accepting runs
-    /// behind the handshake the dialler returned from.
+    /// Waits until `other` serves `n` connections. The accept completes after
+    /// the handshake returns to the dialler.
     async fn wait_for_peers(&self, n: usize) {
         timeout(GRACE, async {
             while self.handle.peer_connections().await.unwrap() != n {
@@ -202,14 +202,15 @@ impl Node {
     }
 }
 
-/// Two nodes of one cluster, alongside its genesis head and the key they
-/// both sign with. The first gets `a_limit` as its peer connection cap.
+/// Two nodes of one cluster, with the genesis head and the key with which
+/// the two nodes sign. The first node gets `a_limit` as its maximum number of
+/// peer connections.
 ///
-/// `b` is the one that dials here, so `b` runs on the endpoint the
-/// genesis lists — a node serves only peers its own ledger names, and the
-/// genesis names the founding node under its own iroh key. The copied
-/// state dirs share that key, so `a` takes a fresh one: two endpoints
-/// under one id cannot tell each other apart.
+/// Here `b` dials, so `b` runs on the endpoint that the genesis lists. A node
+/// serves only the peers that its own ledger names, and the genesis names the
+/// founding node under its own iroh key. The copied state dirs share that
+/// key, so `a` gets a new key. Two endpoints with one id cannot identify each
+/// other.
 async fn cluster_pair(a_limit: Option<usize>) -> (Node, Node, EnvelopeDigest, NodeKeys) {
     let (mut nodes, genesis, keys) = cluster(2, a_limit).await;
     let b = nodes.pop().unwrap();
@@ -217,15 +218,16 @@ async fn cluster_pair(a_limit: Option<usize>) -> (Node, Node, EnvelopeDigest, No
     (a, b, genesis, keys)
 }
 
-/// `n` nodes of one cluster, alongside its genesis head and the key they
-/// all sign with. The first gets `a_limit` as its peer connection cap.
+/// `n` nodes of one cluster, with the genesis head and the key with which all
+/// nodes sign. The first node gets `a_limit` as its maximum number of peer
+/// connections.
 ///
-/// Only the second runs on the endpoint the genesis lists, and it is the
-/// one that dials in these tests: a node serves only peers its own ledger
-/// names, and the genesis names the founding node under its own iroh key.
-/// The copied state dirs share that key, so every other node takes a
-/// fresh one — two endpoints under one id cannot tell each other apart —
-/// and is therefore a peer the ledger does not list.
+/// Only the second node runs on the endpoint that the genesis lists. In these
+/// tests, it is the node that dials. A node serves only the peers that its
+/// own ledger names, and the genesis names the founding node under its own
+/// iroh key. The copied state dirs share that key, so each other node gets a
+/// new key, because two endpoints with one id cannot identify each other.
+/// Thus each other node is a peer that the ledger does not list.
 async fn cluster(n: usize, a_limit: Option<usize>) -> (Vec<Node>, EnvelopeDigest, NodeKeys) {
     let dirs: Vec<TempDir> = (0..n).map(|_| TempDir::new().unwrap()).collect();
     let (genesis, keys, listed) = {
@@ -233,7 +235,7 @@ async fn cluster(n: usize, a_limit: Option<usize>) -> (Vec<Node>, EnvelopeDigest
             .await
             .unwrap();
         (core.head(), core.keys().clone(), core.iroh_secret().clone())
-        // The core drops here, closing its store before the copies.
+        // The core drops here. This closes its store before the copies.
     };
     for dir in &dirs[1..] {
         copy_state_dir(dirs[0].path(), dir.path());
@@ -268,8 +270,9 @@ async fn a_behind_node_pulls_over_iroh() {
     assert_eq!(b.handle.head().await.unwrap(), head);
 }
 
-/// One connection, many sessions: each pull is its own stream, served in
-/// turn, and the connection outlives them all.
+/// One connection, many sessions. Each pull has its own stream, and the
+/// server serves the streams in sequence. The connection stays open after
+/// all sessions end.
 #[tokio::test]
 async fn one_connection_serves_pull_after_pull() {
     let (a, b, genesis, keys) = cluster_pair(None).await;
@@ -324,8 +327,8 @@ async fn a_node_without_an_endpoint_has_no_peers() {
     assert_eq!(handle.peer_connections().await.unwrap(), 0);
 }
 
-/// Over the cap, the handshake itself is refused: the dialler never gets
-/// a connection to open streams on.
+/// Above the maximum, the server refuses the handshake. The dialler never
+/// gets a connection on which to open streams.
 #[tokio::test]
 async fn connections_over_the_limit_are_refused() {
     let (a, b, _genesis, _keys) = cluster_pair(Some(1)).await;
@@ -339,16 +342,16 @@ async fn connections_over_the_limit_are_refused() {
     assert!(refused.is_err(), "second connection should be refused");
 }
 
-/// A shutdown with a peer mid-connection still completes, and leaves the
-/// endpoint closed behind it.
+/// A shutdown with a peer in the middle of a connection still completes, and
+/// closes the endpoint.
 #[tokio::test]
 async fn shutdown_completes_with_a_live_peer_connection() {
     let (a, b, _genesis, _keys) = cluster_pair(None).await;
     let conn = b.connect(&a).await;
     a.wait_for_peers(1).await;
 
-    // Open a stream and say nothing: the server side is parked in the
-    // session, waiting on our first frame.
+    // Open a stream and send nothing. The server side stays in the session
+    // and waits for our first frame.
     let _idle = conn.open_bi().await.unwrap();
 
     timeout(GRACE, a.handle.shutdown())
@@ -358,7 +361,7 @@ async fn shutdown_completes_with_a_live_peer_connection() {
     timeout(GRACE, a.join).await.unwrap().unwrap();
     assert!(a.endpoint.is_closed());
 
-    // The peer learns the connection is gone rather than hanging on it.
+    // The peer finds that the connection is closed, and does not hang.
     assert!(timeout(GRACE, conn.closed()).await.is_ok());
 }
 
@@ -380,8 +383,9 @@ async fn dropping_the_last_handle_closes_the_endpoint() {
     assert!(endpoint.is_closed());
 }
 
-/// A peer the ledger does not list is not served: the cluster's chain
-/// goes to the nodes it names, not to whoever asks for it.
+/// The server does not serve a peer that the ledger does not list. The chain
+/// of the cluster goes only to the nodes that the ledger names, not to all
+/// nodes that ask for it.
 #[tokio::test]
 async fn an_unlisted_peer_cannot_pull() {
     let (mut nodes, genesis, keys) = cluster(3, None).await;
@@ -401,12 +405,12 @@ async fn an_unlisted_peer_cannot_pull() {
         genesis,
         "the stranger learnt nothing"
     );
-    // Refused connections are not held open either.
+    // The server also does not keep refused connections open.
     a.wait_for_peers(0).await;
 }
 
-/// The same endpoint, listed: what the stranger was refused for is
-/// membership, not anything about how it asked.
+/// The same endpoint, when it is listed. The server refused the unlisted peer
+/// because it was not a member, not because of how it asked.
 #[tokio::test]
 async fn a_peer_the_ledger_lists_is_served() {
     let (mut nodes, genesis, keys) = cluster(3, None).await;
@@ -426,8 +430,8 @@ async fn a_peer_the_ledger_lists_is_served() {
     );
 }
 
-/// Membership is read at every accept, not settled once: a node the
-/// ledger stops listing is refused the next time it connects.
+/// The server reads membership at each accept, not only once. If the ledger
+/// stops listing a node, the server refuses the node when it connects again.
 #[tokio::test]
 async fn a_delisted_peer_is_refused_on_its_next_connection() {
     let (a, b, genesis, keys) = cluster_pair(None).await;

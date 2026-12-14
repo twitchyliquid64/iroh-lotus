@@ -1,25 +1,29 @@
-//! A volume's directory, and the operations of the protocol carried out
-//! against it.
+//! The directory of a volume, and the protocol operations on it.
 //!
-//! Every path opened for a client resolves beneath the volume's root: the
-//! root is held as a [`Dir`], which cannot be walked out of — not by `..`,
-//! not through a symlink a client planted — and a client names files by
-//! [`NodeId`] and [`Name`], never by path.
+//! Each path that the filer opens for a client resolves below the root of
+//! the volume. The root is a [`Dir`], and a path cannot go out of a [`Dir`]:
+//! not with `..`, and not through a symlink that a client made. A client
+//! names files by [`NodeId`] and [`Name`], never by path.
 //!
-//! A node's id is its inode number on the backing filesystem, so it
-//! outlives the connection and the filer. Filesystems hand a freed number
-//! straight to the next file, so the id also carries a generation — on
-//! Linux, the file's creation time — and a file is the one an id names
-//! only when both match. That is as good as the creation time is: a
-//! filesystem that records none leaves the generation 0, and two files
-//! given one number within one tick of its clock cannot be told apart. Turning an id back into a file
-//! needs to know where the file is, which is remembered — parent and name
-//! per node — as lookups and listings find it. That memory is the only
-//! state here and it is disposable: an id it does not hold, or one whose
-//! remembered place now holds some other file, answers [`Errno::Stale`]
-//! and the client looks it up again.
+//! The id of a node is its inode number on the backing filesystem. Thus the
+//! id stays valid after the connection and the filer stop. Filesystems give
+//! a freed number immediately to the next file. Thus the id also contains a
+//! generation. On Linux, the generation is the creation time of the file. A
+//! file matches an id only if the number and the generation both match. This
+//! is only as reliable as the creation time:
+//!  - On a filesystem that does not record creation times, the generation
+//!    is 0.
+//!  - If two files get the same number within one tick of the filesystem
+//!    clock, the filer cannot tell them apart.
 //!
-//! Everything blocks. Callers run it off the async runtime.
+//! To change an id back into a file, the filer must know the location of the
+//! file. The filer records the parent and the name of each node when a
+//! lookup or a listing finds it. This record is the only state here, and the
+//! filer can lose it. An id that is not in the record, or whose recorded
+//! location now contains a different file, gets [`Errno::Stale`]. The client
+//! then looks up the file again.
+//!
+//! All operations block. Callers run them outside the async runtime.
 
 use std::{
     collections::HashMap,
@@ -46,18 +50,19 @@ use filer_proto::{
     push::{Differs, Digest, MAX_OFFERS, Missing, Offer, Offers, OffersResponse, Put, Verdict},
 };
 
-/// The permission bits a client may set.
+/// The permission bits that a client can set.
 const MODE_MASK: u32 = 0o7777;
 
-/// How deep a remembered place may sit below the root before it is taken
-/// for a loop in the memory rather than a path.
+/// The maximum depth of a recorded location below the root. A deeper
+/// location is treated as a loop in the record, not as a path.
 const MAX_DEPTH: usize = 4096;
 
-/// What a put is written to until it is complete: `.<random>` then this,
-/// beside its destination.
+/// The suffix of the file that a put writes to until the put is complete.
+/// The file name is `.<random>` followed by this suffix, next to the
+/// destination.
 pub const PARTIAL_SUFFIX: &str = ".lotusfs-part";
 
-/// Where a node was last found.
+/// The location where a node was last found.
 #[derive(Debug, Clone)]
 struct Place {
     parent: NodeId,
@@ -68,21 +73,22 @@ struct Place {
 #[derive(Debug)]
 pub struct Backing {
     root: Dir,
-    /// The root's inode number, which trades places with 1 so the root is
-    /// [`NodeId::ROOT`] whatever the filesystem numbers it.
+    /// The inode number of the root. It is swapped with 1, so that the root
+    /// is always [`NodeId::ROOT`], whatever number the filesystem gives it.
     root_ino: u64,
-    /// The filesystem the root is on. Nothing on another is served.
+    /// The filesystem of the root. The filer does not serve files on other
+    /// filesystems.
     dev: u64,
-    /// Never pruned: an entry is a few dozen bytes, and one for a file
-    /// that is gone only costs that.
+    /// Never pruned. An entry is a few dozen bytes. An entry for a removed
+    /// file uses only that memory.
     places: Mutex<HashMap<NodeId, Place>>,
-    /// The digests of files' contents, as they stood when hashed. Never
-    /// pruned, as `places` is not.
+    /// The digests of the contents of files, at the time of the hash. Never
+    /// pruned, as with `places`.
     digests: Mutex<HashMap<NodeId, (Stamp, Digest)>>,
 }
 
-/// What a file's contents are known by between hashings: any write
-/// moves its ctime, and nobody can set a ctime back.
+/// The values that identify the contents of a file between two hashes. Each
+/// write changes the ctime, and nobody can set a ctime back.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct Stamp {
     size: u64,
@@ -100,12 +106,13 @@ impl From<&Attr> for Stamp {
     }
 }
 
-/// A put under way: the partial file beside its destination, removed when
-/// dropped unless it was put in place.
+/// A put that is in progress: the partial file next to its destination.
+/// When it is dropped, the partial file is removed, unless it was moved into
+/// place.
 #[derive(Debug)]
 pub struct Partial {
-    /// The directory the file goes in, held open so neither the partial
-    /// nor its rename is resolved by path again.
+    /// The destination directory. It stays open, so that the filer does not
+    /// resolve a path again for the partial file or for its rename.
     dir: Dir,
     parent: NodeId,
     temp: String,
@@ -115,7 +122,7 @@ pub struct Partial {
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        // A single unlink, on whatever thread drops it.
+        // One unlink, on the thread that drops it.
         if !self.done
             && let Err(error) = self.dir.remove_file(&self.temp)
         {
@@ -138,7 +145,7 @@ impl Backing {
         })
     }
 
-    /// Carries out `request`.
+    /// Does `request`.
     pub fn handle(&self, request: Request) -> Reply {
         let outcome = match request {
             Request::Lookup(r) => self.lookup(r).map(Reply::Attr),
@@ -156,8 +163,8 @@ impl Backing {
             Request::ReadLink(r) => self.read_link(r).map(Reply::Link),
             Request::Fsync(r) => self.fsync(r).map(done),
             Request::Offers(r) => self.offers(r).map(Reply::Offers),
-            // Its bytes follow it on the stream, which is the caller's to
-            // read: see `begin_put`.
+            // The bytes of the put follow it on the stream. The caller must
+            // read them: see `begin_put`.
             Request::Put(_) => Err(Errno::Invalid),
         };
         outcome.unwrap_or_else(Reply::Error)
@@ -175,7 +182,7 @@ impl Backing {
             .expect("nothing panics while holding the digests")
     }
 
-    /// The id of the node `meta` describes.
+    /// The id of the node that `meta` describes.
     fn node(&self, meta: &Metadata) -> NodeId {
         let generation = generation(meta);
         match meta.ino() {
@@ -185,7 +192,7 @@ impl Backing {
         }
     }
 
-    /// What the protocol says of the node `meta` describes.
+    /// The protocol attributes of the node that `meta` describes.
     fn attr(&self, meta: &Metadata) -> Result<Attr, Errno> {
         if meta.dev() != self.dev {
             return Err(Errno::CrossDevice);
@@ -215,12 +222,13 @@ impl Backing {
         })
     }
 
-    /// Reads what is at `path` without following a symlink there.
+    /// Reads the metadata of the node at `path`. It does not follow a
+    /// symlink at `path`.
     ///
-    /// Through the directory holding it, by its name alone: only metadata
-    /// read by a single name carries the creation time a generation is
-    /// made from, and read any other way the one file would be given two
-    /// ids.
+    /// It reads through the parent directory, by the name only. Only
+    /// metadata that is read by one name contains the creation time, which
+    /// makes the generation. If the filer read metadata in a different way,
+    /// one file would get two ids.
     fn stat(&self, path: impl AsRef<Path>) -> io::Result<Metadata> {
         let path = path.as_ref();
         match (path.parent(), path.file_name()) {
@@ -231,7 +239,7 @@ impl Backing {
         }
     }
 
-    /// The path, from the root, of where `node` was last found.
+    /// The path from the root to the location where `node` was last found.
     fn remembered(&self, node: NodeId) -> Result<PathBuf, Errno> {
         let places = self.places();
         let names =
@@ -249,8 +257,8 @@ impl Backing {
         })
     }
 
-    /// Where `node` is and what it is now, having checked that what is
-    /// there is still `node`.
+    /// The path and the current metadata of `node`. It first checks that the
+    /// node at the path is still `node`.
     fn find(&self, node: NodeId) -> Result<(PathBuf, Metadata), Errno> {
         let path = self.remembered(node)?;
         let found = self.stat(&path).ok().filter(|meta| self.node(meta) == node);
@@ -272,8 +280,8 @@ impl Backing {
         Ok(dir.join(name.as_str()))
     }
 
-    /// Describes the node `meta` was read from at `name` in `parent`, and
-    /// remembers it is there.
+    /// Returns the attributes of the node at `name` in `parent`, from `meta`.
+    /// It records that location for the node.
     fn enter(&self, parent: NodeId, name: Name, meta: &Metadata) -> Result<Attr, Errno> {
         let attr = self.attr(meta)?;
         if attr.node != NodeId::ROOT {
@@ -282,7 +290,7 @@ impl Backing {
         Ok(attr)
     }
 
-    /// Opens the file `node` without following a symlink put in its place.
+    /// Opens the file `node`. It does not follow a symlink that replaced the file.
     fn open_file(
         &self,
         node: NodeId,
@@ -299,10 +307,10 @@ impl Backing {
             .root
             .open_with(&path, options.follow(FollowSymlinks::No))
             .map_err(errno)?;
-        // The path was checked a moment ago; the file opened is checked
-        // too, in case the name changed hands in between. By number alone:
-        // an open file's metadata does not carry what a generation is
-        // read from.
+        // The path was checked a short time before. Also check the opened
+        // file, because the name can go to a different file in between.
+        // Check by number only: the metadata of an open file does not
+        // contain the value that the generation comes from.
         match file.metadata() {
             Ok(opened) if opened.ino() == meta.ino() && opened.dev() == meta.dev() => Ok(file),
             Ok(_) => Err(Errno::Stale),
@@ -323,8 +331,8 @@ impl Backing {
 
     fn set_attr(&self, r: SetAttr) -> Result<Attr, Errno> {
         let (path, meta) = self.find(r.node)?;
-        // Every change here is made by path and would follow a symlink to
-        // whatever it points at.
+        // Each change here uses the path, and would follow a symlink to its
+        // target.
         if meta.is_symlink() {
             return Err(Errno::Unsupported);
         }
@@ -354,10 +362,10 @@ impl Backing {
         }
         let limit = r.limit.clamp(1, MAX_DIR_PAGE) as usize;
 
-        // The whole directory is read and sorted for every page: the
-        // cursor is a name, so nothing is held between pages and a page
-        // costs the directory's size. An entry that cannot be read, or
-        // whose name is not one the protocol carries, is left out.
+        // Read and sort all of the directory for each page. The cursor is a
+        // name, so no state is kept between pages, and the cost of a page
+        // is the size of the directory. Leave out an entry that cannot be
+        // read, or whose name the protocol cannot send.
         let mut entries = self
             .root
             .read_dir(&path)
@@ -440,8 +448,8 @@ impl Backing {
             return Err(Errno::IsDir);
         }
         self.root.remove_file(&path).map_err(errno)?;
-        // With other links left, the place is merely wrong, and `find`
-        // notices that for itself.
+        // If other links remain, only the recorded location is wrong, and
+        // `find` detects that itself.
         if meta.nlink() <= 1 {
             self.places().remove(&self.node(&meta));
         }
@@ -464,8 +472,8 @@ impl Backing {
         let to = self.child(r.new_parent, &r.new_name)?;
         let meta = self.stat(&from).map_err(errno)?;
         self.root.rename(&from, &self.root, &to).map_err(errno)?;
-        // Everything below a moved directory is remembered by its parent,
-        // so moving the one place moves them all.
+        // The record keeps each node below a moved directory by its parent.
+        // Thus a change to the location of the directory moves all of them.
         self.enter(r.new_parent, r.new_name, &meta).map(|_| ())
     }
 
@@ -474,8 +482,8 @@ impl Backing {
             return Err(Errno::Invalid);
         }
         let path = self.child(r.parent, &r.name)?;
-        // The target is stored as given, absolute or not: it is the
-        // client's to resolve, and nothing here ever follows it.
+        // Store the target as given, absolute or relative. The client
+        // resolves it. The filer never follows it.
         self.root
             .symlink_contents(&r.target, &path)
             .map_err(errno)?;
@@ -514,7 +522,8 @@ impl Backing {
         Ok(OffersResponse { verdicts })
     }
 
-    /// What is where `offer` would go, against what it offers.
+    /// The verdict for `offer`: the node at its destination, compared with
+    /// the offer.
     fn verdict(&self, offer: Offer) -> Result<Verdict, Errno> {
         let path = self.child(offer.parent, &offer.name)?;
         let meta = match self.stat(&path) {
@@ -536,8 +545,8 @@ impl Backing {
         })
     }
 
-    /// The digest of the file `attr` describes, hashed again only where
-    /// it changed since it last was.
+    /// The digest of the file that `attr` describes. It hashes the file
+    /// again only if the file changed after the last hash.
     fn digest(&self, attr: &Attr) -> Result<Digest, Errno> {
         let stamp = Stamp::from(attr);
         if let Some((known, digest)) = self.digests().get(&attr.node)
@@ -551,7 +560,7 @@ impl Backing {
             .map_err(errno)?
             .finalize()
             .into();
-        // Kept only where nothing wrote to it while it was read.
+        // Keep the digest only if nothing wrote to the file during the read.
         let after = self.get_attr(GetAttr { node: attr.node })?;
         if Stamp::from(&after) == stamp {
             self.digests().insert(attr.node, (stamp, digest));
@@ -559,8 +568,8 @@ impl Backing {
         Ok(digest)
     }
 
-    /// Starts `put`: opens the partial file its bytes are written to,
-    /// beside where it goes.
+    /// Starts `put`. It opens the partial file for the bytes, next to the
+    /// destination.
     pub fn begin_put(&self, put: &Put) -> Result<(Partial, std::fs::File), Errno> {
         let (path, meta) = self.find(put.parent)?;
         if !meta.is_dir() {
@@ -578,7 +587,7 @@ impl Backing {
             return Err(Errno::Stale);
         }
         let temp = format!(".{:016x}{PARTIAL_SUFFIX}", rand::random::<u64>());
-        // Writable whatever mode it is to be left with; that is set last.
+        // Make it writable, whatever its final mode. The final mode is set last.
         let file = dir
             .open_with(
                 &temp,
@@ -600,9 +609,9 @@ impl Backing {
         Ok((partial, file))
     }
 
-    /// Finishes a put whose bytes are all in `file` and hash to `digest`:
-    /// leaves it with `put`'s mode and mtime, makes it durable, and moves
-    /// it in place of what was there.
+    /// Finishes a put. All of its bytes are in `file` and they hash to
+    /// `digest`. It sets the mode and mtime of `put`, makes the file
+    /// durable, and moves it into place over the old node.
     pub fn finish_put(
         &self,
         mut partial: Partial,
@@ -634,17 +643,18 @@ impl Backing {
     }
 }
 
-/// Which holder of its inode number the file `meta` describes is: its
-/// creation time in nanoseconds, or 0 where there is none to go by.
+/// The generation of the file that `meta` describes. It tells apart the
+/// files that had the same inode number. It is the creation time in
+/// nanoseconds, or 0 if there is no creation time.
 ///
-/// Only metadata read by path carries a creation time; an open file's
-/// does not. Every id is therefore made from a path's metadata, or the
-/// same file would be given two.
+/// Only metadata that is read by path contains a creation time. The
+/// metadata of an open file does not. Thus each id comes from the metadata
+/// of a path. Otherwise one file would get two ids.
 ///
-/// Linux only. There a freed number goes straight to the next file and a
-/// creation time never changes. macOS is the other way about on both:
-/// APFS does not reuse numbers, and setting a file's modification time
-/// before its creation time moves the creation time back with it.
+/// Only on Linux. On Linux, a freed number goes immediately to the next
+/// file, and a creation time never changes. On macOS, both are different:
+/// APFS does not reuse numbers, and if you set the modification time of a
+/// file before its creation time, the creation time also moves back.
 #[cfg(target_os = "linux")]
 fn generation(meta: &Metadata) -> u64 {
     meta.created()
@@ -664,12 +674,12 @@ fn done(_: ()) -> Reply {
     Reply::Done(Done {})
 }
 
-/// The time `time` names, as the filesystem is asked to set it.
+/// The time in `time`, in the format to set it on the filesystem.
 fn time_spec(time: Time) -> Result<SystemTimeSpec, Errno> {
     system_time(time).map(|at| SystemTimeSpec::Absolute(cap_std::time::SystemTime::from_std(at)))
 }
 
-/// The time `time` names.
+/// The time in `time`.
 fn system_time(time: Time) -> Result<SystemTime, Errno> {
     if time.nanos >= 1_000_000_000 {
         return Err(Errno::Invalid);
@@ -684,7 +694,7 @@ fn system_time(time: Time) -> Result<SystemTime, Errno> {
         .ok_or(Errno::Invalid)
 }
 
-/// What a failure of the backing filesystem is called on the wire.
+/// The wire error for a failure of the backing filesystem.
 pub(crate) fn errno(error: io::Error) -> Errno {
     use io::ErrorKind as K;
     match error.kind() {
@@ -714,8 +724,8 @@ mod tests {
 
     const ROOT: NodeId = NodeId::ROOT;
 
-    /// A volume over a fresh directory, inside a parent that holds a file
-    /// no client should ever reach.
+    /// A volume on a new directory. Its parent contains a file that no
+    /// client must ever get to.
     struct Volume {
         outside: TempDir,
         backing: Backing,
@@ -730,7 +740,7 @@ mod tests {
             Self { outside, backing }
         }
 
-        /// The volume's directory, for reaching around the filer.
+        /// The directory of the volume, for direct access without the filer.
         fn dir(&self) -> PathBuf {
             self.outside.path().join("volume")
         }
@@ -861,8 +871,8 @@ mod tests {
         );
     }
 
-    /// However a file is come by, it is the same node — in the root, where
-    /// paths are spelled differently, and below it.
+    /// A file is the same node, whatever operation finds it. This is true in
+    /// the root, where paths have a different spelling, and below it.
     #[test]
     fn a_file_has_one_id_by_every_route() {
         let v = Volume::new();
@@ -1007,8 +1017,8 @@ mod tests {
         assert_eq!(rmdir("dir"), Err(Errno::NotEmpty));
     }
 
-    /// A filer that restarted has forgotten every place; the ids are
-    /// still good once the client looks the files up again.
+    /// A filer that restarted has lost all recorded locations. The ids are
+    /// still valid after the client looks up the files again.
     #[test]
     fn an_id_unknown_after_a_restart_is_stale_until_looked_up_again() {
         let v = Volume::new();
@@ -1024,34 +1034,34 @@ mod tests {
         assert_eq!(restarted.read(file.node, 0, 10).unwrap(), b"still here");
     }
 
-    /// A name that changed hands behind the filer's back does not let an
-    /// old id reach the new file.
+    /// If a name goes to a different file without the filer, an old id does
+    /// not get to the new file.
     #[test]
     fn an_id_does_not_follow_its_name_to_another_file() {
         let v = Volume::new();
         let file = v.create(ROOT, "notes");
 
-        // Created while the first still exists, so the two cannot share
-        // an inode number.
+        // Create it while the first file still exists, so that the two
+        // files cannot have the same inode number.
         std::fs::write(v.dir().join("other"), b"another file").unwrap();
         std::fs::rename(v.dir().join("other"), v.dir().join("notes")).unwrap();
 
         assert_eq!(v.read(file.node, 0, 100), Err(Errno::Stale));
     }
 
-    /// The same, where the filesystem hands the freed inode number to the
-    /// newcomer — as Linux filesystems do, at once.
+    /// The same test, where the filesystem gives the freed inode number to
+    /// the new file. Linux filesystems do this immediately.
     #[test]
     fn an_id_does_not_reach_the_next_file_given_its_inode_number() {
         let v = Volume::new();
         let file = v.create(ROOT, "notes");
         if file.node.generation() == 0 {
-            // No creation times here, so nothing to tell the two apart by.
+            // There are no creation times here, so the two files cannot be told apart.
             return;
         }
 
         std::fs::remove_file(v.dir().join("notes")).unwrap();
-        // Longer than a tick of any filesystem's clock.
+        // This is longer than one tick of the clock of all filesystems.
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(v.dir().join("notes"), b"another file").unwrap();
 
@@ -1118,8 +1128,8 @@ mod tests {
         assert_eq!(v.write(link.node, 0, b"x"), Err(Errno::Invalid));
     }
 
-    /// The escape a read-write client would try: plant a symlink out of
-    /// the volume, then reach through it.
+    /// The escape that a read-write client could try: make a symlink that
+    /// points out of the volume, then go through it.
     #[test]
     fn a_symlink_out_of_the_volume_leads_nowhere() {
         let v = Volume::new();
@@ -1141,8 +1151,9 @@ mod tests {
         assert!(!v.outside.path().join("planted").exists());
     }
 
-    /// The same escape with the race won: a directory the filer knows is
-    /// swapped for a symlink out of the volume behind its back.
+    /// The same escape, but the client wins the race: a directory that the
+    /// filer knows is replaced, without the filer, by a symlink that points
+    /// out of the volume.
     #[test]
     fn a_directory_swapped_for_a_symlink_out_is_not_walked() {
         let v = Volume::new();
@@ -1153,9 +1164,9 @@ mod tests {
         std::fs::remove_dir(v.dir().join("dir")).unwrap();
         std::os::unix::fs::symlink(v.outside.path(), v.dir().join("dir")).unwrap();
 
-        // Stale where the swap is noticed; where the symlink was handed
-        // the directory's inode number within a tick, it is at least not
-        // a directory.
+        // If the filer detects the swap, the result is stale. If the
+        // symlink got the inode number of the directory within one tick,
+        // the result is that the node is not a directory.
         assert!(matches!(
             v.lookup(dir.node, "secret"),
             Err(Errno::Stale | Errno::NotDir)
@@ -1181,9 +1192,9 @@ mod tests {
         }
     }
 
-    /// The digest a filer remembers is of the contents as they were: a
-    /// rewrite behind its back is noticed, even one that puts the size
-    /// and modification time back.
+    /// The digest that a filer records is of the contents at the time of the
+    /// hash. The filer detects a rewrite that it did not do, also if the
+    /// rewrite sets the size and modification time back.
     #[test]
     fn a_remembered_digest_does_not_outlive_its_contents() {
         let v = Volume::new();
@@ -1192,7 +1203,7 @@ mod tests {
         assert!(matches!(verdict(&v, "notes", b"aaaa"), Verdict::Same(_)));
 
         let mtime = std::fs::metadata(&at).unwrap().modified().unwrap();
-        // Past a tick of any filesystem's clock, so the ctime moves.
+        // Wait longer than one tick of the clock of all filesystems, so that the ctime changes.
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(&at, b"bbbb").unwrap();
         std::fs::File::options()

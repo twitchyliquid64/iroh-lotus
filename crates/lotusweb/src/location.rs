@@ -1,4 +1,4 @@
-//! Where in the ledger a request points, and how that is spelled in a URL.
+//! The ledger location that a request names, and how a URL spells it.
 
 use core::fmt;
 
@@ -11,16 +11,17 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
 use crate::Error;
 
-/// Where the URL begins for every ledger location.
+/// The prefix of the URL for every ledger location.
 const PREFIX: &str = "/ns/";
 
-/// Where a namespace keeps its users, one entry each: `auth.users`.
+/// The map that contains the users of a namespace, one entry each: `auth.users`.
 const AUTH_KEY: &str = "auth";
 const USERS_KEY: &str = "users";
 
-/// What is escaped in a URL segment: what can't sit in a path unencoded,
-/// plus the brackets and quotes a path spells indices and odd keys with,
-/// so a path reads the same in a link and on the command line.
+/// The characters to escape in a URL segment. These are the characters that a
+/// path cannot contain unencoded, plus the brackets and quotes that a path uses
+/// for indices and unusual keys. Thus a path is the same in a link and on the
+/// command line.
 const SEGMENT: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -50,7 +51,7 @@ pub struct Location {
 }
 
 impl Location {
-    /// The value `path` addresses in `key`; the namespace itself for `None`.
+    /// The value at `path` in `key`. If `path` is `None`, the namespace itself.
     pub fn new(key: NamespaceKey, path: Option<SubkeyPath>) -> Self {
         Self { key, path }
     }
@@ -68,17 +69,17 @@ impl Location {
         self.path.as_ref()
     }
 
-    /// Whether this is the namespace itself rather than something inside.
+    /// Whether this is the namespace itself, not a location inside it.
     pub fn is_root(&self) -> bool {
         self.path.is_none()
     }
 
-    /// The path as steps; none at a namespace's root.
+    /// The path as steps. It is empty at the root of a namespace.
     pub fn segments(&self) -> &[Subkey] {
         self.path.as_ref().map_or(&[], |path| path.as_ref())
     }
 
-    /// The URL this location is browsed at.
+    /// The URL that shows this location.
     pub fn url(&self) -> String {
         let key = utf8_percent_encode(self.key.as_ref(), SEGMENT);
         match &self.path {
@@ -91,14 +92,14 @@ impl Location {
         }
     }
 
-    /// One level down, at `subkey`.
+    /// The location one level below, at `subkey`.
     pub fn child(&self, subkey: Subkey) -> Self {
         let segments = self.segments().iter().cloned().chain([subkey]).collect();
         Self::new(self.key.clone(), Some(nonempty(segments)))
     }
 
-    /// One level up; `None` at a namespace's root, where up is the whole
-    /// ledger.
+    /// The location one level above. `None` at the root of a namespace,
+    /// because the level above is the whole ledger.
     pub fn parent(&self) -> Option<Self> {
         let segments = self.segments();
         match segments.split_last() {
@@ -108,8 +109,8 @@ impl Location {
         }
     }
 
-    /// The way here: the namespace, then one location per segment, ending
-    /// on this one.
+    /// The breadcrumb trail to this location: the namespace, then one location
+    /// per segment. The last location is this one.
     pub fn crumbs(&self) -> impl Iterator<Item = Location> + '_ {
         let root = Self::namespace(self.key.clone());
         let inner = (1..=self.segments().len()).map(move |len| {
@@ -121,9 +122,9 @@ impl Location {
         std::iter::once(root).chain(inner)
     }
 
-    /// The key this is held under, when the last step here is into a map;
-    /// `None` for an array item or a namespace's root. Such an entry can
-    /// be renamed, its value moved to a sibling key.
+    /// The key of this entry, if the last step is into a map. `None` for an
+    /// array item or the root of a namespace. A map entry can be renamed: its
+    /// value moves to a sibling key.
     pub fn map_key(&self) -> Option<&str> {
         match self.segments().last()? {
             Subkey::Key(key) => Some(key),
@@ -131,8 +132,8 @@ impl Location {
         }
     }
 
-    /// The user this is the entry of, when it sits directly in the
-    /// namespace's `auth.users` map: `auth.users.<user>`.
+    /// The user of this entry, if the entry is directly in the `auth.users`
+    /// map of the namespace: `auth.users.<user>`.
     pub fn auth_user(&self) -> Option<&str> {
         match self.segments() {
             [Subkey::Key(auth), Subkey::Key(users), Subkey::Key(user)]
@@ -144,7 +145,7 @@ impl Location {
         }
     }
 
-    /// The last step here, as a crumb reads: the final segment, or the
+    /// The last step, as a breadcrumb shows it: the final segment, or the
     /// namespace at its root.
     pub fn name(&self) -> String {
         self.segments()
@@ -153,13 +154,13 @@ impl Location {
     }
 }
 
-/// A path from segments known to hold at least one.
+/// A path from segments that contain at least one segment.
 fn nonempty(segments: Vec<Subkey>) -> SubkeyPath {
     SubkeyPath::try_new(segments).expect("built from at least one segment")
 }
 
 impl fmt::Display for Location {
-    /// The namespace, then the path as `lotusctl` writes one.
+    /// The namespace, then the path as `lotusctl` writes it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.path {
             None => write!(f, "{}", self.key),

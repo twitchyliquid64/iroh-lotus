@@ -40,12 +40,12 @@ enum Command {
     Completions(CompletionsArgs),
     /// Prints the canonical chain the daemon holds, oldest envelope first
     Chain(ChainCommand),
-    /// Prints the envelopes named, wherever they sit in the daemon's log
+    /// Prints the named envelopes, from any position in the daemon's log
     Show(ShowCommand),
     /// Prints a value from a namespace, and the head it was read at
     #[command(alias = "read")]
     Get(GetCommand),
-    /// Lists every namespace the ledger holds and the shape of its value
+    /// Lists each namespace in the ledger and the shape of its value
     #[command(
         alias = "ls",
         long_about = "Lists every namespace the ledger holds and the shape of its value.\n\n\
@@ -57,7 +57,7 @@ enum Command {
         `get`."
     )]
     List,
-    /// Reports how many entries a map or array holds, without fetching it
+    /// Reports the number of entries in a map or array, without fetching it
     #[command(
         alias = "count",
         long_about = "Reports how many entries a map or array holds, without fetching it.\n\n\
@@ -70,7 +70,7 @@ enum Command {
         path that addresses nothing, which is reported as not set."
     )]
     Len(LenCommand),
-    /// Lists the keys of a map, without fetching what they hold
+    /// Lists the keys of a map, without fetching their values
     #[command(
         long_about = "Lists the keys of a map, without fetching what they hold.\n\n\
         Read at the head the daemon stands at, which is printed alongside. \
@@ -159,7 +159,7 @@ enum Command {
         Removing one value named outright is `unset`."
     )]
     Delete(DeleteCommand),
-    /// Invites a new node into the cluster, printing the word it joins with
+    /// Invites a new node into the cluster and prints its join word
     #[command(
         long_about = "Invites a new node into the cluster, printing the word it joins with.\n\n\
         Run `lotusd bootstrap <word>` on a blank node: it dials this daemon, \
@@ -169,8 +169,8 @@ enum Command {
         passes, so treat it as a credential and hand it over privately."
     )]
     Invite(InviteCommand),
-    /// Prunes envelopes past the daemon's retention policy, reporting how
-    /// the oldest envelope moved
+    /// Prunes envelopes outside the daemon's retention policy and reports
+    /// the change of the oldest envelope
     #[command(
         long_about = "Prunes envelopes past the daemon's retention policy, reporting how the \
         oldest envelope moved.\n\n\
@@ -181,12 +181,12 @@ enum Command {
         _lotus_min_keep_minutes floor, and the roots pinned by pending invites."
     )]
     Compact,
-    /// Reports who the daemon is, how much of the chain it holds, and how
-    /// it stands with its peers
+    /// Reports the daemon's identity, the part of the chain it holds, and
+    /// the state of its peers
     Status,
-    /// Reports this CLI's version alongside the daemon's
+    /// Reports the version of this CLI and of the daemon
     Version,
-    /// Reports movements of the chain as they happen, until interrupted
+    /// Reports changes to the chain when they occur, until interrupted
     #[command(
         override_usage = "lotusctl watch <NAMESPACE> [PATH] | --head | --envelope <DIGEST>",
         long_about = "Reports movements of the chain as they happen, until interrupted.\n\n\
@@ -206,18 +206,18 @@ struct ChainCommand {
     #[arg(long, short = 'n')]
     limit: Option<u32>,
 
-    /// Print only what the daemon stored within this window, written like
-    /// `90s`, `15m`, `2h` or `7d`
+    /// Print only the envelopes that the daemon stored within this window,
+    /// written like `90s`, `15m`, `2h` or `7d`
     ///
-    /// Measured on the daemon's clock, against the time its log first saw
-    /// each envelope — for looking at what has been arriving, never a
-    /// statement about when anything was signed.
+    /// The daemon's clock measures the window, against the time when its log
+    /// first saw each envelope. Use it to see recent arrivals. It does not
+    /// tell when an envelope was signed.
     #[arg(long, value_parser = parse_window)]
     since: Option<Duration>,
 }
 
 impl ChainCommand {
-    /// The walk these arguments ask the daemon for.
+    /// The walk that these arguments request from the daemon.
     fn walk(&self) -> ChainWalk {
         let walk = self.limit.map_or_else(ChainWalk::default, |limit| {
             ChainWalk::default().with_limit(limit)
@@ -227,7 +227,7 @@ impl ChainCommand {
 }
 
 /// Reads a window like `90s`, `15m`, `2h` or `7d`, for clap. A bare number
-/// is seconds; `ms` is there because the protocol carries milliseconds.
+/// is seconds. The `ms` unit exists because the protocol uses milliseconds.
 fn parse_window(text: &str) -> Result<Duration, String> {
     let split = text
         .find(|c: char| !c.is_ascii_digit())
@@ -260,34 +260,34 @@ struct ShowCommand {
     digests: Vec<EnvelopeDigest>,
 }
 
-/// A namespace and an optional path inside it: how every command that
-/// addresses ledger data names what it addresses.
+/// A namespace and an optional path inside it. Each command that addresses
+/// ledger data uses this to name its target.
 #[derive(Debug, Args)]
 struct Target {
     /// The namespace
     #[arg(value_parser = parse_namespace_key, value_name = "NAMESPACE")]
     key: NamespaceKey,
 
-    /// A path within it, written as `servers[0].host` (a key with `.` or
-    /// `[` in it bracket-quoted, `['my.key']`); the namespace as a whole
-    /// when left out
+    /// A path within it, written as `servers[0].host` (put a key that
+    /// contains `.` or `[` in brackets and quotes, `['my.key']`); if not
+    /// given, the whole namespace
     path: Option<SubkeyPath>,
 }
 
-/// A [`Target`] and the value written there.
+/// A [`Target`] and the value to write there.
 ///
-/// The value is always last, so one argument after the namespace is a
-/// value and two are a path and a value. Clap has no optional positional
-/// before a required one, so both arrive as one list and are told apart
-/// by how many there are.
+/// The value is always last. Thus one argument after the namespace is a
+/// value, and two arguments are a path and a value. Clap does not support an
+/// optional positional before a required one. Thus both arrive as one list,
+/// and the number of items tells which form it is.
 #[derive(Debug, Args)]
 struct TargetValue {
     /// The namespace to write to
     #[arg(value_parser = parse_namespace_key, value_name = "NAMESPACE")]
     key: NamespaceKey,
 
-    /// The path to write at, then what is written there; one argument on
-    /// its own writes the namespace as a whole
+    /// The path to write at, then the value to write there; one argument
+    /// alone writes the whole namespace
     #[arg(
         num_args = 1..=2,
         required = true,
@@ -298,7 +298,7 @@ struct TargetValue {
 }
 
 impl TargetValue {
-    /// The path this writes at, and the value as it was written.
+    /// The path to write at, and the value as the user typed it.
     fn split(&self) -> Result<(Option<SubkeyPath>, &str), MainError> {
         split_path_value(&self.rest)
     }
@@ -311,14 +311,14 @@ struct TargetKey {
     #[arg(value_parser = parse_namespace_key, value_name = "NAMESPACE")]
     key: NamespaceKey,
 
-    /// The path to write at, then the key written there as `ed25519:` and
-    /// its 64 hex digits; the key on its own is the namespace as a whole
+    /// The path to write at, then the key to write there as `ed25519:` and
+    /// its 64 hex digits; the key alone writes the whole namespace
     #[arg(num_args = 1..=2, required = true, value_name = "[PATH] PUBLIC_KEY")]
     rest: Vec<String>,
 }
 
 impl TargetKey {
-    /// The path this writes at, and the key written there.
+    /// The path to write at, and the key to write there.
     fn split(&self) -> Result<(Option<SubkeyPath>, PublicKey), MainError> {
         let (path, public_key) = split_path_value(&self.rest)?;
         parse_public_key(public_key)
@@ -327,8 +327,8 @@ impl TargetKey {
     }
 }
 
-/// Splits the one or two arguments after a namespace into the path, when
-/// there is one, and the value that always comes last.
+/// Splits the one or two arguments after a namespace into the path, if there
+/// is one, and the value. The value is always last.
 fn split_path_value(rest: &[String]) -> Result<(Option<SubkeyPath>, &str), MainError> {
     match rest {
         [value] => Ok((None, value.as_str())),
@@ -340,12 +340,12 @@ fn split_path_value(rest: &[String]) -> Result<(Option<SubkeyPath>, &str), MainE
     }
 }
 
-/// How values are spelled, on the way in and on the way out.
+/// The format of values, for input and for output.
 #[derive(Debug, Args)]
 struct ValueArgs {
-    /// Speak values in the ledger's tagged JSON form,
-    /// `{"type": "int", "value": 7}`, which spells every value type and
-    /// can name a trusted key; plain JSON otherwise
+    /// Read and write values in the ledger's tagged JSON form,
+    /// `{"type": "int", "value": 7}`, which supports every value type and
+    /// trusted keys; plain JSON otherwise
     #[arg(long)]
     tagged: bool,
 }
@@ -390,18 +390,18 @@ struct SetKeyCommand {
     #[command(flatten)]
     target: TargetKey,
 
-    /// What a signature by the key counts for toward an envelope's weight
+    /// The weight that a signature by the key adds to an envelope's weight
     #[arg(long)]
     weight: u32,
 
-    /// Record KEY=VALUE against the key, as an operator's name or a
-    /// rotation date — repeatable
+    /// Record KEY=VALUE with the key, for example an operator's name or a
+    /// rotation date (repeatable)
     #[arg(long = "meta", value_name = "KEY=VALUE", value_parser = parse_meta)]
     metadata: Vec<(String, String)>,
 }
 
 impl SetKeyCommand {
-    /// `public_key` at this weight, with this metadata.
+    /// Returns `public_key` with this weight and this metadata.
     fn key(&self, public_key: PublicKey) -> Key {
         Key::new(public_key, self.weight).with_metadata(self.metadata.iter().cloned().collect())
     }
@@ -444,8 +444,8 @@ struct DeleteCommand {
     target: Target,
 
     /// Remove the entries whose value at PATH is VALUE, written
-    /// `id="web-1"`; an empty PATH matches the entry itself, `=7` —
-    /// repeatable, and every condition must hold
+    /// `id="web-1"`; an empty PATH matches the entry itself, `=7`.
+    /// Repeatable: an entry must meet every condition
     #[arg(long, value_name = "[PATH]=VALUE", required = true)]
     r#where: Vec<String>,
 
@@ -454,7 +454,7 @@ struct DeleteCommand {
 }
 
 impl DeleteCommand {
-    /// The conditions an entry must all meet to be removed.
+    /// The conditions that an entry must all meet for removal.
     fn predicate(&self) -> Result<Predicate, MainError> {
         let matches = self
             .r#where
@@ -475,8 +475,8 @@ impl DeleteCommand {
             })
             .collect::<Result<Vec<_>, MainError>>()?;
 
-        // The one way a predicate fails to build is having no conditions,
-        // which clap has already refused.
+        // A predicate fails to build only if it has no conditions. Clap
+        // already refuses that.
         Predicate::try_new(matches)
             .map_err(|e| MainError::Other(format!("`--where` builds no condition: {e}")))
     }
@@ -488,17 +488,17 @@ struct IncrementCommand {
     #[command(flatten)]
     target: TargetValue,
 
-    /// Clamp the sum up to this floor
+    /// Clamp the sum to this minimum
     #[arg(long, allow_negative_numbers = true)]
     min: Option<i64>,
 
-    /// Clamp the sum down to this ceiling
+    /// Clamp the sum to this maximum
     #[arg(long, allow_negative_numbers = true)]
     max: Option<i64>,
 }
 
 impl IncrementCommand {
-    /// The path this adds at, and how much it adds.
+    /// The path to add at, and the value to add.
     fn split(&self) -> Result<(Option<SubkeyPath>, i64), MainError> {
         let (path, delta) = self.target.split()?;
         delta
@@ -508,9 +508,9 @@ impl IncrementCommand {
     }
 }
 
-/// Splits a `--where` argument at the `=` between its path and value —
-/// the first one outside the path's brackets, so a bracket-quoted key
-/// may hold one: `['a=b']="x"`. An empty path is the entry itself, `=7`.
+/// Splits a `--where` argument at the `=` between its path and value. This is
+/// the first `=` outside the brackets of the path, so a bracket-quoted key
+/// can contain one: `['a=b']="x"`. An empty path is the entry itself, `=7`.
 fn split_where(text: &str) -> Option<(&str, &str)> {
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -545,8 +545,8 @@ fn parse_value(text: &str, tagged: bool) -> Result<Value, MainError> {
         .and_then(value_from_json)
 }
 
-/// Reads a plain JSON value as a ledger value: objects are maps, numbers
-/// must be whole and fit an `i64`, and `null` is nothing the ledger holds.
+/// Reads a plain JSON value as a ledger value. Objects are maps. Numbers must
+/// be integers that fit an `i64`. The ledger has no value for `null`.
 fn value_from_json(json: serde_json::Value) -> Result<Value, MainError> {
     match json {
         serde_json::Value::String(text) => Ok(Value::String(text)),
@@ -570,9 +570,9 @@ fn value_from_json(json: serde_json::Value) -> Result<Value, MainError> {
     }
 }
 
-/// Writes a ledger value as plain JSON: maps are objects, and a trusted
-/// key — which plain JSON has no shape for — is written in the ledger's
-/// tagged form, `{"type": "key", "value": …}`.
+/// Writes a ledger value as plain JSON. Maps are objects. Plain JSON has no
+/// form for a trusted key, so a trusted key is written in the ledger's tagged
+/// form, `{"type": "key", "value": …}`.
 fn value_to_json(value: &Value) -> Result<serde_json::Value, MainError> {
     Ok(match value {
         Value::String(text) => serde_json::Value::String(text.clone()),
@@ -591,12 +591,12 @@ fn value_to_json(value: &Value) -> Result<serde_json::Value, MainError> {
     })
 }
 
-/// What `get` reports.
+/// The output of `get`.
 #[derive(Debug, serde::Serialize)]
 struct ValueLine {
     head: EnvelopeDigest,
-    /// The value as JSON — plain or tagged as asked — or `null` when the
-    /// daemon holds nothing at the path.
+    /// The value as JSON, plain or tagged as requested. `null` if the daemon
+    /// has no value at the path.
     value: serde_json::Value,
 }
 
@@ -624,14 +624,14 @@ impl fmt::Display for ValueLine {
     }
 }
 
-/// What `len` reports.
+/// The output of `len`.
 #[derive(Debug, serde::Serialize)]
 struct LenLine {
     head: EnvelopeDigest,
-    /// What the path addresses, or `null` when it addresses nothing.
+    /// The shape of the value at the path, or `null` if there is no value.
     shape: Option<Shape>,
-    /// How many entries it holds; `null` for a leaf, which holds none
-    /// rather than zero, and for a path addressing nothing.
+    /// The number of entries. `null` for a leaf (which has no entries, not
+    /// zero entries) and for a path with no value.
     len: Option<u64>,
 }
 
@@ -662,14 +662,14 @@ impl fmt::Display for LenLine {
     }
 }
 
-/// What `keys` reports.
+/// The output of `keys`.
 #[derive(Debug, serde::Serialize)]
 struct KeysLine {
     head: EnvelopeDigest,
-    /// What the path addresses, or `null` when it addresses nothing.
+    /// The shape of the value at the path, or `null` if there is no value.
     shape: Option<Shape>,
-    /// The keys, in order — an array's indices spelled out — or `null`
-    /// where there are none to list, which an empty map is not.
+    /// The keys, in order. For an array, the keys are its indices. `null` if
+    /// there are no keys to list. An empty map is not such a case.
     keys: Option<Vec<String>>,
 }
 
@@ -680,8 +680,8 @@ impl From<Queried> for KeysLine {
             shape: queried.meta.as_ref().map(ValueMeta::shape),
             keys: match queried.meta {
                 None | Some(ValueMeta::Leaf) => None,
-                // The daemon answers an array with its length; its keys
-                // are the indices that length covers.
+                // For an array, the daemon returns its length. The keys are
+                // the indices from 0 to the length minus one.
                 Some(ValueMeta::Array(Len { len })) => {
                     Some((0..len).map(|i| i.to_string()).collect())
                 }
@@ -702,7 +702,7 @@ impl fmt::Display for KeysLine {
     }
 }
 
-/// What every write reports.
+/// The output of each write.
 #[derive(Debug, serde::Serialize)]
 struct WrittenLine {
     envelope: EnvelopeDigest,
@@ -730,27 +730,27 @@ impl fmt::Display for WrittenLine {
 
 /// The arguments for the watch subcommand.
 ///
-/// One thing is watched per invocation: a connection carries one request,
-/// so watching two things means two invocations.
+/// Each invocation watches one item, because a connection carries one
+/// request. To watch two items, use two invocations.
 #[derive(Debug, Args)]
 #[command(group = clap::ArgGroup::new("watched").required(true).args(["key", "head", "envelope"]))]
 struct WatchCommand {
-    /// The namespace to watch: any change anywhere under it, or to the
-    /// one value PATH addresses
+    /// The namespace to watch: any change in it, or only changes to the
+    /// value at PATH
     #[arg(value_parser = parse_namespace_key, value_name = "NAMESPACE")]
     key: Option<NamespaceKey>,
 
-    /// A path within it, written as `servers[0].host` (a key with `.` or
-    /// `[` in it bracket-quoted, `['my.key']`)
+    /// A path within it, written as `servers[0].host` (put a key that
+    /// contains `.` or `[` in brackets and quotes, `['my.key']`)
     #[arg(requires = "key")]
     path: Option<SubkeyPath>,
 
-    /// Watch every movement of the canonical head, whatever it changed
+    /// Watch every change of the canonical head, for any change of value
     #[arg(long, conflicts_with_all = ["key", "path", "envelope"])]
     head: bool,
 
-    /// Watch one envelope leaving the canonical chain, as a reorg
-    /// rewrites past it
+    /// Watch for one envelope to leave the canonical chain, when a reorg
+    /// rewrites the chain before it
     #[arg(
         long,
         value_name = "DIGEST",
@@ -759,13 +759,13 @@ struct WatchCommand {
     )]
     envelope: Option<EnvelopeDigest>,
 
-    /// Stop after this many events rather than running until interrupted
+    /// Stop after this many events, not when interrupted
     #[arg(long, short = 'n')]
     count: Option<u32>,
 }
 
 impl WatchCommand {
-    /// What this asks the daemon to watch.
+    /// The selector to send to the daemon.
     fn selector(&self) -> WatchSelector {
         match (&self.key, &self.path, self.envelope) {
             (Some(key), None, _) => WatchSelector::Namespace(key.clone()),
@@ -774,7 +774,7 @@ impl WatchCommand {
                 path: path.clone(),
             }),
             (None, _, Some(digest)) => WatchSelector::Orphaned(digest),
-            // Clap's group leaves --head as the only one still standing.
+            // The clap group makes sure that --head is the only remaining option.
             (None, _, None) => WatchSelector::Head,
         }
     }
@@ -793,12 +793,12 @@ fn parse_digest(text: &str) -> Result<EnvelopeDigest, String> {
 /// The arguments for the invite subcommand.
 #[derive(Debug, Args)]
 struct InviteCommand {
-    /// The weight the new node's key is trusted at
+    /// The trust weight for the key of the new node
     #[arg(long, default_value_t = 1)]
     weight: u32,
 
-    /// How long the invite stays good, written like `90s`, `15m` or `2h`;
-    /// the daemon caps it
+    /// How long the invite stays valid, written like `90s`, `15m` or `2h`;
+    /// the daemon sets a maximum
     #[arg(long, value_parser = parse_window, default_value = "10m")]
     ttl: Duration,
 }
@@ -820,7 +820,7 @@ impl From<InviteCode> for InviteLine {
 }
 
 impl fmt::Display for InviteLine {
-    /// The word on a line of its own, so a double-click selects exactly it.
+    /// The word on a line by itself, so that a double-click selects only the word.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "On the new node, run:")?;
         writeln!(f)?;
@@ -834,7 +834,7 @@ impl fmt::Display for InviteLine {
     }
 }
 
-/// A duration as a person would write it: `10m`, `90s`, `2h`.
+/// A duration as a person writes it: `10m`, `90s`, `2h`.
 fn window(duration: Duration) -> String {
     let secs = duration.as_secs();
     match secs {
@@ -847,7 +847,7 @@ fn window(duration: Duration) -> String {
 /// The arguments for the completions subcommand.
 #[derive(Debug, clap::Args)]
 struct CompletionsArgs {
-    /// The shell type for a CLI completion script should be printed
+    /// The shell for which to print a completion script
     #[arg(value_parser)]
     shell: Shell,
 }
@@ -855,7 +855,7 @@ struct CompletionsArgs {
 /// Shared arguments for all subcommands.
 #[derive(Debug, Args)]
 struct GlobalArgs {
-    /// The daemon's state directory, where its control socket is (default:
+    /// The daemon's state directory, which contains its control socket (default:
     /// $XDG_STATE_DIR/iroh-lotus, or /var/lib/lotus when only that exists)
     #[arg(long, alias = "sd", env = "LOTUS_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
@@ -869,7 +869,7 @@ struct GlobalArgs {
     color: ColorChoice,
 }
 
-/// How a command renders what it read.
+/// The output format of a command.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum)]
 enum Format {
     /// Labelled lines, for a human
@@ -879,12 +879,12 @@ enum Format {
 }
 
 impl GlobalArgs {
-    /// StateDir returns the directory of the daemon to talk to: the `--state-dir`
-    /// override (or `LOTUS_STATE_DIR`) when given, otherwise the user's own or the
-    /// machine's — see [`lotus_sdk::find_state_dir`].
+    /// StateDir returns the state directory of the daemon to connect to. This is
+    /// the `--state-dir` override (or `LOTUS_STATE_DIR`) if given. Otherwise it is
+    /// the directory of the user or of the machine. See [`lotus_sdk::find_state_dir`].
     ///
-    /// Fails only when no home directory can be determined and the machine runs
-    /// no daemon.
+    /// Fails only if no home directory can be found and no daemon runs on the
+    /// machine.
     fn state_dir(&self) -> Result<PathBuf, MainError> {
         self.state_dir
             .clone()
@@ -896,33 +896,33 @@ impl GlobalArgs {
             })
     }
 
-    /// The daemon in the state directory.
+    /// A client for the daemon in the state directory.
     fn client(&self) -> Result<Client, MainError> {
         self.state_dir().map(Client::in_state_dir)
     }
 }
 
-/// What `version` reports.
+/// The output of `version`.
 #[derive(Debug, serde::Serialize)]
 struct Versions {
     client: String,
     daemon: String,
 }
 
-/// One line of what `watch` reports.
+/// One line of the output of `watch`.
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum WatchLine {
-    /// The chain moved.
+    /// The chain changed.
     Changed {
         from: EnvelopeDigest,
         head: EnvelopeDigest,
-        /// Each changed namespace, against the paths touched inside it —
-        /// empty when the namespace changed as a whole.
+        /// Each changed namespace, mapped to the changed paths inside it. The
+        /// list is empty if the whole namespace changed.
         changes: BTreeMap<String, Vec<String>>,
         orphaned: Vec<String>,
     },
-    /// The envelope asked about had already left the chain.
+    /// The requested envelope had already left the chain.
     AlreadyOrphaned { digest: String },
 }
 
@@ -959,8 +959,7 @@ impl From<WatchEvent> for WatchLine {
 }
 
 impl fmt::Display for WatchLine {
-    /// One event, one block: a header line and an indented line per thing
-    /// that changed.
+    /// One block per event: a header line, then one indented line per change.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WatchLine::Changed {
@@ -1052,8 +1051,8 @@ async fn async_main() -> Result<(), MainError> {
                 }
             }
 
-            // Reported after what was found, so a typo in one digest does
-            // not cost the answer to the others.
+            // Report missing digests after the found envelopes, so that a typo
+            // in one digest does not prevent output for the others.
             if !missing.is_empty() {
                 return Err(MainError::Other(format!(
                     "the daemon holds no envelope {}",
@@ -1211,19 +1210,19 @@ async fn async_main() -> Result<(), MainError> {
             let mut watch = cli.global_args.client()?.watch(args.selector()).await?;
 
             let mut seen = 0;
-            // Ends when the daemon stops answering, or when enough has been
-            // seen; dropping the call is what unsubscribes.
+            // The loop ends when the daemon stops sending, or after `count`
+            // events. Dropping the call unsubscribes.
             while let Some(event) = watch.next().await? {
                 let line = WatchLine::from(event);
                 match cli.global_args.format {
                     Format::Text => print!("{line}"),
-                    // One object per line: a stream is read as it arrives,
-                    // so it cannot be one pretty-printed document.
+                    // One object per line. The reader reads a stream as it
+                    // arrives, so the output cannot be one pretty-printed document.
                     Format::Json => {
                         println!("{}", serde_json::to_string(&line).map_err(MainError::Json)?)
                     }
                 }
-                // Unbuffered on purpose: whatever is reading this is waiting.
+                // Flush each event, because the reader waits for it.
                 std::io::Write::flush(&mut std::io::stdout())
                     .map_err(|e| MainError::IO(e, "writing an event"))?;
 
@@ -1254,11 +1253,7 @@ async fn async_main() -> Result<(), MainError> {
     Ok(())
 }
 
-/// `status` as labelled lines.
-///
-/// Ids are printed whole: an operator copies them into a ledger entry or
-/// another node's arguments, and a shortened id is one they cannot.
-/// The line `compact` prints.
+/// The line that `compact` prints.
 struct CompactedLine<'a>(&'a Compacted);
 
 impl fmt::Display for CompactedLine<'_> {
@@ -1282,8 +1277,8 @@ impl fmt::Display for CompactedLine<'_> {
     }
 }
 
-/// The lines `list` prints: the head, then a namespace per line with the
-/// shape of its value, the names padded so the shapes line up.
+/// The lines that `list` prints: the head, then one namespace per line with
+/// the shape of its value. The names are padded so that the shapes align.
 struct ListText<'a>(&'a NamespaceList);
 
 impl fmt::Display for ListText<'_> {
@@ -1303,6 +1298,11 @@ impl fmt::Display for ListText<'_> {
     }
 }
 
+/// `status` as labelled lines.
+///
+/// Ids are printed in full, because an operator copies them into a ledger
+/// entry or into the arguments of another node. A shortened id cannot be
+/// used there.
 struct StatusText<'a>(&'a NodeStatus);
 
 impl fmt::Display for StatusText<'_> {
@@ -1350,9 +1350,9 @@ impl fmt::Display for StatusText<'_> {
     }
 }
 
-/// One kept peer as a stanza, indented under `peers` but with its values
-/// in the same column as the node's own, so that whole ids still fit a
-/// terminal.
+/// One kept peer as a stanza. The stanza is indented under `peers`, but its
+/// values are in the same column as the values of this node. Thus full ids
+/// still fit in a terminal.
 struct PeerText<'a>(&'a PeerInfo);
 
 impl fmt::Display for PeerText<'_> {
@@ -1401,7 +1401,8 @@ fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
     if n == 1 { one } else { many }
 }
 
-/// Asks the daemon what `target` holds, in as much detail as `kind`.
+/// Asks the daemon for the value at `target`, with the detail that `kind`
+/// selects.
 async fn query(args: &GlobalArgs, target: &Target, kind: QueryKind) -> Result<Queried, MainError> {
     Ok(args
         .client()?
@@ -1409,7 +1410,7 @@ async fn query(args: &GlobalArgs, target: &Target, kind: QueryKind) -> Result<Qu
         .await?)
 }
 
-/// Sends one weak write to the daemon and prints what it did.
+/// Sends one weak write to the daemon and prints the result.
 async fn write<M>(args: &GlobalArgs, request: M) -> Result<(), MainError>
 where
     M: AnsweredOnce + Method<Response = Written>,
@@ -1424,7 +1425,7 @@ where
     Ok(())
 }
 
-/// Fetches whatever `request` selects, reading the stream to its end.
+/// Fetches all envelopes that `request` selects, and reads the stream to its end.
 async fn envelopes(
     client: &Client,
     request: GetEnvelopes,
@@ -1432,9 +1433,9 @@ async fn envelopes(
     Ok(client.envelopes(request).await?.collect().await?)
 }
 
-/// The envelopes the frames carry, ready to render: the verification
-/// status the daemon holds each under put back, and the time its log first
-/// saw it alongside.
+/// The envelopes in the frames, ready to render. Each envelope gets back the
+/// verification status that the daemon holds for it, and the time when the
+/// daemon's log first saw it.
 fn entries(frames: Vec<EnvelopeFrame>) -> Vec<Entry> {
     frames
         .into_iter()
@@ -1446,7 +1447,7 @@ fn entries(frames: Vec<EnvelopeFrame>) -> Vec<Entry> {
         .collect()
 }
 
-/// The digests asked for that came back in no frame.
+/// The requested digests that are not in any frame.
 fn missing(asked: &[EnvelopeDigest], frames: &[EnvelopeFrame]) -> Vec<EnvelopeDigest> {
     asked
         .iter()
@@ -1455,11 +1456,12 @@ fn missing(asked: &[EnvelopeDigest], frames: &[EnvelopeFrame]) -> Vec<EnvelopeDi
         .collect()
 }
 
-/// A renderer that marks the ends of the chain `client`'s daemon holds.
+/// A renderer that marks the ends of the chain that the daemon of `client` holds.
 ///
-/// A second connection — one carries one request — so the chain can move
-/// between reading it and reading the envelopes. The cost is a stale mark
-/// on a printout, never a wrong envelope.
+/// This uses a second connection, because one connection carries one
+/// request. Thus the chain can change between the read of the range and the
+/// read of the envelopes. The result can be a stale mark on a printout, but
+/// never a wrong envelope.
 async fn renderer(args: &GlobalArgs, client: &Client) -> Result<Render, MainError> {
     let range = client.chain_range().await?;
 
@@ -1483,7 +1485,7 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), MainError> {
 #[derive(Debug)]
 pub enum MainError {
     IO(std::io::Error, &'static str),
-    /// The daemon could not be reached, or would not answer.
+    /// The daemon could not be reached, or did not answer.
     Daemon(lotus_sdk::Error),
     Json(serde_json::Error),
     Other(String),
@@ -1499,8 +1501,8 @@ impl From<lotus_sdk::Error> for MainError {
 mod tests {
     use super::*;
 
-    /// The `=` that splits a `--where` is the first outside a quoted key,
-    /// so both the key and the value may hold one.
+    /// The `=` that splits a `--where` is the first one outside a quoted key.
+    /// Thus both the key and the value can contain one.
     #[test]
     fn a_where_splits_at_the_first_equals_outside_quotes() {
         assert_eq!(split_where("id=\"x\""), Some(("id", "\"x\"")));
@@ -1541,8 +1543,8 @@ mod tests {
         }
     }
 
-    /// Nothing is guessed at: a window nobody could have meant is refused
-    /// rather than read as some other window.
+    /// The parser does not guess. It refuses a window that is not valid. It
+    /// does not read it as a different window.
     #[test]
     fn a_window_that_is_not_one_is_refused() {
         for bad in [
@@ -1551,8 +1553,8 @@ mod tests {
             assert!(parse_window(bad).is_err(), "`{bad}` should not parse");
         }
 
-        // Overflowing the multiply is refused, not wrapped into a short
-        // window that would quietly hide most of the chain.
+        // An overflow in the multiplication is refused. It does not wrap to a
+        // short window that would silently hide most of the chain.
         assert!(parse_window(&format!("{}d", u64::MAX)).is_err());
     }
 }

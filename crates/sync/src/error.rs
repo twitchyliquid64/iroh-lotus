@@ -1,16 +1,15 @@
 use crate::frame::MAX_FRAME_LEN;
 
-/// What moving frames on and off the wire can fail with.
+/// An error when frames are written to or read from the wire.
 ///
-/// Session machines never produce this: a peer that misbehaves at the
-/// protocol level surfaces as an [`Effect::Violation`](crate::Effect)
-/// instead.
+/// Session machines never return this error. When a peer breaks the
+/// protocol, the machine emits an [`Effect::Violation`](crate::Effect).
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A message failed to encode or decode.
     #[error("message codec")]
     Wire(#[from] wire::Error),
-    /// A frame longer than [`MAX_FRAME_LEN`]; holds the claimed length.
+    /// A frame is longer than [`MAX_FRAME_LEN`]. Contains the length that the frame header gives.
     #[error("a frame of {0} bytes exceeds the {MAX_FRAME_LEN}-byte cap")]
     FrameTooLarge(u64),
     /// The underlying stream failed.

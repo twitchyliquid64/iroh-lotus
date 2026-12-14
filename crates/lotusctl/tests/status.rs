@@ -1,6 +1,6 @@
-//! `lotusctl status`, driven end to end: the real CLI binary, over a real
-//! control socket, against a real daemon — alone, and with a peer it keeps
-//! a connection to over an in-memory iroh network.
+//! End-to-end tests of `lotusctl status`. They run the real CLI binary over a
+//! real control socket, against a real daemon. The daemon runs alone, and also
+//! with a peer that it keeps a connection to over an in-memory iroh network.
 
 use std::{path::Path, process::Stdio, time::Duration};
 
@@ -20,11 +20,11 @@ use wire::{
     msg::{Namespace, NamespaceKey, SetNamespace, Value},
 };
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The time limit for a step, after which the step is hung. The limit is
+/// large because it only bounds a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(20);
 
-/// What `lotusctl --state-dir dir <args>` printed, and whether it succeeded.
+/// The output of `lotusctl --state-dir dir <args>`, and whether it succeeded.
 async fn run(dir: &TempDir, args: &[&str]) -> (bool, String) {
     let out = timeout(
         GRACE,
@@ -48,15 +48,15 @@ async fn run(dir: &TempDir, args: &[&str]) -> (bool, String) {
     )
 }
 
-/// The same, failing the test on a non-zero exit.
+/// The same, but the test fails on a non-zero exit.
 async fn output(dir: &TempDir, args: &[&str]) -> String {
     let (ok, text) = run(dir, args).await;
     assert!(ok, "lotusctl {args:?} failed, printing {text}");
     text
 }
 
-/// Copies every regular file in `from` into `to` — how a second node
-/// comes to share a genesis before any join mechanism exists.
+/// Copies every regular file in `from` into `to`. This gives a second node
+/// the same genesis without a join mechanism.
 fn copy_state_dir(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -64,7 +64,7 @@ fn copy_state_dir(from: &Path, to: &Path) {
     }
 }
 
-/// An endpoint on `network` only, dialled by id alone.
+/// An endpoint only on `network`, dialled by id only.
 async fn endpoint(network: &TestNetwork, secret: SecretKey) -> Endpoint {
     let transport = network.create_transport(secret.public()).unwrap();
     Endpoint::builder(presets::Minimal)
@@ -78,13 +78,13 @@ async fn endpoint(network: &TestNetwork, secret: SecretKey) -> Endpoint {
         .unwrap()
 }
 
-/// A running node, on the socket `lotusctl --state-dir dir` looks for.
+/// A running node, on the socket that `lotusctl --state-dir dir` uses.
 struct Node {
     dir: TempDir,
     handle: ServerHandle,
     _join: JoinHandle<()>,
     endpoint: Option<Endpoint>,
-    /// The key it signs the envelopes these tests write with.
+    /// The key that signs the envelopes that these tests write.
     keys: NodeKeys,
     id: KeyId,
     genesis: EnvelopeDigest,
@@ -92,14 +92,14 @@ struct Node {
 
 impl Node {
     /// Starts a daemon over the cluster state in `dir`, on an endpoint on
-    /// `network` if one is given.
+    /// `network` if `network` is given.
     ///
-    /// `secret` of `None` puts the node on the endpoint its own genesis
-    /// names, which is what makes it a node its peers' ledgers already
-    /// list — a node serves only peers its ledger names, so a pair whose
-    /// endpoints are both strangers to it could never introduce itself.
-    /// The copied state dirs share that key, so a second node must pass
-    /// one of its own.
+    /// If `secret` is `None`, the node uses the endpoint that its own genesis
+    /// names. Thus the ledgers of its peers already list it. A node serves
+    /// only the peers that its ledger names. If the ledger named neither
+    /// endpoint of a pair, the pair could never connect.
+    /// The copied state dirs share that key, so a second node must supply
+    /// its own key.
     async fn start(dir: TempDir, network: Option<&TestNetwork>, secret: Option<SecretKey>) -> Self {
         let core = Core::init_with_state_dir(dir.path().to_path_buf())
             .await
@@ -139,8 +139,8 @@ impl Node {
             .await;
     }
 
-    /// Lists `entries` as this node's `cluster-nodes`, each under the name
-    /// it is given, if any.
+    /// Lists `entries` as this node's `cluster-nodes`, each under its given
+    /// name, if it has one.
     async fn list_named(
         &self,
         entries: impl IntoIterator<Item = (KeyId, EndpointAddr, Option<&str>)>,
@@ -175,9 +175,9 @@ impl Node {
         self.handle.insert([envelope]).await.unwrap();
     }
 
-    /// Waits until every peer this node keeps has said what it runs and
-    /// has a route: the pull on connect that learns the former, and the
-    /// path selection behind the latter, land after the connection does.
+    /// Waits until each peer that this node keeps has sent its software
+    /// version and has a route. The pull on connect gets the version, and
+    /// path selection sets the route. Both complete after the connection.
     async fn wait_for_peer_software(&self) {
         timeout(GRACE, async {
             while !self.handle.peers().await.unwrap().iter().all(|peer| {
@@ -196,7 +196,7 @@ impl Node {
         .expect("every peer to say what it runs");
     }
 
-    /// Waits until this node is serving `n` inbound connections.
+    /// Waits until this node serves `n` inbound connections.
     async fn wait_for_connections(&self, n: usize) {
         timeout(GRACE, async {
             while self.handle.peer_connections().await.unwrap() != n {
@@ -217,13 +217,13 @@ async fn alone() -> Node {
     Node::start(dir, None, None).await
 }
 
-/// Two nodes of one cluster on one network, the first keeping a
+/// Two nodes of one cluster on one network. The first node keeps a
 /// connection to the second.
 async fn pair() -> (Node, Node) {
     let dir_a = TempDir::new().unwrap();
     let dir_b = TempDir::new().unwrap();
     {
-        // The core drops here, closing its store before the copy.
+        // The core is dropped here, which closes its store before the copy.
         Core::create_in_state_dir(dir_a.path().to_path_buf(), IfInitialized::Fail)
             .await
             .unwrap();
@@ -285,8 +285,8 @@ async fn status_says_when_the_node_serves_no_peers() {
     assert!(text.contains("peers      0 kept\n"), "got {text}");
 }
 
-/// The node that dials lists its peer as connected; the node dialled
-/// counts the connection as inbound and keeps none of its own.
+/// The node that dials lists its peer as connected. The dialled node counts
+/// the connection as inbound and keeps no connections of its own.
 #[tokio::test]
 async fn status_shows_each_side_of_a_kept_connection() {
     let (a, b) = pair().await;
@@ -310,8 +310,8 @@ async fn status_shows_each_side_of_a_kept_connection() {
         )),
         "got {a_text}"
     );
-    // The peer's stanza closes the output, so this is its version line,
-    // not the node's own.
+    // The peer's stanza is at the end of the output, so this is the version
+    // line of the peer, not of the node.
     assert!(
         a_text.ends_with(&format!("\n  version  {}\n", lotusd::VERSION)),
         "got {a_text}"
@@ -320,16 +320,17 @@ async fn status_shows_each_side_of_a_kept_connection() {
         a_text.contains("inbound    0 connections\n"),
         "got {a_text}"
     );
-    // Where the listing stands depends on whether the publisher has
-    // looked since the fixture relisted the nodes; only that it reports.
+    // The listing state depends on whether the publisher checked after the
+    // fixture listed the nodes again. Thus the test checks only that a
+    // listing line exists.
     assert!(a_text.contains("\nlisting    "), "got {a_text}");
 
     assert!(b_text.contains("inbound    1 connection\n"), "got {b_text}");
     assert!(b_text.contains("peers      0 kept\n"), "got {b_text}");
 }
 
-/// A name the cluster's listing gives a node is shown beside it — this
-/// node's own, and each peer's.
+/// The output shows the name that the cluster listing gives a node, beside
+/// the node. This applies to this node and to each peer.
 #[tokio::test]
 async fn status_shows_the_names_the_cluster_gives_its_nodes() {
     let (a, b) = pair().await;

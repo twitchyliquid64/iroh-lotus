@@ -10,20 +10,22 @@ use crate::{
     session::{Answer, Breach, Effect, Input, Query, ServeOutcome},
 };
 
-/// The machine that serves one peer's pull.
+/// The machine that serves the pull of one peer.
 ///
-/// Answers the peer's `Hello`, finds the split its locator asks about,
-/// and streams the canonical path from there in bounded segments. Each
-/// segment is read fresh from the core, so a head that advances while the
-/// stream runs is simply served too — and a cursor that a reorg detaches
-/// from the canonical path ends the stream early at [`CaughtUp`], which
-/// the puller accepts; the next anti-entropy round carries the rest.
+/// The server replies to the `Hello` of the peer and finds the split for
+/// the locator of the peer. Then it streams the canonical path from the
+/// split, in segments of limited size. The server reads each segment from
+/// the core again. Thus, if the head moves during the stream, the server
+/// also sends the new envelopes. If a reorg removes the cursor from the
+/// canonical path, the stream ends early with [`CaughtUp`]. The puller
+/// accepts this, and the next anti-entropy round sends the remainder.
 #[derive(Debug)]
 pub struct Server {
-    /// The head at session start, for this side's `Hello` alone — a
-    /// snapshot; segments always read the current canonical path.
+    /// The head at the start of the session, used only for the `Hello` of
+    /// this side. It is a snapshot. Segments always read the current
+    /// canonical path.
     head: EnvelopeDigest,
-    /// What this side's `Hello` says it runs.
+    /// The software version in the `Hello` of this side.
     software: Option<String>,
     peer_software: Option<String>,
     state: State,
@@ -39,7 +41,7 @@ enum State {
 }
 
 impl State {
-    /// What the protocol admits next, for breach diagnostics.
+    /// The frame that the protocol accepts next, for breach diagnostics.
     fn expecting(&self) -> &'static str {
         match self {
             State::AwaitHello => "Hello",
@@ -53,8 +55,9 @@ impl State {
 }
 
 impl Server {
-    /// A session about to serve a peer's pull, standing at `head` and
-    /// running `software`; says nothing until the peer's `Hello` arrives.
+    /// Creates a session to serve the pull of a peer, for a node at `head`
+    /// that runs `software`. It sends nothing until the `Hello` of the peer
+    /// arrives.
     pub fn new(head: EnvelopeDigest, software: Option<String>) -> Self {
         Self {
             head,
@@ -64,23 +67,23 @@ impl Server {
         }
     }
 
-    /// The software version the peer's `Hello` said it runs; `None` before
-    /// it arrives, or when the peer did not say.
+    /// The software version in the `Hello` of the peer. It is `None` before
+    /// the `Hello` arrives, or when the peer did not send a version.
     pub fn peer_software(&self) -> Option<&str> {
         self.peer_software.as_deref()
     }
 
-    /// Feeds the machine one input; the returned effects must be resolved
-    /// in order before the next frame is fed.
+    /// Gives the machine one input. The driver must resolve the returned
+    /// effects in order before it gives the next frame.
     ///
     /// # Panics
     ///
-    /// Panics on a broken driver contract, exactly as
-    /// [`Puller::handle`](crate::Puller::handle) — and on a core that
-    /// answers a segment over the budget it was asked for.
+    /// Panics if the driver breaks the contract, the same as
+    /// [`Puller::handle`](crate::Puller::handle). Also panics if the core
+    /// answers with a segment that is larger than the budget.
     pub fn handle(&mut self, input: Input) -> Vec<Effect<ServeOutcome>> {
-        // Logged before the step so a contract panic still shows what
-        // was fed.
+        // Log the input before the step, so that a contract panic still
+        // shows the input.
         tracing::debug!(input = %crate::trace::input(&input), "server");
         let effects = self.step(input);
         tracing::debug!(effects = %crate::trace::effects(&effects), "server");
@@ -88,7 +91,7 @@ impl Server {
     }
 
     fn step(&mut self, input: Input) -> Vec<Effect<ServeOutcome>> {
-        // Every path either installs the next state or ends Terminal.
+        // Each path sets the next state or ends in Terminal.
         let state = mem::replace(&mut self.state, State::Terminal);
         match (state, input) {
             (State::AwaitHello, Input::Message(Message::Hello(peer))) => {
@@ -137,8 +140,9 @@ impl Server {
 
             (State::AwaitSegment { cursor, sent }, Input::Answer(Answer::Segment(batch))) => {
                 if batch.is_empty() {
-                    // Caught up — or the cursor left the canonical path
-                    // under a reorg; either way the stream ends here.
+                    // The puller is caught up, or a reorg removed the
+                    // cursor from the canonical path. In both cases the
+                    // stream ends here.
                     return vec![
                         Effect::Send(Message::CaughtUp(CaughtUp {})),
                         Effect::Done(ServeOutcome::Served { head: cursor, sent }),
@@ -179,7 +183,7 @@ impl Server {
                 ]
             }
 
-            // A frame the phase does not admit is the peer's breach…
+            // A frame that the phase does not accept is a breach by the peer…
             (state @ (State::AwaitHello | State::AwaitFindSplit), Input::Message(message)) => {
                 let expected = state.expecting();
                 self.breach(Breach::Unexpected {
@@ -187,7 +191,7 @@ impl Server {
                     expected,
                 })
             }
-            // …while everything below is the driver breaking its contract.
+            // …but all cases below are the driver breaking its contract.
             (State::AwaitSplitPoint | State::AwaitSegment { .. }, Input::Message(_)) => {
                 panic!("driver fed a frame while an Ask was unresolved")
             }
@@ -241,7 +245,7 @@ mod tests {
         (effects.pop().expect("length checked"), second)
     }
 
-    /// Drives a fresh server to the point of streaming from `at`.
+    /// Drives a new server until it streams from `at`.
     fn streaming(at: EnvelopeDigest) -> Server {
         let mut server = Server::new(d(0x02), None);
         server.handle(Input::Message(peer_hello()));
@@ -356,9 +360,9 @@ mod tests {
         assert!(matches!(done, Effect::Done(ServeOutcome::NoCommonHistory)));
     }
 
-    /// The streaming loop: each non-empty segment goes out as a batch and
-    /// asks for the next from the new tip; the empty segment closes with
-    /// `CaughtUp` at that tip.
+    /// The streaming loop. The server sends each non-empty segment as a
+    /// batch and asks for the next segment from the new tip. The empty
+    /// segment closes the stream with `CaughtUp` at that tip.
     #[test]
     fn segments_stream_until_the_core_runs_dry() {
         let mut server = streaming(d(0x10));
@@ -390,8 +394,9 @@ mod tests {
         ));
     }
 
-    /// An immediately-empty segment — the split was the head, or a reorg
-    /// detached the cursor — closes at the split point itself.
+    /// If the first segment is empty, the stream closes at the split point.
+    /// This occurs when the split was the head, or when a reorg removed the
+    /// cursor from the canonical path.
     #[test]
     fn an_immediately_dry_stream_caught_up_at_the_split() {
         let mut server = streaming(d(0x10));
@@ -418,7 +423,7 @@ mod tests {
         ));
     }
 
-    /// A puller never sends `Envelopes`; one that does is off-script.
+    /// A puller never sends `Envelopes`. If a puller sends it, it is a breach.
     #[test]
     fn an_envelopes_frame_from_the_puller_is_a_breach() {
         let mut server = Server::new(d(0x02), None);

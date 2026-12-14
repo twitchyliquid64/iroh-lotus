@@ -1,5 +1,6 @@
-//! The shape a method has to hold to: one request in, a stream of typed
-//! responses out, and a failure the client can tell apart from a hangup.
+//! The rules that each method must obey: one request in, a stream of typed
+//! responses out, and a failure that the client can distinguish from a
+//! closed connection.
 
 use std::collections::BTreeMap;
 
@@ -22,7 +23,8 @@ use wire::{
     subkey::SubkeyPath,
 };
 
-/// A range to answer `GetChainRange` with, distinct from any real chain's.
+/// A range for the response to `GetChainRange`. It is different from the
+/// range of any real chain.
 fn range() -> ChainRange {
     ChainRange {
         root: EnvelopeDigest::from_bytes([3u8; 32]),
@@ -30,8 +32,8 @@ fn range() -> ChainRange {
     }
 }
 
-/// A change to answer a watch with, exercising both shapes a namespace
-/// change takes.
+/// A change for the response to a watch. It uses the two shapes of a
+/// namespace change.
 fn changed() -> Changed {
     Changed {
         from: EnvelopeDigest::from_bytes([3u8; 32]),
@@ -47,7 +49,8 @@ fn changed() -> Changed {
     }
 }
 
-/// A listing to answer `ListNamespaces` with, one namespace per shape.
+/// A list for the response to `ListNamespaces`, with one namespace for each
+/// shape.
 fn namespace_list() -> NamespaceList {
     NamespaceList {
         head: range().head,
@@ -68,7 +71,7 @@ fn namespace_list() -> NamespaceList {
     }
 }
 
-/// What the fake claims every write did.
+/// The result that the fake reports for each write.
 fn written() -> Written {
     Written {
         digest: EnvelopeDigest::from_bytes([8u8; 32]),
@@ -77,11 +80,11 @@ fn written() -> Written {
     }
 }
 
-/// A fixed reading for the fake's log to claim, well clear of now.
+/// A fixed stored-at time for the log of the fake. It is far from now.
 const STORED_AT_MILLIS: i64 = 1_787_000_000_000;
 
-/// A genesis envelope, the one shape that can be built without naming a
-/// parent that has to exist.
+/// A genesis envelope. This is the only envelope that a test can build
+/// without a parent that must exist.
 fn envelope() -> Envelope {
     Envelope::new(Msg::Init(InitMsg {
         state: FullCheckpoint::default(),
@@ -96,8 +99,8 @@ fn path(text: &str) -> SubkeyPath {
     text.parse().unwrap()
 }
 
-/// A value of every shape the ledger holds, nested, so one crossing
-/// exercises them all.
+/// A nested value that contains each shape that the ledger holds. Thus one
+/// round trip tests all shapes.
 fn every_value() -> Value {
     Value::Map(BTreeMap::from([
         ("s".to_owned(), Value::String("text".to_owned())),
@@ -117,26 +120,26 @@ fn every_value() -> Value {
     ]))
 }
 
-/// A handler that answers each method the way the daemon does, plus a
-/// `GetChainRange` that streams so the multi-response path is exercised.
+/// A handler that answers each method as the daemon does. Its
+/// `GetChainRange` also streams, to test the path with more than one response.
 struct Fake {
-    /// How many times `GetChainRange` answers before ending its stream.
+    /// The number of responses that `GetChainRange` sends before it ends its stream.
     ranges: usize,
-    /// The watch selector the last request carried, for a test to read back.
+    /// The watch selector of the last request, for a test to read.
     watched: Option<WatchSelector>,
-    /// The envelope selector the last request carried, likewise.
+    /// The envelope selector of the last request, for a test to read.
     selected: Option<EnvelopeSelector>,
-    /// The read the last request asked for, likewise.
+    /// The read of the last request, for a test to read.
     read: Option<Read>,
-    /// The query the last request asked for, likewise.
+    /// The query of the last request, for a test to read.
     query: Option<Query>,
-    /// The write the last request asked for, likewise.
+    /// The write of the last request, for a test to read.
     set: Option<WeakSet>,
     push: Option<WeakPush>,
     delete: Option<WeakDelete>,
     increment: Option<WeakIncrement>,
     delete_matching: Option<WeakDeleteMatching>,
-    /// Fails every request with this, rather than answering.
+    /// If set, each request fails with this failure, and gets no other response.
     fail: Option<Failure>,
 }
 
@@ -193,8 +196,8 @@ impl Handler for Fake {
             Request::GetEnvelopes(get) => {
                 self.selected = Some(get.select.clone());
 
-                // One frame each, as the daemon sends them: an envelope
-                // per digest asked for, or a two-envelope chain.
+                // One frame for each envelope, as the daemon sends them: an
+                // envelope for each requested digest, or a chain of two envelopes.
                 let digests = match get.select {
                     EnvelopeSelector::Digests(digests) => digests,
                     EnvelopeSelector::Chain(walk) => (0..walk.limit.unwrap_or(2))
@@ -220,7 +223,7 @@ impl Handler for Fake {
             Request::Watch(watch) => {
                 self.watched = Some(watch.selector.clone());
                 match watch.selector {
-                    // The one selector that can answer without waiting.
+                    // This is the only selector that can answer immediately.
                     WatchSelector::Orphaned(digest) => {
                         responses
                             .send(Response::Watch(WatchEvent::AlreadyOrphaned(digest)))
@@ -234,8 +237,8 @@ impl Handler for Fake {
                 }
             }
             Request::Read(read) => {
-                // A path answers with every shape; the whole namespace
-                // answers with nothing there.
+                // A path gets a value with each shape. The whole namespace
+                // gets no value.
                 let value = read.path.is_some().then(every_value);
                 self.read = Some(read);
                 responses
@@ -246,9 +249,8 @@ impl Handler for Fake {
                     .await
             }
             Request::Query(query) => {
-                // A path answers as a map, whose keys ride along only for
-                // the query that asked for them; the whole namespace
-                // answers with nothing there.
+                // A path gets a map. The response contains the keys only if
+                // the query asked for them. The whole namespace gets no value.
                 let meta = query.path.is_some().then(|| {
                     ValueMeta::Map(MapMeta {
                         len: 2,
@@ -308,8 +310,8 @@ impl Handler for Fake {
     }
 }
 
-/// The first answer to a streaming method, for the tests about what one
-/// frame carries rather than how many there are.
+/// Returns the first response to a streaming method. For the tests about the
+/// contents of one frame, not about the number of frames.
 async fn first<M: Method>(stream: DuplexStream, method: M) -> M::Response {
     Call::send(stream, method)
         .await
@@ -320,7 +322,7 @@ async fn first<M: Method>(stream: DuplexStream, method: M) -> M::Response {
         .expect("at least one answer")
 }
 
-/// Serves `handler` on one end of an in-memory pipe, handing back the other.
+/// Serves `handler` on one end of an in-memory pipe, and returns the other end.
 fn connect(mut handler: Fake) -> DuplexStream {
     let (client, mut server) = duplex(64 * 1024);
     tokio::spawn(async move {
@@ -382,7 +384,7 @@ async fn a_method_may_answer_more_than_once() {
     for _ in 0..3 {
         assert_eq!(stream.next().await.unwrap(), Some(range()));
     }
-    // The daemon closing is what ends the stream.
+    // The stream ends when the daemon closes the connection.
     assert_eq!(stream.next().await.unwrap(), None);
 }
 
@@ -439,7 +441,7 @@ async fn a_handler_failure_reaches_the_client() {
 async fn a_request_the_daemon_cannot_decode_is_unsupported() {
     let mut client = connect(Fake::new());
 
-    // A well-formed frame carrying a method from some future build.
+    // A valid frame that contains a method from a future build.
     let body = wire::encode(&"GetTheFuture").unwrap();
     client
         .write_all(&(body.len() as u32).to_be_bytes())
@@ -464,12 +466,12 @@ async fn a_frame_past_the_limit_is_refused_before_it_is_read() {
         .unwrap();
 
     let mut stream: Call<_, GetChainRange> = Call::send(client, GetChainRange {}).await.unwrap();
-    // The server tore the connection down rather than allocating the body.
+    // The server closed the connection and did not allocate the body.
     assert!(stream.next().await.unwrap().is_none());
 }
 
-/// Every selector survives the round trip to the daemon and back, the
-/// nested path shape included.
+/// Each selector is unchanged after the round trip to the daemon and back.
+/// This includes the nested path shape.
 #[tokio::test]
 async fn a_watch_carries_its_selector_across() {
     for selector in [
@@ -503,8 +505,8 @@ async fn a_watch_carries_its_selector_across() {
     }
 }
 
-/// A change survives the round trip whole: both namespace shapes and the
-/// orphan set.
+/// A change is complete after the round trip: the two namespace shapes and
+/// the orphan set.
 #[tokio::test]
 async fn a_watch_event_carries_the_whole_change_across() {
     let event = first(
@@ -518,8 +520,8 @@ async fn a_watch_event_carries_the_whole_change_across() {
     assert_eq!(event, WatchEvent::Changed(changed()));
 }
 
-/// A watch on an envelope already off the chain is answered and closed
-/// rather than left open on an event that can never come.
+/// A watch on an envelope that is already removed from the chain gets a
+/// response and is closed. It does not stay open for an event that cannot occur.
 #[tokio::test]
 async fn an_already_orphaned_watch_is_answered_and_ended() {
     let digest = EnvelopeDigest::from_bytes([5u8; 32]);
@@ -539,8 +541,8 @@ async fn an_already_orphaned_watch_is_answered_and_ended() {
     assert_eq!(call.next().await.unwrap(), None);
 }
 
-/// One frame per envelope, not one frame carrying all of them: a chain
-/// longer than a frame is what the streaming shape is for.
+/// The daemon sends one frame for each envelope, not one frame for all of
+/// them. The streaming shape is for a chain that is longer than a frame.
 #[tokio::test]
 async fn get_envelopes_streams_one_frame_per_envelope() {
     let mut call = Call::send(connect(Fake::new()), GetEnvelopes::newest(3))
@@ -560,11 +562,8 @@ async fn get_envelopes_streams_one_frame_per_envelope() {
     );
 }
 
-/// The verification status is outside an envelope's canonical encoding, so
-/// it has to travel beside it — otherwise every fetched envelope reads as
-/// unchecked however the sending node scored it.
-/// A call reads the same through the `Stream` trait as by hand, and ends
-/// where the daemon stops.
+/// A call gives the same responses through the `Stream` trait as through
+/// manual reads. It ends when the daemon stops.
 #[tokio::test]
 async fn a_call_is_a_stream_of_its_answers() {
     let mut by_hand = Call::send(connect(Fake::new()), GetEnvelopes::chain())
@@ -585,12 +584,15 @@ async fn a_call_is_a_stream_of_its_answers() {
     assert_eq!(frames, expected);
 }
 
+/// The verification status is not part of the canonical encoding of an
+/// envelope, so it must be sent next to the envelope. If not, each fetched
+/// envelope is unchecked, whatever the result on the sending node.
 #[tokio::test]
 async fn an_envelope_frame_carries_the_verification_status_beside_the_envelope() {
     let frame = first(connect(Fake::new()), GetEnvelopes::newest(1)).await;
 
     assert_eq!(frame.verification, Verification::AllMatched(3));
-    // The envelope itself arrived unchecked, as the encoding demands.
+    // The envelope arrived unchecked, as the encoding requires.
     assert_eq!(
         frame.envelope.verification_status(),
         &VerificationStatus::Unchecked
@@ -603,8 +605,8 @@ async fn an_envelope_frame_carries_the_verification_status_beside_the_envelope()
     );
 }
 
-/// A failed status is not just a verdict: which keys failed travels with
-/// it, or a client is told an envelope failed and never which signatures.
+/// A failed status also contains the keys that failed. If not, a client knows
+/// that an envelope failed, but not which signatures failed.
 #[test]
 fn a_failed_verification_carries_the_keys_that_failed() {
     let status = VerificationStatus::Failed {
@@ -619,7 +621,8 @@ fn a_failed_verification_carries_the_keys_that_failed() {
     assert_eq!(VerificationStatus::from(carried), status);
 }
 
-/// Every selector survives the round trip, limit and digest list included.
+/// Each selector is unchanged after the round trip. This includes the limit
+/// and the digest list.
 #[tokio::test]
 async fn a_get_envelopes_carries_its_selector_across() {
     for request in [
@@ -644,8 +647,8 @@ async fn a_get_envelopes_carries_its_selector_across() {
     }
 }
 
-/// Asking for nothing is answered with nothing, and the stream simply ends
-/// — which is also how a digest the node does not hold reads.
+/// A request for no envelopes gets no envelopes, and the stream ends. A
+/// digest that the node does not hold gives the same result.
 #[tokio::test]
 async fn asking_for_no_envelopes_ends_the_stream_at_once() {
     let mut call = Call::send(connect(Fake::new()), GetEnvelopes::digests([]))
@@ -655,8 +658,8 @@ async fn asking_for_no_envelopes_ends_the_stream_at_once() {
     assert_eq!(call.next().await.unwrap(), None);
 }
 
-/// Sub-second windows survive the trip: the wire carries milliseconds, so
-/// a window shorter than a second must not round down to "everything".
+/// Windows shorter than a second are unchanged after the round trip. The wire
+/// contains milliseconds, so such a window must not round down to "everything".
 const HALF_A_SECOND: Duration = Duration::from_millis(500);
 
 #[test]
@@ -667,16 +670,16 @@ fn a_window_crosses_as_milliseconds() {
     );
     assert_eq!(ChainWalk::default().since(), None);
 
-    // A window past what the field holds saturates rather than wrapping
-    // into a short one that would quietly hide most of the chain.
+    // A window larger than the field saturates. It must not wrap to a short
+    // window, which would hide most of the chain without an error.
     assert_eq!(
         ChainWalk::default().with_since(Duration::MAX).since_millis,
         Some(u64::MAX),
     );
 }
 
-/// The stored-at reading is the node's own clock, and it crosses as a
-/// plain number of milliseconds since the epoch that reads back the same.
+/// The stored-at time comes from the clock of the node. It is sent as a number
+/// of milliseconds since the epoch, and it is unchanged after the round trip.
 #[tokio::test]
 async fn an_envelope_frame_carries_when_the_node_stored_it() {
     let frame = first(connect(Fake::new()), GetEnvelopes::newest(1)).await;
@@ -687,13 +690,13 @@ async fn an_envelope_frame_carries_when_the_node_stored_it() {
         chrono::DateTime::from_timestamp_millis(STORED_AT_MILLIS),
     );
 
-    // A number no datetime can hold is a peer sending nonsense, not a
-    // reading: it reads back as no time rather than as some other one.
+    // If a datetime cannot hold the number, the peer sent an invalid value.
+    // The result is no time, not a different time.
     let nonsense = EnvelopeFrame::new(EnvelopeDigest::from_bytes([1u8; 32]), envelope(), i64::MAX);
     assert_eq!(nonsense.stored_at(), None);
 }
 
-/// A read names its namespace and path, and the path may be absent.
+/// A read contains its namespace and path. The path is optional.
 #[tokio::test]
 async fn a_read_carries_its_key_and_path_across() {
     for read in [
@@ -719,8 +722,9 @@ async fn a_read_carries_its_key_and_path_across() {
     }
 }
 
-/// The answer carries the head it was read at, and a value of any shape
-/// the ledger holds — or none, which is an answer rather than a failure.
+/// The response contains the head at which the daemon read the value, and a
+/// value of any shape that the ledger holds. If there is no value, this is
+/// a response and not a failure.
 #[tokio::test]
 async fn a_read_answers_with_the_head_and_whatever_is_there() {
     let at = call(
@@ -747,8 +751,8 @@ async fn a_read_answers_with_the_head_and_whatever_is_there() {
     assert_eq!(at.value, None);
 }
 
-/// A query answers with the size of what a path addresses, and carries
-/// the keys back only for the kind that asked for them.
+/// The response to a query contains the size of the value at a path. It
+/// contains the keys only for the query kind that asks for them.
 #[tokio::test]
 async fn a_query_answers_with_what_the_path_holds() {
     let queried = call(
@@ -798,7 +802,7 @@ async fn a_query_answers_with_what_the_path_holds() {
     assert_eq!(queried.meta, None);
 }
 
-/// Every shape a container answer takes survives the crossing.
+/// Each shape of a container response is unchanged after the round trip.
 #[tokio::test]
 async fn a_query_answer_carries_every_shape() {
     [
@@ -823,8 +827,8 @@ async fn a_query_answer_carries_every_shape() {
     });
 }
 
-/// A write crosses whole: namespace, optional path, and a value of every
-/// shape.
+/// A write is complete after the round trip: namespace, optional path, and a
+/// value of each shape.
 #[tokio::test]
 async fn a_weak_set_carries_its_value_across() {
     for set in [
@@ -852,8 +856,8 @@ async fn a_weak_set_carries_its_value_across() {
     }
 }
 
-/// The other weak writes cross whole too, optional path and bounds
-/// included, and are answered the same way a set is.
+/// The other weak writes are also complete after the round trip, with the
+/// optional path and the bounds. They get the same response as a set.
 #[tokio::test]
 async fn a_push_delete_and_increment_carry_across() {
     let push = WeakPush {
@@ -921,8 +925,8 @@ async fn a_push_delete_and_increment_carry_across() {
     assert_eq!(served.await.unwrap(), Some(delete_matching));
 }
 
-/// A write the chain refused is the client's problem, and is told apart
-/// from the daemon breaking.
+/// A write that the chain refused is an error of the client. The client can
+/// distinguish it from a failure of the daemon.
 #[tokio::test]
 async fn a_rejected_write_is_told_apart_from_a_broken_daemon() {
     let err = call(
@@ -946,8 +950,8 @@ async fn a_rejected_write_is_told_apart_from_a_broken_daemon() {
     assert_eq!(failure.message, "no namespace a");
 }
 
-/// An endpoint as a daemon from before `ip_family` describes it decodes,
-/// with no family, and one that names a family keeps it.
+/// An endpoint from a daemon older than `ip_family` decodes with no family.
+/// An endpoint that contains a family keeps it.
 #[test]
 fn an_endpoint_without_a_family_decodes() {
     #[derive(cbor2::Cbor)]
@@ -976,8 +980,8 @@ fn an_endpoint_without_a_family_decodes() {
     );
 }
 
-/// A peer as a daemon from before node names describes it decodes, with
-/// no name, and one that names the peer keeps it.
+/// A peer from a daemon older than node names decodes with no name. A peer
+/// that contains a name keeps it.
 #[test]
 fn a_peer_without_a_name_decodes() {
     #[derive(cbor2::Cbor)]

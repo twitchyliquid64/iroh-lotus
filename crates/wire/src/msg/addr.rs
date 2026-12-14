@@ -1,17 +1,17 @@
-//! How an iroh address is written into the ledger and read back out.
+//! Writes an iroh address into the ledger and reads it back.
 //!
-//! Behind the `iroh` feature: only the daemon and the ledger rules need to
-//! dial anything, and a client reading a status should not carry a QUIC
-//! stack to do it.
+//! This module is behind the `iroh` feature. Only the daemon and the ledger
+//! rules dial peers. A client that reads a status must not need a QUIC
+//! stack.
 
 use core::fmt;
 use std::collections::BTreeMap;
 
 use super::{ADDRS, Value};
 
-/// Field names an [`iroh::EndpointAddr`] takes in a [`Value::Map`], and
-/// the `type` tags its transport addresses are written under. Named once
-/// so both directions of the conversion stay in step.
+/// The field names of an [`iroh::EndpointAddr`] in a [`Value::Map`], and
+/// the `type` tags of its transport addresses. They are defined once, so
+/// both directions of the conversion use the same names.
 const ENDPOINT_ID: &str = "endpoint_id";
 const ADDR_TYPE: &str = "type";
 const ADDR: &str = "addr";
@@ -19,33 +19,34 @@ const RELAY: &str = "relay";
 const IP: &str = "ip";
 const CUSTOM: &str = "custom";
 
-/// Why a [`Value`] could not be read as an iroh address, or an iroh
-/// address could not be written as a [`Value`].
+/// The reason that a [`Value`] could not be read as an iroh address, or that
+/// an iroh address could not be written as a [`Value`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AddrError {
-    /// A value that must be a map was not one. Holds what was expected.
+    /// A value that must be a map was not a map. Contains the expected item.
     NotAMap(&'static str),
-    /// A required string field was absent or held something other than a
-    /// string. Holds the field name.
+    /// A required string field was missing or did not contain a string.
+    /// Contains the field name.
     MissingField(&'static str),
-    /// `addrs` held something other than an array.
+    /// `addrs` did not contain an array.
     AddrsNotAnArray,
-    /// `endpoint_id` was not a z-base-32 public key. Holds the text.
+    /// `endpoint_id` was not a z-base-32 public key. Contains the text.
     BadEndpointId(String),
-    /// An `addrs` entry named a known type but its `addr` did not parse as
-    /// one. Holds the type and the text.
+    /// An `addrs` entry named a known type, but its `addr` did not parse as
+    /// that type. Contains the type and the text.
     BadAddr {
-        /// The `type` the entry named.
+        /// The `type` in the entry.
         kind: String,
         /// The `addr` that did not parse.
         text: String,
     },
-    /// An `addrs` entry named a type this build has no transport for. Holds
-    /// the type. Reading a whole endpoint address skips such entries.
+    /// An `addrs` entry named a type that this build has no transport for.
+    /// Contains the type. When a whole endpoint address is read, such entries
+    /// are skipped.
     UnknownAddrType(String),
-    /// An iroh transport address of a kind this crate has no encoding for.
-    /// Holds its display form.
+    /// An iroh transport address of a kind that this crate cannot encode.
+    /// Contains its display form.
     UnsupportedAddr(String),
 }
 
@@ -91,9 +92,9 @@ impl TryFrom<&Value> for iroh::EndpointAddr {
             addrs
                 .iter()
                 .map(iroh::TransportAddr::try_from)
-                // A newer node lists transports this build has no variant
-                // for; dial by the ones it does understand rather than
-                // refusing the whole address over them.
+                // A newer node can list transports that this build has no
+                // variant for. Use the transports that this build knows.
+                // Do not refuse the whole address because of them.
                 .filter(|addr| !matches!(addr, Err(AddrError::UnknownAddrType(_))))
                 .collect::<Result<Vec<_>, _>>()?,
         ))
@@ -163,8 +164,8 @@ impl TryFrom<&iroh::TransportAddr> for Value {
             iroh::TransportAddr::Relay(url) => (RELAY, url.to_string()),
             iroh::TransportAddr::Ip(socket) => (IP, socket.to_string()),
             iroh::TransportAddr::Custom(custom) => (CUSTOM, custom.to_string()),
-            // `TransportAddr` is `#[non_exhaustive]`: a variant added
-            // upstream has no encoding here until one is chosen for it.
+            // `TransportAddr` is `#[non_exhaustive]`. A new upstream variant
+            // has no encoding here until someone selects one for it.
             other => return Err(AddrError::UnsupportedAddr(other.to_string())),
         };
 
@@ -187,8 +188,8 @@ mod tests {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
     }
 
-    /// `iroh` does not export `CustomAddr`, so the one way to name a custom
-    /// transport is to read one back.
+    /// `iroh` does not export `CustomAddr`. Thus the only way to make a
+    /// custom transport address is to parse one.
     fn custom_addr(text: &str) -> iroh::TransportAddr {
         iroh::TransportAddr::try_from(&addr_entry("custom", text)).unwrap()
     }
@@ -200,8 +201,8 @@ mod tests {
         ]))
     }
 
-    /// The shape endpoint addresses take in the ledger, pinned: a map of
-    /// the z-base-32 id and an array of `type`/`addr` entries.
+    /// Pins the shape of endpoint addresses in the ledger: a map of the
+    /// z-base-32 id and an array of `type`/`addr` entries.
     #[test]
     fn endpoint_addr_writes_a_tagged_map() {
         let id = endpoint_id(7);
@@ -220,7 +221,7 @@ mod tests {
                 ("endpoint_id".to_string(), val(&id.to_z32())),
                 (
                     "addrs".to_string(),
-                    // Sorted the way `BTreeSet<TransportAddr>` holds them:
+                    // Sorted in the order of `BTreeSet<TransportAddr>`:
                     // by variant, relay first.
                     Value::Array(vec![
                         addr_entry("relay", "https://relay.example./"),
@@ -248,7 +249,7 @@ mod tests {
         assert_eq!(iroh::EndpointAddr::try_from(&value).unwrap(), addr);
     }
 
-    /// An id alone is a usable address — address lookup can supply the rest.
+    /// An id alone is a usable address. Address lookup can find the remainder.
     #[test]
     fn endpoint_addr_roundtrips_without_addrs() {
         let addr = iroh::EndpointAddr::new(endpoint_id(2));
@@ -258,8 +259,8 @@ mod tests {
         assert!(iroh::EndpointAddr::try_from(&value).unwrap().is_empty());
     }
 
-    /// A ledger written by a newer node can name transports this build has
-    /// no variant for; the entries it does understand still come through.
+    /// A ledger written by a newer node can name transports that this build
+    /// has no variant for. The entries that this build knows are still read.
     #[test]
     fn endpoint_addr_skips_unknown_transports() {
         let id = endpoint_id(3);
@@ -283,8 +284,8 @@ mod tests {
         );
     }
 
-    /// Skipping is the endpoint address's leniency, not the entry's: read on
-    /// its own, an unknown type is an error rather than a silent nothing.
+    /// Only the endpoint address skips unknown entries. When an entry is read
+    /// alone, an unknown type is an error. It is not silently ignored.
     #[test]
     fn transport_addr_rejects_an_unknown_type() {
         assert_eq!(
@@ -293,8 +294,8 @@ mod tests {
         );
     }
 
-    /// A malformed entry of a *known* type is a real error: the writer meant
-    /// an address this build understands and got it wrong.
+    /// A malformed entry of a *known* type is a real error. The writer
+    /// tried to write an address that this build knows, and made an error.
     #[test]
     fn endpoint_addr_rejects_a_malformed_transport() {
         let value = Value::Map(BTreeMap::from([

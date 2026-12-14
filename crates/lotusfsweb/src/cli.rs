@@ -1,8 +1,9 @@
-//! The `lotusfsweb` command: its arguments, and what each subcommand does.
+//! The `lotusfsweb` command: its arguments, and the actions of each
+//! subcommand.
 //!
-//! Here rather than in the binary so a test can make the endpoint the
-//! command would: [`execute`] is everything `main` does but read the
-//! arguments, set up logging and listen for signals.
+//! This code is in the library and not in the binary, so a test can make
+//! the same endpoint as the command. [`execute`] does all that `main` does,
+//! except to read the arguments, set up logging and listen for signals.
 
 use std::{
     future::Future,
@@ -20,12 +21,13 @@ use tokio::net::TcpListener;
 
 use crate::DuplicateVolume;
 
-/// The directory under the user's state directory the server keeps its
-/// key in by default. Its own, not `lotusfs`'s: two endpoints running at
-/// once under one key take each other's traffic.
+/// The default directory for the server key, in the state directory of the
+/// user. It is not the directory of `lotusfs`, because two endpoints that
+/// run at the same time with one key take the traffic of each other.
 const STATE_DIR_NAME: &str = "iroh-lotus-fsweb";
 
-/// The file the server's endpoint key is kept in, under its state directory.
+/// The file that contains the endpoint key of the server, in its state
+/// directory.
 const SECRET_FILENAME: &str = "client-secret";
 
 #[derive(Debug, Parser)]
@@ -35,21 +37,21 @@ pub struct Cli {
     #[command(subcommand)]
     command: Command,
 
-    /// Where the server keeps its endpoint key (default: iroh-lotus-fsweb
-    /// under the user's state directory, or their local data directory
-    /// where the platform has none)
+    /// The directory for the endpoint key of the server (default:
+    /// iroh-lotus-fsweb in the state directory of the user, or in the local
+    /// data directory if the platform has no state directory)
     #[arg(long, env = "LOTUS_FSWEB_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
 
-    /// Which relays the iroh endpoint uses: `none` (direct connections
-    /// only), `n0` (the n0 public relay network), or the http(s) URL of a
-    /// relay server of your own
+    /// The relays that the iroh endpoint uses: `none` (direct connections
+    /// only), `n0` (the n0 public relay network), or the http(s) URL of your
+    /// own relay server
     #[arg(long, env = "LOTUS_FSWEB_RELAY", default_value_t = Relay::N0, global = true)]
     relay: Relay,
 
-    /// The lotus daemon's state directory, where its control socket is,
-    /// for a volume given by name (default: $XDG_STATE_DIR/iroh-lotus, or
-    /// /var/lib/lotus when only that exists)
+    /// The state directory of the lotus daemon, which contains its control
+    /// socket. Used for a volume given by name (default:
+    /// $XDG_STATE_DIR/iroh-lotus, or /var/lib/lotus if only that exists)
     #[arg(long, env = "LOTUS_STATE_DIR", global = true)]
     lotus_state_dir: Option<PathBuf>,
 }
@@ -92,21 +94,21 @@ struct ServeArgs {
     )]
     listen: SocketAddr,
 
-    /// Each volume to show: its name, for the filer the local lotusd's
-    /// ledger lists, or a ticket from `lotusfs ticket`
+    /// Each volume to show: its name, to find the filer in the ledger of the
+    /// local lotusd, or a ticket from `lotusfs ticket`
     #[arg(env = "LOTUS_FSWEB_VOLUMES", value_delimiter = ',')]
     volumes: Vec<Volume>,
 
-    /// What LOTUS_FSWEB_VOLUMES was called before it took names, read only
-    /// when it is unset, so an environment file can carry both across an
-    /// upgrade.
+    /// The old name of LOTUS_FSWEB_VOLUMES, from before it accepted volume
+    /// names. It is read only if LOTUS_FSWEB_VOLUMES is not set, so an
+    /// environment file can contain both during an upgrade.
     #[arg(long, hide = true, env = "LOTUS_FSWEB_TICKETS", value_delimiter = ',')]
     tickets: Vec<Volume>,
 }
 
 impl ServeArgs {
-    /// The volumes to show: those given as volumes, or failing any, as
-    /// tickets.
+    /// The volumes to show: the volumes given as volumes, or if there are
+    /// none, the volumes given as tickets.
     fn shown(self) -> Vec<Volume> {
         match self.volumes.is_empty() {
             true => self.tickets,
@@ -117,18 +119,18 @@ impl ServeArgs {
 
 #[derive(Debug, Args)]
 struct EnrollArgs {
-    /// The volume to be allowed on
+    /// The volume to give this server access to
     volume: VolumeName,
-    /// What this server may do: ro to read, rw to read and write
+    /// The access of this server: ro to read, rw to read and write
     #[arg(long, value_parser = filer_ledger::parse_mode, default_value = "ro")]
     mode: Mode,
-    /// The name to list this server under (default: this machine's
-    /// hostname, then `-web`)
+    /// The name under which to list this server (default: the hostname of
+    /// this machine, then `-web`)
     #[arg(long)]
     name: Option<ClientName>,
 }
 
-/// Why the command failed.
+/// The reason that the command failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("no state directory found; pass --state-dir to set one")]
@@ -155,7 +157,7 @@ pub enum Error {
     Output(#[source] io::Error),
 }
 
-/// The key in `cli`'s state directory, created there on first use.
+/// The key in the state directory of `cli`. It is created there on first use.
 async fn secret_key(cli: &Cli) -> Result<SecretKey, Error> {
     let state_dir = cli
         .state_dir
@@ -166,8 +168,8 @@ async fn secret_key(cli: &Cli) -> Result<SecretKey, Error> {
     Ok(key::load_or_create(&state_dir.join(SECRET_FILENAME)).await?)
 }
 
-/// The endpoint the command dials from, identified by the key in `cli`'s
-/// state directory — created there on first use.
+/// The endpoint from which the command dials. The key in the state directory
+/// of `cli` identifies it. The key is created there on first use.
 pub async fn endpoint(cli: &Cli) -> Result<Endpoint, Error> {
     bind(&cli.relay, secret_key(cli).await?).await
 }
@@ -182,15 +184,16 @@ async fn bind(relay: &Relay, secret: SecretKey) -> Result<Endpoint, Error> {
         .map_err(Error::Bind)
 }
 
-/// Carries out the command `cli` asks for, printing what it prints to
-/// `out`. A server serves until `shutdown` resolves.
+/// Runs the command in `cli`, and prints to `out`. A server runs until
+/// `shutdown` resolves.
 pub async fn execute(
     cli: Cli,
     out: &mut impl Write,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Error> {
-    // Only serving binds an endpoint: one bound under the key of a server
-    // already running takes its traffic.
+    // Only `serve` binds an endpoint. If this command binds an endpoint with
+    // the key of a running server, the new endpoint takes the traffic of
+    // that server.
     let secret = secret_key(&cli).await?;
     let lotus_state_dir = cli.lotus_state_dir;
     let ledger = || Ledger::in_state_dir(lotus_state_dir.clone());

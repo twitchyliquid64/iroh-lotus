@@ -1,12 +1,12 @@
-//! Which relays the daemon's endpoint binds with, as `--relay` or
-//! `LOTUS_RELAY` names them.
+//! The relays that the daemon endpoint binds with. `--relay` or
+//! `LOTUS_RELAY` sets them.
 
 use std::{fmt, str::FromStr};
 
 use iroh::{RelayMode, RelayUrl, endpoint::default_relay_mode};
 
 /// The relay infrastructure an endpoint binds with: `none`, `n0`, or the
-/// URL of one relay server of the operator's own.
+/// URL of one relay server that the operator runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Relay {
     /// No relays: direct connections only.
@@ -18,7 +18,7 @@ pub enum Relay {
 }
 
 impl Relay {
-    /// Mode returns the relay mode an iroh endpoint builder takes.
+    /// Mode returns the relay mode for an iroh endpoint builder.
     pub fn mode(&self) -> RelayMode {
         match self {
             Relay::None => RelayMode::Disabled,
@@ -28,7 +28,7 @@ impl Relay {
     }
 }
 
-/// Why a relay setting could not be read.
+/// The reason that a relay setting could not be parsed.
 #[derive(Debug, thiserror::Error)]
 pub enum RelayError {
     #[error("`{0}` is not `none`, `n0` or an http(s) relay URL")]

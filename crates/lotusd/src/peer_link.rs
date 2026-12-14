@@ -1,14 +1,14 @@
-//! One connection to a peer, whichever side dialled it: the streams it
-//! carries and what each means.
+//! One connection to a peer, for both the dialling side and the accepting
+//! side: the streams on the connection and the function of each stream.
 //!
-//! - A bi-stream the peer opens is a pull session, and is served.
-//! - A bi-stream this side opens is its own pull, run when the peer
-//!   announced a head this node does not stand at.
-//! - A uni-stream carries one [`Announce`] frame and nothing else.
+//! - A bi-stream that the peer opens is a pull session. This node serves it.
+//! - A bi-stream that this side opens is a pull by this node. This node
+//!   runs it when the peer announces a head that is not the head of this node.
+//! - A uni-stream contains one [`Announce`] frame and nothing else.
 //!
-//! Sessions run on tasks of their own so a long pull never holds up the
-//! next announce; the [`Link`] tracks them and turns how each ended into
-//! whether the connection should close over it.
+//! Each session runs on its own task, so a long pull does not delay the
+//! next announce. The [`Link`] tracks the sessions. From the result of
+//! each session, it decides whether to close the connection.
 
 use std::{io, ops::ControlFlow, time::Duration};
 
@@ -28,15 +28,15 @@ use crate::{
     sync_driver::{self, Finished, SyncError},
 };
 
-/// The most bytes an announce stream may carry: one frame is a length
-/// prefix, a tag, and a digest, so anything near this is not an announce.
+/// The maximum number of bytes on an announce stream. One frame is a length
+/// prefix, a tag and a digest, so a stream near this size is not an announce.
 pub const ANNOUNCE_MAX_LEN: usize = 256;
 
-/// How long an announce gets to be written or read before the peer is
-/// judged stuck.
+/// The maximum time to write or read an announce. After this time, the
+/// peer is considered stuck.
 pub const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Why an announce did not reach the peer.
+/// The reason that an announce did not get to the peer.
 #[derive(Debug, thiserror::Error)]
 pub enum AnnounceError {
     #[error("opening the announce stream")]
@@ -49,20 +49,21 @@ pub enum AnnounceError {
     TimedOut,
 }
 
-/// How one session on the connection ended.
+/// The result of one session on the connection.
 #[derive(Debug)]
 pub(crate) enum Session {
     Served(Finished<ServeOutcome>),
     Pulled(Finished<PullOutcome>),
-    /// The pull's stream could not be opened; the connection is on its
-    /// way down and will say so itself.
+    /// The stream for the pull could not be opened. The connection is
+    /// closing and reports its own error.
     PullNotOpened(ConnectionError),
 }
 
-/// Whether a pull is running, and whether another is owed once it ends.
+/// Whether a pull is running, and whether one more pull must run after it.
 ///
-/// Announces that land mid-pull fold into one more pull rather than a
-/// queue: whatever they announced, one session after this one catches it.
+/// All announces that arrive during a pull cause only one more pull, not a
+/// queue of pulls. One session after the current session gets all the
+/// heads that they announced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pull {
     Idle,
@@ -70,15 +71,15 @@ enum Pull {
     RunningAgain,
 }
 
-/// The sessions on one connection and the state that decides when to
-/// open one.
+/// The sessions on one connection, and the state that decides when to
+/// open a session.
 #[derive(Debug)]
 pub(crate) struct Link {
     conn: Connection,
     server: ServerHandle,
     sessions: JoinSet<Session>,
     pull: Pull,
-    /// The software version the peer's latest `Hello` named.
+    /// The software version in the latest `Hello` from the peer.
     peer_software: Option<String>,
 }
 
@@ -93,8 +94,8 @@ impl Link {
         }
     }
 
-    /// The software version the peer last said it runs, if any session
-    /// on this connection has heard it say.
+    /// The software version that the peer reported last, if a session on
+    /// this connection received it.
     pub(crate) fn peer_software(&self) -> Option<&str> {
         self.peer_software.as_deref()
     }
@@ -105,15 +106,15 @@ impl Link {
         self.sessions.spawn(
             async move {
                 // Dropping the send half finishes the stream, so the peer
-                // sees a clean end however the session went.
+                // sees a clean end for all session results.
                 Session::Served(sync_driver::serve(tokio::io::join(recv, send), &server).await)
             }
             .in_current_span(),
         );
     }
 
-    /// Reads the announce on `recv` and, if the peer stands at a head
-    /// this node does not, sets a pull going.
+    /// Reads the announce on `recv`. If the head of the peer is not the
+    /// head of this node, starts a pull.
     pub(crate) async fn on_announce(&mut self, mut recv: RecvStream) -> ControlFlow<CloseReason> {
         let bytes = match timeout(ANNOUNCE_TIMEOUT, recv.read_to_end(ANNOUNCE_MAX_LEN)).await {
             Ok(Ok(bytes)) => bytes,
@@ -149,7 +150,7 @@ impl Link {
         ControlFlow::Continue(())
     }
 
-    /// Tells the peer this node's head is now `head`.
+    /// Tells the peer that the head of this node is now `head`.
     pub(crate) async fn announce(&self, head: EnvelopeDigest) -> Result<(), AnnounceError> {
         let mut send = self.conn.open_uni().await.map_err(AnnounceError::Open)?;
         let mut frame = BytesMut::new();
@@ -165,7 +166,8 @@ impl Link {
         .map_err(AnnounceError::Write)
     }
 
-    /// Opens a pull now, or owes one if a pull is already running.
+    /// Opens a pull now. If a pull is already running, marks one more pull
+    /// to run after it.
     pub(crate) fn pull(&mut self) {
         self.pull = match self.pull {
             Pull::Idle => {
@@ -191,8 +193,8 @@ impl Link {
         );
     }
 
-    /// The next session to end, or `None` while none is running. Pair
-    /// with [`settle`](Self::settle) — in a `select!`, as
+    /// The next session that ends, or `None` if no session is running. Use
+    /// it with [`settle`](Self::settle). In a `select!`, write
     /// `Some(session) = link.next_session()`.
     pub(crate) async fn next_session(&mut self) -> Option<Session> {
         match self.sessions.join_next().await? {
@@ -201,14 +203,14 @@ impl Link {
                 if e.is_panic() {
                     tracing::error!(error = %e, "peer session panicked");
                 }
-                // A cancelled session is the link going away; nothing to say.
+                // A cancelled session means that the link is closing. Do not log it.
                 None
             }
         }
     }
 
-    /// Records how a session ended and whether the connection should
-    /// close over it, carrying the close reason if so.
+    /// Records the result of a session. Returns whether the connection must
+    /// close because of it, with the close reason if it must.
     pub(crate) fn settle(&mut self, session: Session) -> ControlFlow<CloseReason> {
         let was_pull = !matches!(session, Session::Served(_));
         let software = match &session {
@@ -227,7 +229,7 @@ impl Link {
                 tracing::info!(?outcome, "served pull");
                 ControlFlow::Continue(())
             }
-            // Routine: the peer learned from `Hello` that it needed nothing.
+            // Normal: from `Hello`, the peer found that it needed nothing.
             Session::Served(Finished {
                 outcome: Err(SyncError::PeerClosed),
                 ..
@@ -282,8 +284,8 @@ impl Link {
     }
 }
 
-/// What a session error says about who to blame: a gone server is ours,
-/// a failed answer is ours, everything else is the peer's.
+/// Finds the side at fault for a session error. A gone server and a failed
+/// answer are local faults. All other errors are faults of the peer.
 fn close_reason(e: &SyncError) -> CloseReason {
     match e {
         SyncError::ServerGone => CloseReason::ShuttingDown,
@@ -292,7 +294,7 @@ fn close_reason(e: &SyncError) -> CloseReason {
     }
 }
 
-/// Decodes the one frame an announce stream carries.
+/// Decodes the one frame on an announce stream.
 fn decode_announce(bytes: &[u8]) -> Result<Announce, String> {
     let mut buf = BytesMut::from(bytes);
     let message = Codec

@@ -1,11 +1,12 @@
-//! The behavioral contract every backend must satisfy.
+//! The behavioral contract that every backend must satisfy.
 //!
-//! Two backends that both pass this suite cannot disagree about what a
-//! commit does — which is what lets validation live above [`Storage`] and
-//! trust the op to apply identically everywhere.
+//! Two backends that both pass this suite cannot disagree about the result
+//! of a commit. Thus validation can occur above [`Storage`], and it can
+//! trust that the op applies identically in every backend.
 //!
-//! Instantiate it in a backend's test module; the expression is evaluated
-//! once per test and must yield a fresh, empty store:
+//! Instantiate the suite in the test module of a backend. The suite
+//! evaluates the expression once per test. The expression must return a
+//! new, empty store:
 //!
 //! ```ignore
 //! #[cfg(test)]
@@ -191,8 +192,8 @@ fn namespaces(
     entries.into_iter().map(|(k, ns)| (key(k), ns)).collect()
 }
 
-/// A namespace whose value is `{"a": {"b": "1"}, "list": ["x", "y"]}` —
-/// one of each container kind.
+/// A namespace whose value is `{"a": {"b": "1"}, "list": ["x", "y"]}`.
+/// It contains one container of each kind.
 fn nested() -> Namespace {
     Namespace {
         value: map([
@@ -205,7 +206,7 @@ fn nested() -> Namespace {
     }
 }
 
-/// A `SetAt` against the `n` namespace the nested fixtures install.
+/// A `SetAt` on the `n` namespace that the nested fixtures install.
 fn set_at(p: SubkeyPath, value: Option<Value>) -> NamespaceOp {
     NamespaceOp::SetAt {
         key: key("n"),
@@ -315,7 +316,7 @@ pub fn set_at_writes_and_creates_leaves<S: Storage>(mut store: S) {
         .install(digest(1), namespaces([("n", nested())]))
         .expect("install");
 
-    // Overwrite an existing leaf, then create a fresh one under a map.
+    // Overwrite an existing leaf, then create a new leaf under a map.
     store
         .commit(
             digest(1),
@@ -375,8 +376,8 @@ pub fn set_at_clears_values<S: Storage>(mut store: S) {
         .install(digest(1), namespaces([("n", nested())]))
         .expect("install");
 
-    // Clear a map entry, then remove an array element — later indices
-    // shift down.
+    // Clear a map entry, then remove an array element. The later indices
+    // move down.
     store
         .commit(
             digest(1),
@@ -399,7 +400,7 @@ pub fn set_at_clears_values<S: Storage>(mut store: S) {
     assert_eq!(fetch(&store, 3, "n").expect("n exists").value, expected);
 }
 
-/// An `AmendAt` against the `n` namespace the nested fixtures install.
+/// An `AmendAt` on the `n` namespace that the nested fixtures install.
 fn amend_at(p: SubkeyPath, op: AmendOp) -> NamespaceOp {
     NamespaceOp::AmendAt {
         key: key("n"),
@@ -408,7 +409,7 @@ fn amend_at(p: SubkeyPath, op: AmendOp) -> NamespaceOp {
     }
 }
 
-/// An `AmendAt` of a namespace's whole value.
+/// An `AmendAt` of the whole value of a namespace.
 fn amend_root(k: &'static str, op: AmendOp) -> NamespaceOp {
     NamespaceOp::AmendAt {
         key: key(k),
@@ -422,8 +423,8 @@ pub fn amend_at_appends_and_creates_arrays<S: Storage>(mut store: S) {
         .install(digest(1), namespaces([("n", nested())]))
         .expect("install");
 
-    // Append to the array that's there, then create a fresh one-entry
-    // array under the map.
+    // Append to the existing array, then create a new one-entry array
+    // under the map.
     store
         .commit(
             digest(1),
@@ -504,7 +505,7 @@ pub fn amend_at_increments_integers<S: Storage>(mut store: S) {
             ),
         )
         .expect("commit");
-    // Clamped on both sides: the ceiling catches this sum...
+    // Clamped on both sides: the ceiling clamps this sum...
     store
         .commit(
             digest(3),
@@ -515,7 +516,7 @@ pub fn amend_at_increments_integers<S: Storage>(mut store: S) {
             ),
         )
         .expect("commit");
-    // ...the floor catches the next, even when the sum leaves i64.
+    // ...the floor clamps the next sum, also when the sum is outside i64.
     store
         .commit(
             digest(4),
@@ -542,9 +543,13 @@ fn predicate(matches: impl IntoIterator<Item = Match>) -> Predicate {
     Predicate::try_new(matches.into_iter().collect()).expect("suite predicates are non-empty")
 }
 
-/// A delete-matching drops the entries its predicate matches — from an
-/// array with later indices shifted down, from a map, or from the
-/// namespace's root container with no path — and nothing when none match.
+/// A delete-matching removes the entries that its predicate matches. It
+/// removes them from:
+///  - an array, where the later indices move down,
+///  - a map,
+///  - the root container of the namespace, with no path.
+///
+/// If no entry matches, it removes nothing.
 pub fn amend_at_deletes_matching_entries<S: Storage>(mut store: S) {
     let server =
         |id: &str, up: bool| map([("id", Value::String(id.into())), ("up", Value::Bool(up))]);
@@ -574,7 +579,7 @@ pub fn amend_at_deletes_matching_entries<S: Storage>(mut store: S) {
         .expect("install");
     let id_is = |id: &str| Match::at(path([sub("id")]), Value::String(id.into()));
 
-    // Two conditions, one entry meets both.
+    // Two conditions. One entry satisfies both.
     store
         .commit(
             digest(1),
@@ -588,7 +593,7 @@ pub fn amend_at_deletes_matching_entries<S: Storage>(mut store: S) {
             ),
         )
         .expect("commit");
-    // Nothing matches: a new version that is the same.
+    // Nothing matches: the new version is the same.
     store
         .commit(
             digest(2),
@@ -599,7 +604,7 @@ pub fn amend_at_deletes_matching_entries<S: Storage>(mut store: S) {
             ),
         )
         .expect("commit");
-    // A map's entries are judged by value too.
+    // The predicate also tests the entries of a map by value.
     store
         .commit(
             digest(3),
@@ -610,7 +615,7 @@ pub fn amend_at_deletes_matching_entries<S: Storage>(mut store: S) {
             ),
         )
         .expect("commit");
-    // No path: the root map's entries.
+    // No path: the entries of the root map.
     store
         .commit(
             digest(4),
@@ -671,8 +676,8 @@ pub fn amend_at_deletes_matching_entries<S: Storage>(mut store: S) {
     );
 }
 
-/// A `path` of `None` amends the namespace's value itself — a namespace
-/// that is one bare array or one bare integer.
+/// A `path` of `None` amends the value of the namespace itself. Here the
+/// namespace is one bare array or one bare integer.
 pub fn amend_at_without_a_path_amends_the_root<S: Storage>(mut store: S) {
     store
         .install(
@@ -744,8 +749,8 @@ pub fn value_at_reads_the_addressed_value<S: Storage>(mut store: S) {
         Some(Value::String("y".into()))
     );
 
-    // A path that stops short — absent, out of bounds, or the wrong
-    // shape — is `None`, like the namespace that isn't there at all.
+    // A path that stops early is `None`, as a missing namespace is. The
+    // path can be absent, out of bounds, or the wrong shape.
     assert_eq!(value_at(&[sub("nope")]), None);
     assert_eq!(value_at(&[sub("list"), Subkey::Index(9)]), None);
     assert_eq!(value_at(&[sub("a"), Subkey::Index(0)]), None);
@@ -757,9 +762,10 @@ pub fn value_at_reads_the_addressed_value<S: Storage>(mut store: S) {
     );
 }
 
-/// Two siblings write through the same shared parent; each must see only
-/// its own write, and the parent neither. Catches copy-on-write slips
-/// where structural sharing lets a write leak across versions.
+/// Two siblings write through the same shared parent. Each sibling must
+/// see only its own write. The parent must see neither write. This test
+/// finds copy-on-write errors where structural sharing lets a write go
+/// into a different version.
 pub fn meta_at_counts_and_names_entries<S: Storage>(mut store: S) {
     store
         .install(digest(1), namespaces([("n", nested())]))
@@ -775,7 +781,7 @@ pub fn meta_at_counts_and_names_entries<S: Storage>(mut store: S) {
     );
     assert_eq!(meta(&[sub("list")]), Some(ValueMeta::Array { len: 2 }));
     assert_eq!(meta(&[sub("a"), sub("b")]), Some(ValueMeta::Leaf));
-    // Nothing there, and nowhere to walk: both are absent, not empty.
+    // No value, and no path to walk: both are absent, not empty.
     assert_eq!(meta(&[sub("missing")]), None);
     assert_eq!(meta(&[sub("a"), sub("b"), sub("c")]), None);
     assert_eq!(
@@ -823,12 +829,12 @@ pub fn set_at_does_not_bleed_into_other_versions<S: Storage>(mut store: S) {
     assert_eq!(b_of(3), Some(Value::String("3".into())));
 }
 
-/// Reads are snapshots, not handles: everything read at a head must read
-/// back identically after later commits touch the same keys and paths.
-/// Returned values are owned and cannot change in the caller's hands —
-/// what this pins is the store itself, where structural sharing or a
-/// path-indexed `resolve` override could serve a newer version's write
-/// through an old head.
+/// Reads are snapshots, not handles. All data read at a head must read
+/// back identically after later commits change the same keys and paths.
+/// Returned values are owned and cannot change after the caller gets them.
+/// Thus this test checks the store itself. Structural sharing or a
+/// path-indexed `resolve` override could return the write of a newer
+/// version through an old head.
 pub fn reads_at_a_head_are_stable_across_updates<S: Storage>(mut store: S) {
     store
         .install(digest(1), namespaces([("a", leaf("1")), ("n", nested())]))
@@ -844,7 +850,7 @@ pub fn reads_at_a_head_are_stable_across_updates<S: Storage>(mut store: S) {
         .resolve(digest(1), &key("n"), &at_b())
         .expect("resolve");
 
-    // Touch everything the snapshot read: a nested write, a wholesale
+    // Change all data that the snapshot read: a nested write, a full
     // overwrite, and a delete of the sibling.
     store
         .commit(
@@ -913,7 +919,7 @@ pub fn resolve_reports_the_walk<S: Storage>(mut store: S) {
             .expect("namespace exists")
     };
 
-    // Everything that exists, by kind.
+    // All nodes that exist, by kind.
     assert_eq!(resolve(&[]), Resolution::Node(NodeKind::Map));
     assert_eq!(resolve(&[sub("a")]), Resolution::Node(NodeKind::Map));
     assert_eq!(
@@ -926,7 +932,7 @@ pub fn resolve_reports_the_walk<S: Storage>(mut store: S) {
         Resolution::Node(NodeKind::Leaf)
     );
 
-    // Absences report where the walk stopped, and in what.
+    // An absence reports where the walk stopped, and in which container.
     assert_eq!(
         resolve(&[sub("nope")]),
         Resolution::Missing {
@@ -957,7 +963,7 @@ pub fn resolve_reports_the_walk<S: Storage>(mut store: S) {
         }
     );
 
-    // Shape disagreements are mismatches, not absences.
+    // A shape that does not agree is a mismatch, not an absence.
     assert_eq!(
         resolve(&[sub("a"), Subkey::Index(0)]),
         Resolution::Mismatch { depth: 1 },
@@ -974,7 +980,7 @@ pub fn resolve_reports_the_walk<S: Storage>(mut store: S) {
         "a step through a leaf"
     );
 
-    // No namespace at all is `None`, not a `Resolution`.
+    // A missing namespace is `None`, not a `Resolution`.
     assert_eq!(
         store
             .resolve(digest(1), &key("absent"), &[])
@@ -983,8 +989,8 @@ pub fn resolve_reports_the_walk<S: Storage>(mut store: S) {
     );
 }
 
-/// The key listing names every namespace of the version, in key order,
-/// and no namespace of any other version.
+/// The key listing contains every namespace of the version, in key order.
+/// It contains no namespace of a different version.
 pub fn namespace_keys_name_the_versions_namespaces<S: Storage>(mut store: S) {
     store
         .install(digest(1), namespaces([("b", leaf("2")), ("a", nested())]))
@@ -1014,9 +1020,9 @@ fn keys_at<S: Storage>(store: &S, head: u8) -> Vec<NamespaceKey> {
         .expect("namespace_keys")
 }
 
-/// A namespace read back re-encodes to the exact bytes it went in as.
-/// Digests are computed over canonical CBOR, so a backend that decomposes
-/// the tree must reassemble it losslessly.
+/// A namespace that is read back encodes to the same bytes as when it was
+/// stored. Digests are calculated over canonical CBOR. Thus a backend that
+/// decomposes the tree must assemble it again without loss.
 pub fn namespaces_reencode_to_identical_bytes<S: Storage>(mut store: S) {
     let before = wire::encode(&nested()).expect("encode");
 
@@ -1028,7 +1034,8 @@ pub fn namespaces_reencode_to_identical_bytes<S: Storage>(mut store: S) {
     assert_eq!(wire::encode(&after).expect("encode"), before);
 }
 
-/// An envelope chaining onto `prev`, distinguished by its value.
+/// An envelope that follows `prev`. Its value makes it different from other
+/// envelopes.
 fn envelope(prev: EnvelopeDigest, v: &str) -> Envelope {
     Envelope::new(Msg::SetNamespace(SetNamespace {
         prev,
@@ -1064,15 +1071,15 @@ pub fn envelopes_store_and_read_back<S: Storage>(mut store: S) {
     put(&mut store, &stored);
     assert_eq!(store.envelope(d).expect("envelope"), Some(stored.clone()));
 
-    // The log is content-addressed: re-storing changes nothing, and the
-    // parent doesn't grow a second child.
+    // The log is content-addressed. A second store changes nothing, and
+    // the parent does not get a second child.
     put(&mut store, &stored);
     assert_eq!(store.envelope(d).expect("envelope"), Some(stored));
     assert_eq!(children_of(&store, digest(1)), vec![d]);
 }
 
-/// A stored envelope is stamped with when the log took it, and the plain
-/// `envelope` read is the same envelope the stamped one carries.
+/// The log stamps a stored envelope with the time when it stored it. The
+/// plain `envelope` read returns the same envelope as the stamped read.
 pub fn envelopes_record_when_they_were_stored<S: Storage>(mut store: S) {
     let stored = envelope(digest(1), "1");
     let d = digest_of(&stored);
@@ -1092,19 +1099,19 @@ pub fn envelopes_record_when_they_were_stored<S: Storage>(mut store: S) {
         "{at} is outside {before}..{after}"
     );
     assert_eq!(entry.envelope, stored);
-    // The two reads are the same envelope, whichever a caller reaches for.
+    // The two reads return the same envelope.
     assert_eq!(store.envelope(d).expect("envelope"), Some(stored));
 
-    // Nothing is stamped until something is stored.
+    // The log stamps nothing until it stores something.
     assert_eq!(
         store.logged_envelope(digest(9)).expect("logged_envelope"),
         None,
     );
 }
 
-/// Verification lands after an envelope did, and re-storing it is how the
-/// status is upgraded. The stamp says when this node first saw the
-/// envelope, so that upgrade must not make it look newer than it is.
+/// Verification occurs after the envelope arrives. A second store of the
+/// envelope upgrades the status. The stamp records when this node first saw
+/// the envelope. Thus the upgrade must not make the envelope look newer.
 pub fn re_storing_keeps_the_time_first_seen<S: Storage>(mut store: S) {
     let stored = envelope(digest(1), "1");
     let d = digest_of(&stored);
@@ -1116,7 +1123,7 @@ pub fn re_storing_keeps_the_time_first_seen<S: Storage>(mut store: S) {
         .expect("stored")
         .stored_at;
 
-    // Long enough that a clock reading a millisecond at a time has moved.
+    // Long enough for a clock with millisecond resolution to move.
     std::thread::sleep(std::time::Duration::from_millis(5));
 
     let mut verified = stored.clone();
@@ -1134,8 +1141,8 @@ pub fn re_storing_keeps_the_time_first_seen<S: Storage>(mut store: S) {
         "the rest of the record must still be replaced",
     );
 
-    // An envelope genuinely stored later is stamped later, which is what
-    // makes the assertion above mean anything.
+    // An envelope that is actually stored later gets a later stamp. Without
+    // this, the assertion above would prove nothing.
     let later = put(&mut store, &envelope(digest(1), "2"));
     let later = store
         .logged_envelope(later)
@@ -1145,9 +1152,9 @@ pub fn re_storing_keeps_the_time_first_seen<S: Storage>(mut store: S) {
     assert!(first < later, "{first} should precede {later}");
 }
 
-/// The verification status rides outside the envelope's canonical CBOR:
-/// a backend keeping envelopes as encoded bytes must persist the status
-/// beside them, or fork resolution forgets every verification on restart.
+/// The verification status is not in the canonical CBOR of the envelope.
+/// A backend that keeps envelopes as encoded bytes must persist the status
+/// with them. If not, fork resolution loses every verification on restart.
 pub fn envelopes_round_trip_the_verification_status<S: Storage>(mut store: S) {
     let unverified = envelope(digest(1), "1");
     let mut verified = unverified.clone();
@@ -1165,9 +1172,9 @@ pub fn envelopes_round_trip_the_verification_status<S: Storage>(mut store: S) {
         "the status is not in the encoding and must be stored beside it"
     );
 
-    // A failed status names the keys that failed, and a backend that
-    // dropped them would hand back a forged envelope as one that merely
-    // failed for reasons nobody recorded.
+    // A failed status contains the keys that failed. If a backend lost
+    // them, it would return a forged envelope as an envelope that failed
+    // for no recorded reason.
     let mut failed = unverified.clone();
     failed.set_verification_status(VerificationStatus::Failed {
         failing_key_ids: [KeyId::from_bytes([7u8; 32]), KeyId::from_bytes([9u8; 32])].into(),
@@ -1179,8 +1186,8 @@ pub fn envelopes_round_trip_the_verification_status<S: Storage>(mut store: S) {
         "the keys a failed status names must be stored beside it"
     );
 
-    // Verification usually lands after the envelope did: re-storing under
-    // the same digest replaces the record, status included.
+    // Verification usually occurs after the envelope arrives. A second
+    // store under the same digest replaces the record and its status.
     put(&mut store, &unverified);
     assert_eq!(
         store.envelope(d).expect("envelope").expect("stored"),
@@ -1224,14 +1231,14 @@ pub fn remove_envelope_unstores_and_unindexes<S: Storage>(mut store: S) {
     );
     assert_eq!(children_of(&store, digest(1)), vec![kept]);
 
-    // Removing what isn't stored is a no-op.
+    // Removal of an envelope that is not stored does nothing.
     store.remove_envelope(digest(9)).expect("remove");
     assert_eq!(children_of(&store, digest(1)), vec![kept]);
 }
 
-/// `parent` answers what the stored envelope's own `prev` says — the hop
-/// chain walks take without materializing envelopes — and `None` for
-/// both an absent envelope and one with no parent.
+/// `parent` returns the `prev` of the stored envelope. Chain walks use this
+/// step to move without materializing envelopes. `parent` returns `None`
+/// for an absent envelope and for an envelope with no parent.
 pub fn parent_follows_prev<S: Storage>(mut store: S) {
     let first = envelope(digest(1), "1");
     let second = envelope(digest_of(&first), "2");
@@ -1248,20 +1255,20 @@ pub fn parent_follows_prev<S: Storage>(mut store: S) {
     );
     assert_eq!(store.parent(digest(9)).expect("parent"), None, "not stored");
 
-    // An `Init` has no parent: stored, but the walk ends on it.
+    // An `Init` has no parent. It is stored, but the walk ends on it.
     let root = Envelope::new(Msg::Init(wire::msg::InitMsg {
         state: wire::msg::FullCheckpoint::default(),
     }));
     put(&mut store, &root);
     assert_eq!(store.parent(digest_of(&root)).expect("parent"), None);
 
-    // Removal takes the answer with it.
+    // After removal, `parent` returns `None`.
     store.remove_envelope(digest_of(&second)).expect("remove");
     assert_eq!(store.parent(digest_of(&second)).expect("parent"), None);
 }
 
-/// Versions are what the log folds down to; pruning them must not touch
-/// the log itself.
+/// Versions are the result of applying the log. Pruning versions must not
+/// change the log.
 pub fn retain_leaves_the_envelope_log_alone<S: Storage>(mut store: S) {
     store
         .install(digest(1), namespaces([("a", leaf("1"))]))
@@ -1293,8 +1300,8 @@ pub fn retain_prunes_unkept_versions<S: Storage>(mut store: S) {
     assert!(!store.contains_version(digest(1)).expect("contains_version"));
     assert!(store.contains_version(digest(2)).expect("contains_version"));
 
-    // The untouched subtree was shared with the pruned parent; pruning
-    // must not tear it out from under the survivor.
+    // The pruned parent shared the unchanged subtree. Pruning must not
+    // remove it from the version that stays.
     let expected = map([
         ("a", map([("b", Value::String("2".into()))])),
         (

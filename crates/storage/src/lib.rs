@@ -1,32 +1,35 @@
-//! Where ledger state lives.
+//! The storage for ledger state.
 //!
-//! [`Storage`] is a content-addressed version store: every version of the
-//! state is stored under the digest of the envelope that produced it, and
-//! the store has no notion of a *current* head — which chain matters is
-//! the caller's business. Any number of ledgers can therefore share one
-//! backend at once: a chain and the rewrite recovering from it, forks
-//! being weighed against each other, or an old position held open for
-//! reading, all sharing the entries they have in common. Versions
-//! accumulate until [`retain`](Storage::retain) prunes them.
+//! [`Storage`] is a content-addressed version store. The store keeps each
+//! version of the state under the digest of the envelope that produced it.
+//! The store has no concept of a *current* head. The caller decides which
+//! chain is important. Thus many ledgers can use one backend at the same
+//! time, and they share the entries that they have in common. Examples:
+//!  - A chain and the rewrite that recovers from it.
+//!  - Forks that are compared with each other.
+//!  - An old position that is kept open for reads.
 //!
-//! Beside the versions sits the envelope log: the envelopes themselves,
+//! Versions accumulate until [`retain`](Storage::retain) prunes them.
+//!
+//! The store also keeps the envelope log. The log contains the envelopes,
 //! stored by digest and indexed by parent through
-//! [`children`](Storage::children). The log is what fork resolution walks
-//! and what a node gossips from; versions are merely what the log folds
-//! down to, and any pruned version can be re-derived from it. Versions
-//! hold namespaces alone — even the ledger's own config is ordinary
-//! namespace data under a reserved key, not something stored beside it.
+//! [`children`](Storage::children). Fork resolution walks the log, and a
+//! node gossips from the log. Versions are only the result of applying the
+//! log, and the store can derive a pruned version from the log again.
+//! Versions contain only namespaces. The config of the ledger is also
+//! ordinary namespace data under a reserved key. The store does not keep
+//! it separately.
 //!
-//! The surface is namespace- and path-granular on purpose: a backend can
-//! keep state on disk and page in only what an envelope touches, so
-//! applying a message costs O(path), not O(state).
+//! The interface is namespace-granular and path-granular on purpose. A
+//! backend can keep state on disk and load only the data that an envelope
+//! changes. Thus, to apply a message costs O(path), not O(state).
 //!
-//! Validation lives above this crate. [`NamespaceOp::Delete`],
-//! [`NamespaceOp::SetAt`], and [`NamespaceOp::AmendAt`] arrive
-//! pre-validated against
-//! [`Storage::resolve`], so backends apply them mechanically — and every
-//! backend must pass the [`conformance`] suite, so two backends can never
-//! disagree about what a commit does.
+//! Validation occurs above this crate. The caller validates
+//! [`NamespaceOp::Delete`], [`NamespaceOp::SetAt`], and
+//! [`NamespaceOp::AmendAt`] against [`Storage::resolve`] before it sends
+//! them. Thus backends apply them mechanically. Every backend must pass the
+//! [`conformance`] suite, so two backends cannot disagree about the result
+//! of a commit.
 
 use wire::{
     Envelope, EnvelopeDigest,
@@ -46,46 +49,47 @@ pub use mem::MemStorage;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStorage;
 
-/// What a node in a namespace's value tree holds, without its contents.
+/// The kind of a node in the value tree of a namespace, without its contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     /// A [`Value::Map`].
     Map,
     /// A [`Value::Array`].
     Array,
-    /// Any other [`Value`]; nothing can be walked through it.
+    /// Any other [`Value`]. A walk cannot go through it.
     Leaf,
 }
 
-/// What a node holds, counted and named rather than materialized: the
-/// answer for a reader that wants the size or the keys of a container
-/// without the values under it.
+/// The contents of a node as a count or as names, not materialized. A
+/// reader uses this to get the size or the keys of a container without the
+/// values in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueMeta {
-    /// A leaf holds nothing a path reaches into.
+    /// A leaf contains nothing that a path can address.
     Leaf,
-    /// How many entries an array holds; its keys are `0..len`.
+    /// The number of entries in an array. Its keys are `0..len`.
     Array { len: u64 },
     /// A map's entry keys, in key order.
     Map { keys: Vec<String> },
 }
 
-/// How far a walk down a namespace's value tree got.
+/// How far a walk down the value tree of a namespace got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution {
-    /// Every segment resolved; the terminal node's kind.
+    /// Every segment resolved. Contains the kind of the terminal node.
     Node(NodeKind),
-    /// The walk stopped short: the segment at `depth` addressed nothing.
-    /// `at` is the kind of the container it stopped in — the segment's
-    /// shape matched it, or this would be a [`Resolution::Mismatch`].
+    /// The walk stopped early: the segment at `depth` addressed nothing.
+    /// `at` is the kind of the container where the walk stopped. The shape
+    /// of the segment matched it. If not, the result is a
+    /// [`Resolution::Mismatch`].
     Missing { depth: usize, at: NodeKind },
-    /// The walk stopped short: the segment at `depth` doesn't fit the
-    /// node it reached — a key into a non-map, an index into a
-    /// non-array, or a step through a leaf.
+    /// The walk stopped early: the segment at `depth` does not fit the
+    /// node that it reached. The segment is a key into a non-map, an index
+    /// into a non-array, or a step through a leaf.
     Mismatch { depth: usize },
 }
 
-/// The single namespace write a commit carries.
+/// The single namespace write that a commit contains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NamespaceOp {
     /// Writes a whole namespace, creating or overwriting it.
@@ -93,31 +97,35 @@ pub enum NamespaceOp {
     /// Removes a namespace. Pre-validated: the namespace exists in the
     /// parent version.
     Delete(NamespaceKey),
-    /// Sets or clears one value nested inside a namespace, without
-    /// touching its siblings. Pre-validated via [`Storage::resolve`]:
-    /// the namespace exists, every parent resolves, shapes match, and a
-    /// missing terminal is only ever a fresh key set into a map.
+    /// Sets or clears one value nested in a namespace. Its siblings do not
+    /// change. Pre-validated with [`Storage::resolve`]:
+    ///  - The namespace exists.
+    ///  - Every parent resolves.
+    ///  - The shapes match.
+    ///  - A missing terminal is always a new key set into a map.
     SetAt {
         key: NamespaceKey,
         path: SubkeyPath,
-        /// The value to write, or `None` to remove what `path` addresses.
-        /// Removing an array element shifts later indices down.
+        /// The value to write, or `None` to remove the value at `path`.
+        /// When an array element is removed, the later indices move down.
         value: Option<Value>,
     },
-    /// Amends one value nested inside a namespace in place, without
-    /// touching its siblings. Pre-validated via [`Storage::resolve`] and
-    /// [`Storage::value_at`]: the namespace exists, every parent
-    /// resolves, and the path addresses what the op amends — an array
-    /// (or, for an append only, a missing key under a map) for
-    /// [`AmendOp::AppendEntry`], and for
-    /// [`AmendOp::IncrementDecrement`] an integer whose sum clamps or
-    /// stays inside `i64`, under bounds that aren't inverted, and for
-    /// [`AmendOp::DeleteMatching`] a map or array — whose entries the
-    /// predicate may match none of.
+    /// Amends one value nested in a namespace in place. Its siblings do not
+    /// change. Pre-validated with [`Storage::resolve`] and
+    /// [`Storage::value_at`]:
+    ///  - The namespace exists.
+    ///  - Every parent resolves.
+    ///  - The path addresses a value that the op can amend:
+    ///     - For [`AmendOp::AppendEntry`], an array, or a missing key
+    ///       under a map.
+    ///     - For [`AmendOp::IncrementDecrement`], an integer whose sum
+    ///       clamps or stays in `i64`. The bounds are not inverted.
+    ///     - For [`AmendOp::DeleteMatching`], a map or array. The predicate
+    ///       can match none of its entries.
     AmendAt {
         key: NamespaceKey,
-        /// The path to the value being amended, or `None` to amend the
-        /// namespace's value as a whole.
+        /// The path to the value to amend, or `None` to amend the whole
+        /// value of the namespace.
         path: Option<SubkeyPath>,
         op: AmendOp,
     },
@@ -126,18 +134,17 @@ pub enum NamespaceOp {
 /// A storage backend for the log of messages and the state at each of their
 /// digests.
 ///
-/// Implementations only store; deciding whether an envelope may apply is
-/// the caller's job, which is what keeps every backend in agreement. Two
-/// contracts follow:
+/// Implementations only store. The caller decides if an envelope can
+/// apply. This keeps every backend in agreement. Two contracts follow:
 ///
-/// - The pre-validated contract on [`NamespaceOp`]: an op that doesn't
+/// - The pre-validated contract on [`NamespaceOp`]: an op that does not
 ///   fit the version it is applied to is a broken invariant, never an
 ///   error.
-/// - Except through [`contains_version`](Storage::contains_version) — the
-///   existence check a ledger opens through — addressing a head the store
-///   doesn't hold is a broken invariant too. A ledger must only be driven
-///   against the store it was opened from, and
-///   [`retain`](Storage::retain) must keep every head still in use.
+/// - A head that the store does not hold is also a broken invariant. The
+///   exception is [`contains_version`](Storage::contains_version), the
+///   existence check that a ledger uses when it opens. A ledger must only
+///   use the store it was opened from. [`retain`](Storage::retain) must
+///   keep every head that is still in use.
 pub trait Storage {
     type Error: core::error::Error + Send + Sync + 'static;
 
@@ -145,12 +152,12 @@ pub trait Storage {
     fn contains_version(&self, head: EnvelopeDigest) -> Result<bool, Self::Error>;
 
     /// Walks `path` from the root of the namespace stored under `key` in
-    /// the version at `head`, yielding `None` when that version holds no
-    /// such namespace. The empty path resolves to the root itself.
+    /// the version at `head`. Returns `None` if that version does not
+    /// contain the namespace. The empty path resolves to the root.
     ///
-    /// This powers the apply path. The default materializes the namespace
-    /// and walks it in memory; a backend that stores the tree decomposed
-    /// should override it with an O(path) lookup.
+    /// The apply path uses this method. The default materializes the
+    /// namespace and walks it in memory. A backend that stores the tree
+    /// decomposed should override it with an O(path) lookup.
     fn resolve(
         &self,
         head: EnvelopeDigest,
@@ -162,16 +169,17 @@ pub trait Storage {
             .map(|namespace| value::resolve(&namespace.value, path)))
     }
 
-    /// Materializes the value `path` addresses inside the namespace
-    /// stored under `key` in the version at `head` — `None` when that
-    /// version holds no such namespace or the path stops short. The
-    /// empty path materializes the namespace's whole value.
+    /// Materializes the value at `path` in the namespace stored under
+    /// `key` in the version at `head`. Returns `None` if that version does
+    /// not contain the namespace or the path stops early. The empty path
+    /// materializes the whole value of the namespace.
     ///
-    /// This powers the apply path where [`resolve`](Storage::resolve)'s
-    /// kinds aren't enough — an increment must read the integer it
-    /// amends. The default materializes the namespace and walks it in
-    /// memory; a backend that stores the tree decomposed should override
-    /// it with an O(path + value) lookup.
+    /// The apply path uses this method where the kinds from
+    /// [`resolve`](Storage::resolve) are not sufficient. For example, an
+    /// increment must read the integer that it amends. The default
+    /// materializes the namespace and walks it in memory. A backend that
+    /// stores the tree decomposed should override it with an
+    /// O(path + value) lookup.
     fn value_at(
         &self,
         head: EnvelopeDigest,
@@ -183,16 +191,16 @@ pub trait Storage {
             .and_then(|namespace| value::walk(&namespace.value, path).cloned()))
     }
 
-    /// What the value `path` addresses inside the namespace stored under
-    /// `key` in the version at `head` holds — `None` when that version
-    /// holds no such namespace or the path stops short. The empty path
-    /// asks about the namespace's whole value.
+    /// Returns the contents of the value at `path` in the namespace stored
+    /// under `key` in the version at `head`. Returns `None` if that version
+    /// does not contain the namespace or the path stops early. The empty
+    /// path addresses the whole value of the namespace.
     ///
-    /// [`value_at`](Storage::value_at) for a reader after the size or the
-    /// keys of a container rather than the container: nothing below the
-    /// addressed node is materialized.
+    /// This is [`value_at`](Storage::value_at) for a reader that wants the
+    /// size or the keys of a container, not the container. The method
+    /// materializes nothing below the addressed node.
     ///
-    /// The default materializes the namespace and walks it in memory; a
+    /// The default materializes the namespace and walks it in memory. A
     /// backend that stores the tree decomposed should override it.
     fn meta_at(
         &self,
@@ -206,8 +214,8 @@ pub trait Storage {
     }
 
     /// Materializes the whole namespace stored under `key` in the version
-    /// at `head`. O(namespace) — for reads and checkpoints, never needed
-    /// to apply.
+    /// at `head`. The cost is O(namespace). Reads and checkpoints use it.
+    /// The apply path never needs it.
     fn namespace(
         &self,
         head: EnvelopeDigest,
@@ -223,8 +231,9 @@ pub trait Storage {
     /// Streams the key of every namespace in the version at `head`, in
     /// key order.
     ///
-    /// The default materializes each namespace to name it; a backend that
-    /// holds the keys apart from their values should override it.
+    /// The default materializes each namespace to get its key. A backend
+    /// that stores the keys separately from their values should override
+    /// it.
     fn namespace_keys(
         &self,
         head: EnvelopeDigest,
@@ -233,9 +242,9 @@ pub trait Storage {
     }
 
     /// Derives the version at `head` by applying `op` to the version at
-    /// `parent`, atomically — a crash must never leave a half-written
-    /// version. The parent version is left intact; other ledgers may be
-    /// standing on it.
+    /// `parent`. The operation is atomic: a crash must never leave a
+    /// half-written version. The parent version does not change, because
+    /// other ledgers can use it.
     fn commit(
         &mut self,
         parent: EnvelopeDigest,
@@ -243,82 +252,84 @@ pub trait Storage {
         op: NamespaceOp,
     ) -> Result<(), Self::Error>;
 
-    /// Installs `namespaces` as the version at `head` — the `Init` that
-    /// opens a chain. Versions of other chains are unaffected.
+    /// Installs `namespaces` as the version at `head`. This is the `Init`
+    /// that opens a chain. Versions of other chains do not change.
     fn install(
         &mut self,
         head: EnvelopeDigest,
         namespaces: impl IntoIterator<Item = (NamespaceKey, Namespace)>,
     ) -> Result<(), Self::Error>;
 
-    /// Drops every version whose head is not in `keep` — the garbage
-    /// collection that bounds a store's growth. What a kept version
-    /// shared with a pruned one must survive. The envelope log is not
-    /// versions and is left alone; pruning it is compaction's business.
+    /// Drops every version whose head is not in `keep`. This garbage
+    /// collection limits the growth of a store. Data that a kept version
+    /// shares with a pruned version must stay. The envelope log is not a
+    /// version, and this method does not change it. Compaction prunes the
+    /// log.
     fn retain(&mut self, keep: &[EnvelopeDigest]) -> Result<(), Self::Error>;
 
-    /// Stores `envelope` in the log under `digest`, indexing it under its
-    /// `prev` for [`children`](Storage::children) and stamping it with the
-    /// time the node first saw it.
+    /// Stores `envelope` in the log under `digest`. The method indexes it
+    /// under its `prev` for [`children`](Storage::children) and stamps it
+    /// with the time when the node first saw it.
     ///
-    /// The whole [`Envelope`] must be persisted — its verification status
-    /// included, even though the status is *not* part of the envelope's
-    /// canonical CBOR encoding (nor its digest). A backend that keeps
-    /// envelopes as encoded bytes must store the status beside them and
-    /// reattach it on read: fork resolution weighs it, so a status that
-    /// resets to `Unchecked` on a round-trip changes which fork wins
-    /// after a restart. Re-storing under the same digest replaces the
-    /// record — how a caller upgrades the status after verifying.
+    /// The backend must persist the whole [`Envelope`], with its
+    /// verification status. The status is *not* part of the canonical CBOR
+    /// encoding of the envelope, and not part of its digest. A backend that
+    /// keeps envelopes as encoded bytes must store the status with them and
+    /// attach it again on read. Fork resolution uses the status. If the
+    /// status resets to `Unchecked` on a round-trip, a different fork can
+    /// win after a restart. A second store under the same digest replaces
+    /// the record. A caller does this to upgrade the status after it
+    /// verifies the envelope.
     ///
-    /// The [`StoredAt`] survives that replacement: it says when this node
-    /// first saw the envelope, not when the record was last written, and a
-    /// status upgraded an hour later must not make an envelope look an
-    /// hour younger. It is local bookkeeping either way — see [`StoredAt`]
-    /// for why nothing may decide anything by it.
+    /// The [`StoredAt`] does not change when the record is replaced. It
+    /// records when this node first saw the envelope, not when the record
+    /// was last written. If the status is upgraded an hour later, the
+    /// envelope must not look an hour younger. The value is only local
+    /// bookkeeping. See [`StoredAt`] for why no decision may use it.
     fn put_envelope(
         &mut self,
         digest: EnvelopeDigest,
         envelope: Envelope,
     ) -> Result<(), Self::Error>;
 
-    /// The envelope stored under `digest` and when the log first stored
-    /// it — or `None` when the log holds no such envelope.
+    /// The envelope stored under `digest` and the time when the log first
+    /// stored it. Returns `None` if the log does not contain the envelope.
     fn logged_envelope(&self, digest: EnvelopeDigest) -> Result<Option<LogEntry>, Self::Error>;
 
-    /// The envelope stored under `digest` — exactly as stored,
-    /// verification status included — or `None` when the log holds no
-    /// such envelope.
+    /// The envelope stored under `digest`, exactly as stored, with its
+    /// verification status. Returns `None` if the log does not contain the
+    /// envelope.
     ///
-    /// The reads that don't care when it arrived, which is every read on
-    /// the apply path.
+    /// Use this for reads that do not need the arrival time. All reads on
+    /// the apply path are of this type.
     fn envelope(&self, digest: EnvelopeDigest) -> Result<Option<Envelope>, Self::Error> {
         Ok(self.logged_envelope(digest)?.map(|entry| entry.envelope))
     }
 
-    /// Removes the envelope stored under `digest` from the log, unindexing
-    /// it from its parent's [`children`](Storage::children). Removing what
-    /// isn't stored is a no-op.
+    /// Removes the envelope stored under `digest` from the log, and removes
+    /// it from the [`children`](Storage::children) index of its parent. If
+    /// the envelope is not stored, this method does nothing.
     ///
-    /// For envelopes proven unable to ever be canonical — rejection is
-    /// deterministic, so the log needn't keep paying for them.
+    /// Use this for envelopes that are proven never to be canonical.
+    /// Rejection is deterministic, so the log does not need to keep them.
     fn remove_envelope(&mut self, digest: EnvelopeDigest) -> Result<(), Self::Error>;
 
     /// The digests of every stored envelope whose `prev` is `parent`, in
-    /// ascending digest order. Fork resolution leans on the order: the
-    /// first child yielded is the fork's preferred winner.
+    /// ascending digest order. Fork resolution uses the order: the first
+    /// child is the preferred winner of the fork.
     fn children(
         &self,
         parent: EnvelopeDigest,
     ) -> impl Iterator<Item = Result<EnvelopeDigest, Self::Error>>;
 
-    /// The `prev` of the envelope stored under `digest` — `None` when the
-    /// log holds no such envelope, or holds one with no parent (an
-    /// `Init`).
+    /// The `prev` of the envelope stored under `digest`. Returns `None` if
+    /// the log does not contain the envelope, or if the envelope has no
+    /// parent (an `Init`).
     ///
-    /// One hop of a chain walk, and walks take many: the default reads
-    /// and decodes the whole envelope for one field, so a backend that
-    /// keeps `prev` beside the envelope should override this with a
-    /// lookup that touches nothing else.
+    /// This is one step of a chain walk, and a walk has many steps. The
+    /// default reads and decodes the whole envelope for one field. A
+    /// backend that keeps `prev` separately from the envelope should
+    /// override this with a lookup that reads nothing else.
     fn parent(&self, digest: EnvelopeDigest) -> Result<Option<EnvelopeDigest>, Self::Error> {
         Ok(self
             .envelope(digest)?

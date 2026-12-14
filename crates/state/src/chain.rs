@@ -1,4 +1,4 @@
-//! Fork resolution over the envelopes a node has seen.
+//! Fork resolution over the envelopes that a node has seen.
 
 use std::collections::HashSet;
 
@@ -9,49 +9,50 @@ use crate::{ApplyError, Error, Ledger};
 
 /// The canonical path through the envelopes to the latest state.
 ///
-/// Unlike [`Ledger`] which faithfully replays a sequence of envelopes (i.e.
-/// log messages) to arrive at a state, [`Chain`] can handle when there
-/// are multiple descendant envelopes for a parent envelope, AKA a fork
-/// in the chain.
+/// A [`Ledger`] replays a sequence of envelopes (log messages) exactly to
+/// get a state. A [`Chain`] can also handle a parent envelope that has more
+/// than one child envelope. This is a fork in the chain.
 ///
-/// The winner is decided per fork, by applying some deterministic rules:
-/// highest verified signature weight first, then highest digest. A winning
-/// envelope that fails to apply is discarded — along with its children —
-/// and the failure surfaces as the walk's error; the losing siblings are
-/// never adopted in its place until the next walk.
+/// Deterministic rules select the winner at each fork:
+///  1. The highest verified signature weight wins.
+///  2. If the weights are equal, the highest digest wins.
 ///
-/// Switching branches is cheap because the store keeps the versions of
-/// both: the ledger reopens at the fork point and only envelopes never
-/// applied before are applied. Everything durable lives in the store —
-/// the chain itself is just a cursor.
+/// If a winning envelope fails to apply, the chain discards it and its
+/// children, and the walk returns the failure as its error. The chain does
+/// not adopt a losing sibling in its place until the next walk.
+///
+/// A switch between branches is cheap because the store keeps the versions
+/// of the two branches. The ledger opens again at the fork point and applies
+/// only the envelopes that it did not apply before. All durable data is in
+/// the store. The chain itself is only a cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chain {
     root: EnvelopeDigest,
     ledger: Ledger,
 }
 
-/// What [`Chain::insert`] did to the canonical head.
+/// The effect of [`Chain::insert`] on the canonical head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Insert {
-    /// The head moved forward; the old head is an ancestor of the new.
+    /// The head moved forward. The old head is an ancestor of the new head.
     Extended,
-    /// The canonical chain switched branches, abandoning `from`.
+    /// The canonical chain switched branches and left `from`.
     Reorged {
-        /// The head that was abandoned.
+        /// The head that the chain left.
         from: EnvelopeDigest,
     },
-    /// The head did not move: a losing fork.
+    /// The head did not move because the envelope is on a losing fork.
     Unchanged,
-    /// The envelope was already in the store's log *and* the head did
-    /// not move. A duplicate this cursor had not folded in yet — stored
-    /// through another chain sharing the store — reports the movement
-    /// instead.
+    /// The envelope was already in the log of the store, *and* the head did
+    /// not move. Another chain that shares the store can store a duplicate
+    /// that this cursor has not folded in yet. Such a duplicate reports the
+    /// movement instead.
     Duplicate,
 }
 
 impl Chain {
-    /// Opens a chain from the `Init` envelope that starts it, storing the
-    /// envelope and installing its checkpoint.
+    /// Opens a chain from the `Init` envelope that starts it. Stores the
+    /// envelope and installs its checkpoint.
     pub fn init<S: Storage>(
         storage: &mut S,
         mut envelope: Envelope,
@@ -60,9 +61,8 @@ impl Chain {
         let root = ledger.head();
 
         // Genesis has no parent, so its signatures are verified against
-        // the key set it installs itself. Circular by nature: trusting a
-        // root is the operator's decision, not something the chain can
-        // attest to.
+        // the key set that genesis itself installs. This is circular: the
+        // operator decides to trust a root. The chain cannot prove it.
         let status = ledger.verify_envelope(storage, &envelope)?;
         envelope.set_verification_status(status);
 
@@ -72,14 +72,15 @@ impl Chain {
         Ok(Self { root, ledger })
     }
 
-    /// Reopens the chain rooted at `root`, re-deriving the canonical head
-    /// from the envelopes the store's log already holds — how a node
-    /// resumes after a restart.
+    /// Reopens the chain rooted at `root`, and derives the canonical head
+    /// again from the envelopes in the log of the store. A node uses this to
+    /// continue after a restart.
     ///
-    /// The root is an `Init` until [`compact`](Self::compact) moves it:
-    /// after that it is the cut, any envelope whose version — the state
-    /// everything pruned folded down to — the store still holds. A root
-    /// whose envelope the log lacks, or whose version the store lacks, is
+    /// The root is an `Init` until [`compact`](Self::compact) moves it.
+    /// After that, the root is the cut. The cut can be any envelope that has
+    /// a version in the store. That version is the state that all pruned
+    /// envelopes folded down to. If the log does not contain the envelope of
+    /// the root, or the store does not contain its version, the result is
     /// [`Error::UnknownHead`].
     pub fn open<S: Storage>(
         storage: &mut S,
@@ -97,13 +98,13 @@ impl Chain {
         Ok(chain)
     }
 
-    /// Opens a chain using `envelope` as the oldest message, and its
-    /// corresponding `state`.
+    /// Opens a chain with `envelope` as the oldest message, and `state` as
+    /// its state.
     ///
-    /// The envelope is stored with the status it arrived with, unverified:
-    /// the key set that could attest it stood at its parent, which is
-    /// exactly what was pruned. A root's status decides nothing — only
-    /// children compete at forks, and they verify against the checkpoint.
+    /// The envelope is stored with the status that it arrived with, and is
+    /// not verified. The key set that could verify it is at its parent, and
+    /// compaction pruned the parent. The status of a root decides nothing.
+    /// Only children compete at forks, and they verify against the checkpoint.
     pub fn adopt<S: Storage>(
         storage: &mut S,
         envelope: Envelope,
@@ -121,21 +122,20 @@ impl Chain {
         Ok(Self { root, ledger })
     }
 
-    /// Prunes everything strictly older than `cut`. Upon success, returns
-    /// how many envelopes were removed from the log. The head
-    /// does not move.
+    /// Prunes all envelopes strictly older than `cut`. On success, returns
+    /// the number of envelopes removed from the log. The head does not move.
     ///
-    /// `cut` must be an envelope on the canonical path below head, otherwise
-    /// [`Error::Diverged`] is returned.
+    /// `cut` must be an envelope on the canonical path below the head. If it
+    /// is not, the result is [`Error::Diverged`].
     ///
-    /// In addition to envelopes older than `cut`, dead fork branches & the
-    /// state at all pruned envelopes is also deleted.
+    /// Compaction also deletes the dead fork branches and the state at all
+    /// pruned envelopes.
     pub fn compact<S: Storage>(
         &mut self,
         storage: &mut S,
         cut: EnvelopeDigest,
     ) -> Result<u64, Error<S::Error>> {
-        // The canonical path head..cut — the versions that must survive.
+        // The canonical path head..cut. These versions must stay.
         let mut keep = vec![self.head()];
         while let Some(&at) = keep.last().filter(|&&at| at != cut) {
             match storage.parent(at).map_err(Error::Storage)? {
@@ -149,9 +149,9 @@ impl Chain {
             }
         }
 
-        // The cut's ancestors, nearest first, as far down as the log
-        // still reaches. The deepest can be a digest the log no longer
-        // holds — a parent hop names it before the log is consulted.
+        // The ancestors of the cut, nearest first, down to the oldest
+        // envelope in the log. The deepest can be a digest that is not in
+        // the log, because a parent hop gets the digest before the log is read.
         let mut ancestors = Vec::new();
         let mut at = cut;
         while let Some(parent) = storage.parent(at).map_err(Error::Storage)? {
@@ -160,10 +160,11 @@ impl Chain {
         }
         let on_path: HashSet<EnvelopeDigest> = ancestors.iter().copied().chain([cut]).collect();
 
-        // Oldest ancestor first, its dead branches before it: at any
-        // interruption everything still doomed remains reachable from the
-        // cut — by parent hops to an ancestor, then the children index,
-        // which outlives the parent envelope it keys on.
+        // Remove the oldest ancestor first, and its dead branches before it.
+        // Then, after an interruption, the cut can still reach each envelope
+        // that is still to be removed: by parent hops to an ancestor, then by
+        // the children index. The children index stays after the parent
+        // envelope that is its key is removed.
         let mut pruned = 0u64;
         for (index, &ancestor) in ancestors.iter().enumerate().rev() {
             let children: Vec<EnvelopeDigest> = storage
@@ -191,20 +192,20 @@ impl Chain {
         Ok(pruned)
     }
 
-    /// Stores `envelope` in the log and re-derives the canonical head.
+    /// Stores `envelope` in the log and derives the canonical head again.
     ///
-    /// The parent's version must be in the store: sync transmits
-    /// parent-first, so an unknown — or pruned — parent is refused as
-    /// [`Error::UnknownParent`], not buffered. Validation happens at the
-    /// boundary: the envelope is applied on a trial ledger against its
-    /// parent's version, and a failure refuses it — never stored — with
-    /// the failure as the error. Losing a fork is no error, merely
-    /// [`Insert::Unchanged`].
+    /// The version of the parent must be in the store. Sync sends parents
+    /// first, so an unknown or pruned parent is refused as
+    /// [`Error::UnknownParent`], and the envelope is not buffered.
+    /// Validation occurs at the boundary. The envelope is applied on a trial
+    /// ledger at the version of its parent. If the apply fails, the envelope
+    /// is refused and not stored, and the failure is the error. A lost fork
+    /// is not an error. The result is [`Insert::Unchanged`].
     ///
-    /// Inserting always leaves the chain standing at the canonical head
-    /// of everything the log holds — an envelope already stored still
-    /// triggers the walk, so a cursor lagging behind a shared store
-    /// catches up rather than reporting [`Insert::Duplicate`] forever.
+    /// After an insert, the chain is always at the canonical head of all
+    /// envelopes in the log. An envelope that is already stored still
+    /// starts the walk. Thus a cursor that is behind a shared store catches
+    /// up, and does not report [`Insert::Duplicate`] forever.
     pub fn insert<S: Storage>(
         &mut self,
         storage: &mut S,
@@ -213,27 +214,33 @@ impl Chain {
         self.insert_batch(storage, [envelope])
     }
 
-    /// Stores a parent-first linear run of envelopes in the log and
-    /// re-derives the canonical head once, at the end — one walk per
-    /// batch instead of one per envelope, which is what sync should use.
+    /// Stores a linear run of envelopes, parents first, in the log. Then
+    /// derives the canonical head again one time, at the end. This is one
+    /// walk per batch, not one walk per envelope. Sync must use this method.
     ///
-    /// The run must be continuous: each envelope chains onto the one
-    /// before it — a gap is refused as [`ApplyError::ChainMismatch`] —
-    /// and the first parent's version must be in the store, as
-    /// [`insert`](Self::insert). The run may start anywhere a version
-    /// stands, a losing branch included.
+    /// The run must be continuous:
+    ///  - Each envelope chains onto the envelope before it. A gap is refused
+    ///    as [`ApplyError::ChainMismatch`].
+    ///  - The version of the first parent must be in the store, as for
+    ///    [`insert`](Self::insert).
     ///
-    /// Validation is one trial ledger advanced across the run, so a
-    /// refusal keeps the valid prefix: everything before the fault is
-    /// stored, nothing at or after it is, and the walk still runs before
-    /// the error returns — the head never lags what was stored. The walk
-    /// itself can also refuse: a stored envelope that wins its fork but
-    /// fails to apply is dropped from the log and its failure is the
-    /// error, leaving the head where it stood until the next walk. Envelopes
-    /// already in the log are folded in without re-judgment (what's
-    /// stored is the walk's to adjudicate); [`Insert::Duplicate`] means a
-    /// non-empty run of nothing but duplicates that moved nothing. An
-    /// empty run just re-walks.
+    /// The run can start at any envelope that has a version, on a losing
+    /// branch too.
+    ///
+    /// Validation advances one trial ledger across the run. Thus a refusal
+    /// keeps the valid prefix:
+    ///  - All envelopes before the fault are stored. The fault and the
+    ///    envelopes after it are not stored.
+    ///  - The walk still runs before the error returns, so the head is never
+    ///    behind the stored envelopes.
+    ///
+    /// The walk itself can also refuse. If a stored envelope wins its fork
+    /// but fails to apply, the walk removes it from the log, and its failure
+    /// is the error. The head stays where it was until the next walk.
+    /// Envelopes that are already in the log are folded in and not validated
+    /// again, because the walk judges stored envelopes. [`Insert::Duplicate`]
+    /// means a non-empty run of only duplicates that did not move the head.
+    /// An empty run only walks again.
     pub fn insert_batch<S: Storage>(
         &mut self,
         storage: &mut S,
@@ -262,11 +269,12 @@ impl Chain {
     /// Validates and stores a linear run of envelopes. Returns whether
     /// the run was non-empty and every envelope was already in the log.
     ///
-    /// `trial` drops to `None` at a stored envelope this run can't
-    /// stand on — its version pruned with no parent version to re-derive
-    /// it from, or one that no longer applies. That is the walk's
-    /// business, not a refusal; only a *new* envelope downstream turns
-    /// the missing footing into [`Error::UnknownParent`].
+    /// `trial` becomes `None` at a stored envelope that this run cannot
+    /// use as a base. This occurs if its version was pruned and no parent
+    /// version is available to derive it again, or if it no longer applies.
+    /// The walk handles this case, and it is not a refusal. Only a *new*
+    /// envelope after it changes the missing base into
+    /// [`Error::UnknownParent`].
     fn store_batch<S: Storage>(
         &self,
         storage: &mut S,
@@ -292,8 +300,8 @@ impl Chain {
             let stored = storage.envelope(digest).map_err(Error::Storage)?.is_some();
             all_duplicates &= stored;
 
-            // The ledger standing at `prev`, the parents state. Used to get at
-            // the config and trusted key set to verify signatures.
+            // The ledger at `prev`, the state of the parent. It supplies the
+            // config and trusted key set that verify the signatures.
             let parent = match trial.take() {
                 Some(ledger) => Some(ledger),
                 None => storage
@@ -308,16 +316,16 @@ impl Chain {
             }
 
             if storage.contains_version(digest).map_err(Error::Storage)? {
-                // A version at the digest means it applied before —
-                // digests pin content, so it can only be this envelope's
-                // result.
+                // A version at the digest means that the envelope applied
+                // before. A digest identifies its content, so the version
+                // can only be the result of this envelope.
                 //
-                // Only taken into the log if it could be verified. With
-                // the parent's version pruned there is no key set to verify
-                // against, and an envelope stored `Unchecked` would rank
-                // at zero for good: nothing later can recover a weight
-                // whose parent is gone. Leaving the log as it was keeps
-                // this a no-op rather than a downgrade.
+                // Put it in the log only if it was verified. If the version
+                // of the parent was pruned, no key set is available to verify
+                // against. An envelope stored as `Unchecked` would then rank
+                // at zero permanently, because nothing can recover a weight
+                // after its parent is gone. If the log is not changed, this
+                // is a no-op, not a downgrade.
                 if !stored && parent.is_some() {
                     storage
                         .put_envelope(digest, envelope)
@@ -344,36 +352,37 @@ impl Chain {
                 }
                 Err(ApplyError::Storage(err)) => return Err(Error::Storage(err)),
                 Err(err) if !stored => return Err(err.into()),
-                // Swallowed on purpose: a stored envelope that no longer
-                // applies is the walk's to adjudicate and drop, exactly
-                // as if it had arrived through another chain.
+                // Ignored intentionally. The walk judges and removes a
+                // stored envelope that no longer applies, as if the envelope
+                // had arrived through another chain.
                 Err(_) => {}
             }
         }
         Ok(last.is_some() && all_duplicates)
     }
 
-    /// The canonical head — the tip fork resolution currently agrees on.
+    /// The canonical head: the tip that fork resolution currently selects.
     pub fn head(&self) -> EnvelopeDigest {
         self.ledger.head()
     }
 
-    /// The ledger standing at the canonical head.
+    /// The ledger at the canonical head.
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
     }
 
-    /// The digest of the envelope this chain is rooted at: the `Init` it
-    /// grew from, until [`compact`](Self::compact) moves it onto a cut.
+    /// The digest of the root envelope of this chain. This is the `Init`
+    /// that started the chain, until [`compact`](Self::compact) moves the
+    /// root to a cut.
     pub fn root(&self) -> EnvelopeDigest {
         self.root
     }
 
-    /// Whether `digest` lies on the canonical path — the walk back from
+    /// Whether `digest` is on the canonical path. The method walks back from
     /// the head to the root, which is O(chain) in envelope reads.
     ///
-    /// A digest the log never held answers `false` the same as one that
-    /// lost a fork: to a reader, off the chain is off the chain.
+    /// A digest that was never in the log returns `false`, the same as a
+    /// digest that lost a fork. For a reader, the two cases are the same.
     pub fn contains<S: Storage>(
         &self,
         storage: &S,
@@ -382,16 +391,16 @@ impl Chain {
         descends(storage, self.head(), digest)
     }
 
-    /// The compaction floor in force at the canonical head. Config is
-    /// namespace data, so it follows the canonical branch like the rest
-    /// of the state.
+    /// The compaction floor that applies at the canonical head. Config is
+    /// namespace data, so it follows the canonical branch, as all other
+    /// state does.
     pub fn min_keep_minutes<S: Storage>(&self, storage: &S) -> Result<u32, S::Error> {
         self.ledger.min_keep_minutes(storage)
     }
 
-    /// The canonical state as a checkpoint, ready to open a rewritten
-    /// chain. The one read that is O(state): every namespace streams
-    /// through memory to build it.
+    /// The canonical state as a checkpoint, which can open a rewritten
+    /// chain. This is the only read that is O(state): to build the
+    /// checkpoint, every namespace streams through memory.
     pub fn checkpoint<S: Storage>(&self, storage: &S) -> Result<FullCheckpoint, S::Error> {
         self.ledger.checkpoint(storage)
     }
@@ -409,16 +418,16 @@ impl Chain {
     /// One canonical step down from `ledger`: the winning child, or `None`
     /// at a tip.
     ///
-    /// The winner is the child with the highest verified signature weight,
-    /// ties broken by the numerically higher digest. Siblings are never
-    /// consulted: a winner that fails to apply is dropped from the log and
-    /// the failure is the walk's error.
+    /// The winner is the child with the highest verified signature weight.
+    /// If the weights are equal, the numerically higher digest wins. The step
+    /// never examines the siblings. If the winner fails to apply, the step
+    /// removes it from the log, and the failure is the error of the walk.
     fn step<S: Storage>(
         &self,
         storage: &mut S,
         ledger: &Ledger,
     ) -> Result<Option<Ledger>, Error<S::Error>> {
-        // Collected because the envelope reads below need the store again.
+        // Collected because the envelope reads below use the store again.
         let children: Vec<EnvelopeDigest> = storage
             .children(ledger.head())
             .collect::<Result<_, _>>()
@@ -442,8 +451,9 @@ impl Chain {
             return Ok(None);
         };
 
-        // A version at the child means it applied before — digests pin
-        // content, so it can only be this envelope's result.
+        // A version at the child means that the child applied before. A
+        // digest identifies its content, so the version can only be the
+        // result of this envelope.
         if storage.contains_version(child).map_err(Error::Storage)? {
             return Ok(Some(Ledger::open(storage, child)?));
         }
@@ -453,8 +463,8 @@ impl Chain {
             Ok(()) => Ok(Some(candidate)),
             Err(ApplyError::Storage(err)) => Err(Error::Storage(err)),
             // Deterministic rejection: this envelope can never be canonical.
-            // Drop it before erroring, or every future walk would wedge on
-            // re-refusing it.
+            // Remove it before the error returns. If not, every later walk
+            // refuses it again and stops at it.
             Err(err) => {
                 storage.remove_envelope(child).map_err(Error::Storage)?;
                 Err(err.into())
@@ -463,7 +473,7 @@ impl Chain {
     }
 }
 
-/// Whether `ancestor` lies on the path from `digest` back to the root.
+/// Whether `ancestor` is on the path from `digest` back to the root.
 fn descends<S: Storage>(
     storage: &S,
     digest: EnvelopeDigest,
@@ -482,9 +492,10 @@ fn descends<S: Storage>(
     Ok(false)
 }
 
-/// Removes `root` and every stored descendant from the log, children
-/// before their parent — an interruption must leave no envelope its
-/// parent's children index can no longer name. Returns how many went.
+/// Removes `root` and every stored descendant from the log, children before
+/// their parent. After an interruption, the children index of the parent of
+/// each remaining envelope must still name that envelope. Returns the number
+/// of envelopes removed.
 fn remove_subtree<S: Storage>(
     storage: &mut S,
     root: EnvelopeDigest,
@@ -566,9 +577,9 @@ mod tests {
         ))
     }
 
-    /// Signs `envelope`'s signature digest and files it under the signer's
-    /// key id. Attaching a signature never changes that digest, so this
-    /// composes however many times.
+    /// Signs the signature digest of `envelope` and files the signature under
+    /// the key id of the signer. A new signature never changes that digest,
+    /// so this function can be called any number of times.
     fn sign(envelope: Envelope, signing: &SigningKey) -> Envelope {
         let digest = envelope.signature_digest().unwrap();
         let signature = Signature::Ed25519(Ed25519Signature::from_bytes(
@@ -577,7 +588,7 @@ mod tests {
         envelope.with_signature(public_key(signing).id(), signature)
     }
 
-    /// A chain whose genesis already trusts `keys`.
+    /// A chain with a genesis that already trusts `keys`.
     fn signed_setup(keys: impl IntoIterator<Item = Key>) -> (MemStorage, Chain) {
         let trusted = Value::Map(
             keys.into_iter()
@@ -600,7 +611,7 @@ mod tests {
     }
 
     /// The status is computed before the envelope is persisted, so the
-    /// walk reads a weight rather than an `Unchecked` placeholder.
+    /// walk reads a weight, not an `Unchecked` placeholder.
     #[test]
     fn inserting_persists_the_verification_status() {
         let alice = SigningKey::from([1u8; 32]);
@@ -621,7 +632,7 @@ mod tests {
         );
     }
 
-    /// Genesis is verified against the key set it installs itself.
+    /// Genesis is verified against the key set that genesis itself installs.
     #[test]
     fn init_verifies_against_its_own_checkpoint() {
         let (store, chain) = signed_setup([]);
@@ -635,8 +646,8 @@ mod tests {
         );
     }
 
-    /// The payoff: at a fork the heavier envelope wins, whichever way the
-    /// digests happen to fall — signature weight outranks the tiebreak.
+    /// At a fork, the heavier envelope wins, whatever the order of the
+    /// digests. Signature weight has priority over the tiebreak.
     #[test]
     fn the_heavier_fork_wins_regardless_of_digest() {
         let alice = SigningKey::from([1u8; 32]);
@@ -646,9 +657,9 @@ mod tests {
         let heavy_unsigned = set(head, "a", "heavy");
         let heavy = sign(heavy_unsigned.clone(), &alice);
 
-        // Pick the unsigned sibling so that it outranks the signed one on
-        // the digest tiebreak — a weightless walk would choose it, so the
-        // signed one can only win on weight.
+        // Make the unsigned sibling win the digest tiebreak over the signed
+        // sibling. A walk without weights would select the unsigned sibling,
+        // so the signed sibling can win only by weight.
         let light = (0..64)
             .map(|n| set(head, "a", &format!("light{n}")))
             .find(|light| digest(light) > digest(&heavy))
@@ -664,9 +675,9 @@ mod tests {
         );
     }
 
-    /// A signature that does not verify is a refusal, not a weightless
-    /// envelope: it never reaches the log, so no fork can be fought over
-    /// it, and the error names the keys that failed.
+    /// A signature that does not verify causes a refusal. The envelope does
+    /// not get zero weight: it never goes into the log, so it cannot compete
+    /// at a fork. The error names the keys that failed.
     #[test]
     fn a_failed_signature_is_refused() {
         let alice = SigningKey::from([1u8; 32]);
@@ -694,9 +705,10 @@ mod tests {
         );
     }
 
-    /// Re-offering an envelope the log already holds must not disturb the
-    /// status it was stored with — a peer's copy arrives `Unchecked`, and
-    /// taking it would silently drop the envelope's weight to zero.
+    /// If an envelope that is already in the log arrives again, its stored
+    /// status must not change. A copy from a peer arrives `Unchecked`. If the
+    /// chain stored that copy, the weight of the envelope would silently
+    /// become zero.
     #[test]
     fn re_inserting_does_not_downgrade_a_stored_status() {
         let alice = SigningKey::from([1u8; 32]);
@@ -720,9 +732,9 @@ mod tests {
         );
     }
 
-    /// Compaction can prune the version an envelope's weight was taken
-    /// from. Re-offered after that, it cannot be verified — so it is not
-    /// taken into the log at all, rather than taken in at zero.
+    /// Compaction can prune the version that the weight of an envelope came
+    /// from. If the envelope arrives again after that, it cannot be verified.
+    /// Thus the chain does not put it into the log, not even at zero weight.
     #[test]
     fn an_envelope_that_cannot_be_verified_is_not_stored() {
         let alice = SigningKey::from([1u8; 32]);
@@ -738,8 +750,8 @@ mod tests {
         let bd = digest(&b);
         chain.insert(&mut store, b.clone()).unwrap();
 
-        // Compaction keeps the root and the tip; the middle version goes,
-        // and the tip's envelope leaves the log with it.
+        // Compaction keeps the root and the tip. It removes the middle
+        // version, and it also removes the envelope of the tip from the log.
         store.retain(&[root, bd]).unwrap();
         store.remove_envelope(bd).unwrap();
         assert!(!store.contains_version(digest(&a)).unwrap());
@@ -752,16 +764,16 @@ mod tests {
             store.envelope(bd).unwrap().is_none(),
             "an unverifiable envelope must not enter the log"
         );
-        // The cost of refusing: with its envelope out of the log, the
-        // tip is unreachable to the walk, so the head falls back to the
-        // last envelope the log still holds.
+        // This is the cost of the refusal. The envelope of the tip is not in
+        // the log, so the walk cannot reach the tip. The head moves back to
+        // the last envelope in the log.
         assert_eq!(chain.head(), digest(&a));
     }
 
-    /// A chain replayed from the wire carries no verification statuses,
-    /// so `replay` has to verify each envelope itself — otherwise a chain
-    /// that satisfied its own thresholds when it was written refuses to
-    /// replay, every envelope failing the floor it once cleared.
+    /// A chain replayed from the wire has no verification statuses, so
+    /// `replay` must verify each envelope itself. If not, a chain that met
+    /// its thresholds when it was written refuses to replay: each envelope
+    /// fails the minimum that it met before.
     #[test]
     fn replay_verifies_envelopes_it_receives_unverified() {
         let alice = SigningKey::from([1u8; 32]);
@@ -781,8 +793,8 @@ mod tests {
         chain.insert(&mut store, next.clone()).unwrap();
         assert_eq!(chain.head(), digest(&next));
 
-        // Exactly what a peer receives: decoded from the wire, so every
-        // status is back to `Unchecked`.
+        // This is what a peer receives. The envelopes are decoded from the
+        // wire, so every status is `Unchecked` again.
         let root = store.envelope(chain.root()).unwrap().unwrap();
         let received: Vec<Envelope> = [&root, &floor, &next]
             .into_iter()
@@ -808,7 +820,7 @@ mod tests {
         }
     }
 
-    /// The namespace key a `SetNamespace` envelope writes.
+    /// The namespace key that a `SetNamespace` envelope writes.
     fn key_of(envelope: &Envelope) -> NamespaceKey {
         match envelope.payload() {
             Msg::SetNamespace(set) => set.key.clone(),
@@ -833,8 +845,8 @@ mod tests {
         assert!(has(&store, &chain, &key("a")));
     }
 
-    /// Of two children contesting one parent, the higher digest wins; the
-    /// loser arriving second changes nothing.
+    /// Of two children of one parent, the higher digest wins. If the loser
+    /// arrives second, it changes nothing.
     #[test]
     fn a_losing_fork_leaves_the_head_alone() {
         let (mut store, mut chain) = setup();
@@ -851,8 +863,8 @@ mod tests {
         assert!(!has(&store, &chain, &key_of(&loser)));
     }
 
-    /// The winner arriving second reorgs the head: the loser's write is
-    /// rolled back, the winner's takes its place.
+    /// If the winner arrives second, it reorgs the head. The write of the
+    /// loser is rolled back, and the write of the winner replaces it.
     #[test]
     fn a_winning_fork_reorgs_the_head() {
         let (mut store, mut chain) = setup();
@@ -871,8 +883,8 @@ mod tests {
         assert!(!has(&store, &chain, &key_of(&loser)));
     }
 
-    /// One winning digest at the fork beats any number of descendants on
-    /// the other side — there is no notion of chain length.
+    /// One winning digest at the fork wins over any number of descendants on
+    /// the other side. Chain length is not a factor.
     #[test]
     fn a_longer_losing_branch_stays_losing() {
         let (mut store, mut chain) = setup();
@@ -893,11 +905,11 @@ mod tests {
         );
         assert_eq!(chain.head(), digest(&winner));
 
-        // Growing the losing branch further changes nothing…
+        // More envelopes on the losing branch change nothing…
         let more = set(digest(&tail), "d", "4");
         assert_eq!(chain.insert(&mut store, more).unwrap(), Insert::Unchanged);
 
-        // …while the winning branch extends normally.
+        // …but the winning branch extends normally.
         let next = set(chain.head(), "e", "5");
         assert_eq!(
             chain.insert(&mut store, next.clone()).unwrap(),
@@ -906,9 +918,8 @@ mod tests {
         assert_eq!(chain.head(), digest(&next));
     }
 
-    /// Sync transmits parent-first from the intersection point, so a
-    /// parent the log doesn't hold is a protocol breach, not a gap to
-    /// buffer around.
+    /// Sync sends parents first from the intersection point. Thus a parent
+    /// that is not in the log is a protocol violation, not a gap to buffer.
     #[test]
     fn an_unknown_parent_is_rejected() {
         let (mut store, mut chain) = setup();
@@ -924,7 +935,7 @@ mod tests {
         );
         assert_eq!(chain.head(), chain.root(), "head must not move");
 
-        // Delivered in order, both land.
+        // If they are delivered in order, both are stored.
         chain.insert(&mut store, parent).unwrap();
         assert_eq!(
             chain.insert(&mut store, child.clone()).unwrap(),
@@ -933,8 +944,8 @@ mod tests {
         assert_eq!(chain.head(), digest(&child));
     }
 
-    /// When the parent's state is at hand, an envelope that fails to apply
-    /// is refused with the failure itself — and never stored.
+    /// If the state of the parent is available, an envelope that fails to
+    /// apply is refused with the failure as the error, and is not stored.
     #[test]
     fn an_invalid_envelope_is_refused_at_the_door() {
         let (mut store, mut chain) = setup();
@@ -951,16 +962,16 @@ mod tests {
         assert_eq!(chain.head(), chain.root(), "head must not move");
     }
 
-    /// A parent whose version was pruned can't back a trial apply, so its
-    /// children are refused rather than stored unvalidated.
+    /// A trial apply cannot use a parent with a pruned version. Thus the
+    /// children of that parent are refused, not stored without validation.
     #[test]
     fn a_pruned_parent_refuses_new_children() {
         let (mut store, mut chain) = setup();
         let parent = set(chain.head(), "a", "1");
         chain.insert(&mut store, parent.clone()).unwrap();
 
-        // Prune every version but the root; the parent survives only in
-        // the log.
+        // Prune all versions except the root. The parent stays only in the
+        // log.
         store.retain(&[chain.root()]).unwrap();
 
         let child = set(digest(&parent), "b", "2");
@@ -976,18 +987,18 @@ mod tests {
         assert_eq!(chain.head(), digest(&parent), "head must not move");
     }
 
-    /// `insert` stores only validated envelopes, but the walk stays
-    /// defensive: an invalid envelope that reached the log some other way
-    /// and wins its fork is dropped, its failure surfaces as the error,
-    /// and only the next walk adopts the surviving sibling.
+    /// `insert` stores only validated envelopes, but the walk still checks.
+    /// An invalid envelope can get into the log by another route and win its
+    /// fork. The walk then removes it and returns its failure as the error.
+    /// Only the next walk adopts the remaining sibling.
     #[test]
     fn the_walk_drops_an_invalid_envelope_from_the_log() {
         let (mut store, mut chain) = setup();
         let bad = delete(chain.head(), "nope");
         store.put_envelope(digest(&bad), bad.clone()).unwrap();
 
-        // Grind until the valid sibling loses the digest race, so the
-        // walk must adjudicate `bad` before reaching it.
+        // Try values until the valid sibling loses the digest tiebreak. Then
+        // the walk must judge `bad` before it gets to the valid sibling.
         let good = (0..)
             .map(|i| set(chain.head(), "a", &format!("v{i}")))
             .find(|e| digest(e) < digest(&bad))
@@ -1001,7 +1012,7 @@ mod tests {
         assert_eq!(store.envelope(digest(&bad)).unwrap(), None, "dropped");
         assert_eq!(chain.head(), chain.root(), "walk aborted at the fault");
 
-        // `good` was stored before the fault; the next walk reaches it.
+        // `good` was stored before the fault. The next walk gets to it.
         assert_eq!(
             chain.insert_batch(&mut store, core::iter::empty()).unwrap(),
             Insert::Extended
@@ -1021,17 +1032,17 @@ mod tests {
         );
         assert_eq!(chain.head(), digest(&envelope));
 
-        // Even the chain's own Init is refused rather than deduped —
-        // Init envelopes never travel through insert.
+        // The Init of the chain itself is also refused, not deduplicated.
+        // Init envelopes never go through insert.
         assert!(matches!(
             chain.insert(&mut store, init()),
             Err(Error::Apply(ApplyError::UnexpectedInit))
         ));
     }
 
-    /// Chains share a store: an envelope stored by one is a duplicate to
-    /// the other's log, but a lagging cursor must still fold it in
-    /// rather than staying stale behind [`Insert::Duplicate`].
+    /// Two chains share a store. An envelope that one chain stores is a
+    /// duplicate in the log of the other chain. But a cursor that is behind
+    /// must still fold it in, and not stay stale behind [`Insert::Duplicate`].
     #[test]
     fn a_duplicate_still_advances_a_lagging_chain() {
         let mut store = MemStorage::default();
@@ -1048,15 +1059,15 @@ mod tests {
         );
         assert_eq!(follower.head(), leader.head());
 
-        // Caught up, the same envelope is a true duplicate.
+        // After the cursor catches up, the same envelope is a true duplicate.
         assert_eq!(
             follower.insert(&mut store, envelope).unwrap(),
             Insert::Duplicate
         );
     }
 
-    /// A *different* `Init` starts a different chain; it cannot be folded
-    /// into this one.
+    /// A *different* `Init` starts a different chain. It cannot be folded
+    /// into this chain.
     #[test]
     fn a_second_init_is_rejected() {
         let (mut store, mut chain) = setup();
@@ -1088,14 +1099,14 @@ mod tests {
         assert!(has(&store, &chain, &key("c")));
     }
 
-    /// The batch contract is linearity: an envelope that doesn't chain
-    /// onto its predecessor is refused — even one that would have been a
-    /// legal fork on its own.
+    /// A batch must be linear. An envelope that does not chain onto the
+    /// envelope before it is refused, even if it would be a legal fork
+    /// alone.
     #[test]
     fn a_batch_with_a_gap_is_refused() {
         let (mut store, mut chain) = setup();
         let a = set(chain.head(), "a", "1");
-        // Chains onto the root, not onto `a`.
+        // This envelope chains onto the root, not onto `a`.
         let stray = set(chain.head(), "x", "9");
 
         let err = chain
@@ -1115,9 +1126,9 @@ mod tests {
         );
     }
 
-    /// A mid-batch refusal keeps the valid prefix: everything before the
-    /// fault is stored and canonical, the fault and its descendants never
-    /// land.
+    /// A refusal in the middle of a batch keeps the valid prefix. All
+    /// envelopes before the fault are stored and canonical. The fault and
+    /// its descendants are never stored.
     #[test]
     fn a_refused_batch_keeps_its_valid_prefix() {
         let (mut store, mut chain) = setup();
@@ -1138,7 +1149,8 @@ mod tests {
         assert_eq!(store.envelope(digest(&tail)).unwrap(), None, "never stored");
     }
 
-    /// A batch may grow a losing branch: everything is stored, nothing moves.
+    /// A batch can extend a losing branch. All envelopes are stored, and the
+    /// head does not move.
     #[test]
     fn a_losing_batch_leaves_the_head_alone() {
         let (mut store, mut chain) = setup();
@@ -1174,9 +1186,9 @@ mod tests {
         assert_eq!(chain.head(), digest(&next));
     }
 
-    /// Duplicates mixed into a run are folded past silently; the new
-    /// tail decides the outcome. Only a run of nothing but duplicates
-    /// that moved nothing reports [`Insert::Duplicate`].
+    /// Duplicates in a run are silently skipped, and the new tail decides
+    /// the result. Only a run of only duplicates that did not move the head
+    /// reports [`Insert::Duplicate`].
     #[test]
     fn a_batch_resumes_past_duplicates() {
         let (mut store, mut chain) = setup();
@@ -1198,8 +1210,8 @@ mod tests {
         );
     }
 
-    /// An empty batch is a bare re-walk: nothing to store, but a cursor
-    /// lagging a shared store still catches up.
+    /// An empty batch only walks again. It stores nothing, but a cursor that
+    /// is behind a shared store still catches up.
     #[test]
     fn an_empty_batch_just_rewalks() {
         let mut store = MemStorage::default();
@@ -1225,8 +1237,8 @@ mod tests {
         assert_eq!(follower.head(), leader.head());
     }
 
-    /// One batch lands exactly where the same envelopes inserted one at
-    /// a time do — the batch is an optimization, not new semantics.
+    /// One batch gives the same result as the same envelopes inserted one
+    /// at a time. The batch is an optimization, not new semantics.
     #[test]
     fn a_batch_matches_one_at_a_time_insertion() {
         let root = digest(&init());
@@ -1262,8 +1274,8 @@ mod tests {
         }))
     }
 
-    /// Config is namespace data like any other: it follows the canonical
-    /// branch, so a reorg can change what's in force.
+    /// Config is namespace data, as all other data is. It follows the
+    /// canonical branch, so a reorg can change the config that applies.
     #[test]
     fn config_follows_the_canonical_branch() {
         let (mut store, mut chain) = setup();
@@ -1287,8 +1299,8 @@ mod tests {
         assert_eq!(chain.min_keep_minutes(&store).unwrap(), minutes(&winner));
     }
 
-    /// Everything durable lives in the store, so a chain reopened from
-    /// its root digest alone stands exactly where the original did.
+    /// All durable data is in the store. Thus a chain reopened from only its
+    /// root digest is at exactly the same position as the original.
     #[test]
     fn open_rederives_the_canonical_head() {
         let (mut store, mut chain) = setup();
@@ -1305,8 +1317,9 @@ mod tests {
         assert_eq!(reopened.min_keep_minutes(&store).unwrap(), 42);
     }
 
-    /// Reopening survives pruned mid-chain versions: what `retain` drops
-    /// is re-derived from the envelope log.
+    /// A reopen works when versions in the middle of the chain were pruned.
+    /// The chain derives the versions that `retain` removed again from the
+    /// envelope log.
     #[test]
     fn open_rebuilds_pruned_versions_from_the_log() {
         let (mut store, mut chain) = setup();
@@ -1315,7 +1328,7 @@ mod tests {
         let second = set(chain.head(), "b", "2");
         chain.insert(&mut store, second).unwrap();
 
-        // Keep only the root; the two applied versions are re-derived.
+        // Keep only the root. The two applied versions are derived again.
         storage::Storage::retain(&mut store, &[chain.root()]).unwrap();
 
         let reopened = Chain::open(&mut store, chain.root()).unwrap();
@@ -1324,9 +1337,9 @@ mod tests {
         assert!(has(&store, &reopened, &key("b")));
     }
 
-    /// Convergence: every parent-first arrival order of the same
-    /// envelopes ends at the same head with the same state — the
-    /// property sync depends on.
+    /// Convergence: each arrival order of the same envelopes, parents first,
+    /// ends at the same head with the same state. Sync depends on this
+    /// property.
     #[test]
     fn arrival_order_does_not_matter() {
         let root = digest(&init());
@@ -1335,7 +1348,7 @@ mod tests {
         let c = set(digest(&a), "c", "3");
         let envelopes = [a, b, c];
 
-        // Every order that delivers `a` before its child `c`.
+        // Each order that delivers `a` before its child `c`.
         let outcomes: Vec<_> = [[0, 1, 2], [0, 2, 1], [1, 0, 2]]
             .iter()
             .map(|order| {
@@ -1351,7 +1364,7 @@ mod tests {
     }
 
     /// A linear chain to compact: the store, the chain, and the canonical
-    /// digests oldest-first, the root at index 0.
+    /// digests, oldest first, with the root at index 0.
     fn compactable() -> (MemStorage, Chain, Vec<EnvelopeDigest>) {
         let (mut store, mut chain) = setup();
         let mut path = vec![chain.root()];
@@ -1378,15 +1391,15 @@ mod tests {
             assert!(store.envelope(kept).unwrap().is_some());
             assert!(store.contains_version(kept).unwrap());
         }
-        // The state below the cut lives on in the versions above it.
+        // The versions above the cut keep the state from below the cut.
         assert_eq!(
             chain.ledger().namespace(&store, &key("a")).unwrap(),
             Some(ns("1"))
         );
     }
 
-    /// The cut is what a restart reopens from — and the chain keeps
-    /// advancing from there.
+    /// A restart reopens from the cut, and the chain continues to advance
+    /// from there.
     #[test]
     fn a_compacted_chain_reopens_at_the_cut() {
         let (mut store, mut chain, path) = compactable();
@@ -1412,8 +1425,8 @@ mod tests {
         assert!(path.iter().all(|&d| store.envelope(d).unwrap().is_some()));
     }
 
-    /// Everything below the cut goes, dead branches included: the losing
-    /// sibling and the child that grew on it.
+    /// All envelopes below the cut are removed, dead branches included: the
+    /// losing sibling and its child.
     #[test]
     fn compact_prunes_dead_branches_below_the_cut() {
         let (mut store, mut chain) = setup();
@@ -1436,8 +1449,9 @@ mod tests {
         assert!(store.envelope(digest(&next)).unwrap().is_some());
     }
 
-    /// A fork above the cut is still live — its envelope stays, only its
-    /// version is dropped, to be re-derived if it ever wins a walk.
+    /// A fork above the cut is still live. Its envelope stays, and only its
+    /// version is removed. If the fork wins a walk, the version is derived
+    /// again.
     #[test]
     fn a_fork_above_the_cut_survives_the_prune() {
         let (mut store, mut chain, path) = compactable();
@@ -1464,8 +1478,8 @@ mod tests {
         ));
     }
 
-    /// An envelope chaining onto pruned history is refused outright:
-    /// there is no version left to validate it against.
+    /// An envelope that chains onto pruned history is refused immediately:
+    /// no version is available to validate it against.
     #[test]
     fn inserting_below_the_horizon_is_refused() {
         let (mut store, mut chain, path) = compactable();
@@ -1492,14 +1506,14 @@ mod tests {
         );
     }
 
-    /// A prune interrupted part-way leaves everything still reachable
-    /// from the cut, so reopening there and compacting again finishes
-    /// the job.
+    /// After an interrupted prune, the cut can still reach all remaining
+    /// envelopes. Thus a reopen at the cut and a second compaction finish
+    /// the prune.
     #[test]
     fn an_interrupted_prune_resumes() {
         let (mut store, _chain, path) = compactable();
-        // What a crash right after the oldest removal leaves behind: the
-        // root gone, its descendant still in the log.
+        // This is the result of a crash just after the oldest removal: the
+        // root is removed, and its descendant is still in the log.
         store.remove_envelope(path[0]).unwrap();
 
         let mut reopened = Chain::open(&mut store, path[2]).unwrap();
@@ -1516,9 +1530,9 @@ mod tests {
         assert_eq!(chain.compact(&mut store, path[3]).unwrap(), 0);
     }
 
-    /// The cut envelope and the checkpoint of its state reopen to exactly
-    /// that state and keep advancing — how a joiner stands on a chain
-    /// whose beginning no node holds any more.
+    /// The cut envelope and the checkpoint of its state open a chain at
+    /// exactly that state, and the chain continues to advance. A joiner
+    /// uses this to join a chain when no node has the start of the chain.
     #[test]
     fn adopt_resumes_from_a_cut_and_checkpoint() {
         let (store, chain, path) = compactable();
@@ -1535,14 +1549,14 @@ mod tests {
         assert_eq!(joined.head(), cut);
         assert_eq!(joined.ledger().checkpoint(&fresh).unwrap(), checkpoint);
 
-        // The rest of the chain pulls in like any sync.
+        // The remainder of the chain arrives as in any sync.
         let tail = store.envelope(path[4]).unwrap().unwrap();
         joined.insert(&mut fresh, tail).unwrap();
         assert_eq!(joined.head(), chain.head());
     }
 
-    /// An `Init` carries its own state; adopting one with a foreign
-    /// checkpoint would shadow it.
+    /// An `Init` contains its own state. If an `Init` were adopted with a
+    /// different checkpoint, the checkpoint would hide that state.
     #[test]
     fn adopt_refuses_an_init_envelope() {
         let mut store = MemStorage::default();
@@ -1552,8 +1566,8 @@ mod tests {
         ));
     }
 
-    /// The boundary covers adoption too: a handed-over checkpoint can't
-    /// smuggle in a reserved value an update would be refused for.
+    /// Validation at the boundary also applies to adoption. A checkpoint
+    /// cannot add a reserved value that an update would be refused for.
     #[test]
     fn adopt_rejects_an_invalid_reserved_value() {
         let (store, _, path) = compactable();

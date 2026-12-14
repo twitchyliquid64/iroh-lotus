@@ -34,15 +34,15 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            // Nowhere left to report a failure to report.
+            // If the report fails, there is no other place to report the failure.
             let _ = e.report(format, &mut std::io::stderr());
             ExitCode::FAILURE
         }
     }
 }
 
-/// Resolves on the first interrupt or terminate signal; never, where the
-/// signals cannot be listened for — a mount then stays until killed.
+/// Resolves on the first interrupt or terminate signal. If it cannot listen for the
+/// signals, it never resolves, and a mount stays until the process is killed.
 async fn interrupted() {
     let (Ok(mut interrupt), Ok(mut terminate)) = (
         signal(SignalKind::interrupt()),

@@ -1,28 +1,30 @@
-//! Showing the value an envelope writes.
+//! Shows the value that an envelope writes.
 //!
-//! A preview, never a serialization: a value runs from an integer to a
-//! whole checkpoint, so what fits is written out JSON-shaped and what
-//! does not is elided. A reader who needs the value itself asks for JSON.
+//! This is a preview, not a serialization. A value can be as small as an
+//! integer or as large as a whole checkpoint. The part that fits is written
+//! in a JSON shape, and the remainder is elided. A reader who needs the full
+//! value must ask for JSON.
 
 use core::fmt::Write as _;
 
 use wire::msg::Value;
 
-/// Columns a preview line may fill, past the label a stanza pads to.
+/// The number of columns a preview line can fill, after the padded label of the stanza.
 const WIDTH: usize = 60;
 
-/// Lines one preview may run to, its elisions counted.
+/// The maximum number of lines in one preview, including the elision lines.
 const LINES: usize = 8;
 
-/// Spaces one level of nesting indents by.
+/// The number of spaces for one level of nesting.
 const INDENT: usize = 2;
 
-/// Columns a leaf is never elided below, however deep it sits: a value
-/// cut to nothing says less than a line that runs long.
+/// The minimum number of columns for an elided leaf, at all depths. A long
+/// line gives more information than a value that is cut to nothing.
 const MIN_LEAF: usize = 16;
 
-/// The lines `value` previews as, `prefix` opening the first: one line
-/// where the whole of it fits, broken and elided where it does not.
+/// Returns the preview lines of `value`, with `prefix` at the start of the
+/// first line. If the whole value fits, the preview is one line. If not, the
+/// value is broken over lines and elided.
 pub(crate) fn preview(prefix: &str, value: &Value) -> Vec<String> {
     let mut lines = lines(value, width(prefix), 0, LINES);
     if let Some(first) = lines.first_mut() {
@@ -31,13 +33,13 @@ pub(crate) fn preview(prefix: &str, value: &Value) -> Vec<String> {
     lines
 }
 
-/// The lines a labelled list of values previews as, the whole list under
-/// one budget and each value under an equal share of it.
+/// Returns the preview lines of a labelled list of values. The whole list
+/// has one line budget, and each value gets an equal share of it.
 ///
-/// A genesis names every namespace in the ledger, and a stanza has no
-/// more room for all of them together than it has for one large value.
-/// The share is what keeps the first namespace from spending the lines
-/// the rest of them are shown in.
+/// A genesis names every namespace in the ledger. A stanza has the same room
+/// for all of these namespaces together as for one large value. The share
+/// prevents the first namespace from using the lines that the other
+/// namespaces need.
 pub(crate) fn previews<'a>(
     values: impl ExactSizeIterator<Item = (String, &'a Value)>,
 ) -> Vec<String> {
@@ -45,15 +47,15 @@ pub(crate) fn previews<'a>(
     entries(values, 0, LINES, share, Separated::No)
 }
 
-/// Whether a list carries JSON's separator between its entries.
+/// Whether a list has the JSON separator between its entries.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum Separated {
     Yes,
     No,
 }
 
-/// The lines `value` renders to: the first starting at column `start`,
-/// the rest indented to `indent`, `budget` of them at most.
+/// Returns the lines of `value`. The first line starts at column `start`.
+/// The other lines are indented to `indent`. There are at most `budget` lines.
 fn lines(value: &Value, start: usize, indent: usize, budget: usize) -> Vec<String> {
     let room = WIDTH.saturating_sub(start);
 
@@ -63,9 +65,9 @@ fn lines(value: &Value, start: usize, indent: usize, budget: usize) -> Vec<Strin
     }
 
     match value {
-        // An array of leaves is a list rather than a record: broken over
-        // lines it spends one a value and so shows fewer of them than the
-        // single elided line does.
+        // An array of leaves is a list, not a record. Broken over lines, it
+        // uses one line for each value, so it shows fewer values than one
+        // elided line.
         Value::Array(items) if items.iter().all(is_leaf) => vec![elide(&one_line, room)],
         Value::Map(fields) if breakable(fields.len(), budget) => container(
             ('{', '}'),
@@ -81,33 +83,36 @@ fn lines(value: &Value, start: usize, indent: usize, budget: usize) -> Vec<Strin
             indent,
             budget,
         ),
-        // Elided inside its quotes rather than after them: a string that
-        // ends mid-escape reads as a broken value rather than a cut one.
+        // Elide inside the quotes, not after them. A string that ends in the
+        // middle of an escape looks like a broken value, not a cut value.
         Value::String(text) => vec![quoted(&elide(text, room.saturating_sub(2)))],
-        // Whatever is left has no room to be broken up: what a container
-        // holds says more than a count of how much it holds, so the one
-        // line it gets carries as much of the value as fits.
+        // There is no room to break the remaining values. The contents of a
+        // container give more information than a count of its entries, so
+        // the one line contains as much of the value as fits.
         _ => vec![elide(&one_line, room)],
     }
 }
 
-/// Whether a container of `total` entries is worth breaking over
-/// `budget` lines: an opener and a closer, a line for something real
-/// inside them, and — where more than one entry is in play — a line for
-/// the count of what was left out. Three lines carrying only that count
-/// say less than the one line an elided value gets.
+/// Whether it is useful to break a container of `total` entries over
+/// `budget` lines. This needs these lines:
+///  - an opener and a closer,
+///  - a line for an entry inside them,
+///  - if there is more than one entry, a line for the count of the omitted entries.
+///
+/// Three lines that contain only that count give less information than one
+/// elided line.
 fn breakable(total: usize, budget: usize) -> bool {
     budget >= 3 + usize::from(total > 1)
 }
 
-/// Whether `value` is one a path stops at — the containers are the two a
-/// preview can break over lines.
+/// Whether `value` is a leaf, where a path stops. The two container types are
+/// the values that a preview can break over lines.
 fn is_leaf(value: &Value) -> bool {
     !matches!(value, Value::Array(_) | Value::Map(_))
 }
 
-/// Breaks a container over its entries, one line each where they fit,
-/// between an opener and a closer that hold a line back each.
+/// Breaks a container over its entries, one line for each entry if it fits.
+/// The entries are between an opener and a closer, which use one line each.
 fn container<'a>(
     (open, close): (char, char),
     values: impl ExactSizeIterator<Item = (String, &'a Value)>,
@@ -115,8 +120,8 @@ fn container<'a>(
     budget: usize,
 ) -> Vec<String> {
     let inside = budget - 2;
-    // No share inside a container: what it holds is one value, and the
-    // lines belong to whichever part of it needs them first.
+    // There is no share inside a container. Its contents are one value, and
+    // the part of it that needs the lines first gets them.
     let mut out = vec![open.to_string()];
     out.extend(entries(
         values,
@@ -129,9 +134,9 @@ fn container<'a>(
     out
 }
 
-/// Writes each of `values` at `indent`, its label opening it, within
-/// `budget` lines for the list and `share` for any one of them. Whatever
-/// is left over when the budget runs out becomes a count of it.
+/// Writes each of `values` at `indent`, with its label at the start. The
+/// list uses at most `budget` lines, and each value uses at most `share`
+/// lines. When the budget is used, the remaining values become a count.
 fn entries<'a>(
     values: impl ExactSizeIterator<Item = (String, &'a Value)>,
     indent: usize,
@@ -144,7 +149,7 @@ fn entries<'a>(
     let mut out: Vec<String> = Vec::new();
 
     for (index, (label, value)) in values.enumerate() {
-        // Whatever follows this entry holds a line back, be it written
+        // Keep one line for the entries after this entry. They are written
         // out or elided into a count.
         let left = budget - out.len();
         let rest = total - index;
@@ -163,9 +168,9 @@ fn entries<'a>(
         .into_iter();
         out.push(format!("{pad}{label}{}", sub.next().unwrap_or_default()));
         out.extend(sub);
-        // Every entry but the last carries a separator — the `… more`
-        // that stands in for a tail included, since the list does go on.
-        // An entry that was itself elided has said so already.
+        // Each entry except the last gets a separator. This includes the
+        // entry before the `… more` line that replaces the tail, because the
+        // list continues. An elided entry already shows its elision.
         let last = out.last_mut().expect("a line was just pushed");
         if separated == Separated::Yes && rest > 1 && !last.ends_with('…') {
             last.push(',');
@@ -175,9 +180,9 @@ fn entries<'a>(
     out
 }
 
-/// Writes `value` on one line, giving up the moment it passes `room`
-/// columns: a value can be a whole checkpoint, and no preview needs the
-/// string for one.
+/// Writes `value` on one line. It stops when the line is longer than `room`
+/// columns. A value can be a whole checkpoint, and no preview needs the full
+/// string for a checkpoint.
 fn write_compact(out: &mut String, value: &Value, room: usize) -> bool {
     if width(out) > room {
         return false;
@@ -190,8 +195,8 @@ fn write_compact(out: &mut String, value: &Value, room: usize) -> bool {
         Value::Bool(flag) => {
             let _ = write!(out, "{flag}");
         }
-        // Angle brackets, because a trusted key is not a value JSON has a
-        // shape for. Its metadata is not a preview's business.
+        // Use angle brackets, because JSON has no shape for a trusted key.
+        // The preview does not show its metadata.
         Value::Key(key) => {
             let _ = write!(out, "<{key}>");
         }
@@ -224,7 +229,7 @@ fn write_compact(out: &mut String, value: &Value, room: usize) -> bool {
     width(out) <= room
 }
 
-/// `text` as a JSON string literal.
+/// Returns `text` as a JSON string literal.
 fn quoted(text: &str) -> String {
     let escaped = text
         .chars()
@@ -243,7 +248,7 @@ fn quoted(text: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// `text` cut to `width` columns, ending in an ellipsis where it was cut.
+/// Returns `text` cut to `width` columns. A cut text ends in an ellipsis.
 fn elide(text: &str, width: usize) -> String {
     let width = width.max(MIN_LEAF);
     match text.chars().count() <= width {
@@ -252,8 +257,9 @@ fn elide(text: &str, width: usize) -> String {
     }
 }
 
-/// The columns `text` occupies. Close enough: nothing here is painted,
-/// and a value wide enough for the difference to matter is elided.
+/// Returns the number of columns of `text`. This is an approximation. The
+/// text here has no colour, and a value that is wide enough to make the
+/// error important is elided.
 fn width(text: &str) -> usize {
     text.chars().count()
 }

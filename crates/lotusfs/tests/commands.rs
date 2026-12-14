@@ -1,11 +1,11 @@
-//! `filerd` and `lotusfs` as an operator and a user run them, in one
-//! process: each command is parsed from its arguments and run through the
-//! same code its binary runs, against a real lotus daemon over its control
-//! socket and real iroh endpoints on loopback.
+//! Runs `filerd` and `lotusfs` as an operator and a user run them, in one
+//! process. Each command is parsed from its arguments and runs through the
+//! same code as its binary. The commands use a real lotus daemon over its
+//! control socket and real iroh endpoints on loopback.
 //!
-//! Nothing is mounted, so nothing is needed of the host. What a mount
-//! would do is covered a layer down: the FUSE layer is driven directly,
-//! as the kernel would drive it.
+//! The tests mount nothing, so they need nothing from the host. The tests
+//! for a mount use the layer below: they call the FUSE layer directly, as
+//! the kernel does.
 
 use std::{
     net::UdpSocket,
@@ -28,25 +28,26 @@ use lotusfs::fuse::Volume;
 use tempfile::TempDir;
 use tokio::{net::UnixListener, sync::oneshot, task::JoinHandle, time::timeout};
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The maximum time for a step before the test treats it as hung. The value
+/// is large because it limits the time of a test failure. It does not
+/// measure anything.
 const GRACE: Duration = Duration::from_secs(30);
 
-/// The inode number of a volume's root.
+/// The inode number of the root of a volume.
 const ROOT: u64 = 1;
 
-/// A lotus daemon, a directory to serve, and somewhere for a filer and a
-/// client to keep their keys.
+/// A lotus daemon, a directory to serve, and a location for the keys of a
+/// filer and a client.
 struct World {
     ledger: Client,
     lotus_state: TempDir,
     volume: TempDir,
     filer_state: TempDir,
     client_state: TempDir,
-    /// The loopback port the filer binds, the same across restarts so a
-    /// ticket made before one is good after it.
+    /// The loopback port that the filer binds. It does not change when the
+    /// filer restarts, so a ticket made before a restart is valid after it.
     port: u16,
-    // Held so the daemon's mainloop outlives the test.
+    // Held so the mainloop of the daemon continues to run until the test ends.
     _handle: ServerHandle,
     _join: JoinHandle<()>,
 }
@@ -58,7 +59,7 @@ struct Filer {
 }
 
 impl Filer {
-    /// Stops the filer as a signal would, and waits for the command to
+    /// Stops the filer as a signal does, and waits for the command to
     /// return.
     async fn stop(self) {
         self.stop.send(()).unwrap();
@@ -117,20 +118,20 @@ impl World {
         .unwrap()
     }
 
-    /// Runs a `filerd` command that returns, and gives what it printed.
+    /// Runs a `filerd` command that returns, and returns its printed output.
     async fn filerd(&self, args: &[&str]) -> Result<String, filerd::cli::Error> {
         let mut out = Vec::new();
         filerd::cli::execute(self.filerd_cli(args), &mut out, std::future::pending()).await?;
         Ok(String::from_utf8(out).unwrap())
     }
 
-    /// Runs a `lotusfs` command that returns, and gives what it printed.
+    /// Runs a `lotusfs` command that returns, and returns its printed output.
     async fn lotusfs(&self, args: &[&str]) -> Result<String, lotusfs::cli::Error> {
         self.lotusfs_fed(args, b"").await
     }
 
-    /// Runs a `lotusfs` command that returns with `stdin` as its standard
-    /// input, and gives what it printed.
+    /// Runs a `lotusfs` command that returns, with `stdin` as its standard
+    /// input. Returns its printed output.
     async fn lotusfs_fed(
         &self,
         args: &[&str],
@@ -147,12 +148,12 @@ impl World {
         Ok(String::from_utf8(out).unwrap())
     }
 
-    /// Starts `filerd run` serving the volume as `scratch`.
+    /// Starts `filerd run`, which serves the volume as `scratch`.
     fn start_filer(&self) -> Filer {
         self.start_filer_on(self.port)
     }
 
-    /// Starts `filerd run` serving the volume as `scratch`, bound to
+    /// Starts `filerd run`, which serves the volume as `scratch` and binds
     /// `port` on loopback.
     fn start_filer_on(&self, port: u16) -> Filer {
         let bind = format!("127.0.0.1:{port}");
@@ -172,7 +173,7 @@ impl World {
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             filerd::cli::execute(cli, &mut std::io::sink(), async {
-                // Dropped or sent, either stops it.
+                // A send or a drop of the sender stops the filer.
                 let _ = stopped.await;
             })
             .await
@@ -180,13 +181,13 @@ impl World {
         Filer { stop, task }
     }
 
-    /// This client's endpoint id, as `lotusfs id` prints it.
+    /// The endpoint id of this client, as `lotusfs id` prints it.
     async fn client_id(&self) -> String {
         self.lotusfs(&["id"]).await.unwrap().trim().to_owned()
     }
 
-    /// Permits this client on `scratch` at `mode`, as an operator would
-    /// in the ledger.
+    /// Gives this client access to `scratch` at `mode` in the ledger, as an
+    /// operator does.
     async fn permit(&self, mode: &str) {
         let client = Value::from_iter([
             ("endpoint_id", self.client_id().await),
@@ -205,8 +206,8 @@ impl World {
         written.expect("the ledger takes the client");
     }
 
-    /// The ticket `filerd ticket scratch` prints, once it names somewhere
-    /// the filer can be dialled.
+    /// The ticket that `filerd ticket scratch` prints, when the ticket
+    /// contains an address at which the filer can be dialled.
     async fn ticket(&self) -> String {
         let listed = |ticket: &str| {
             ticket
@@ -223,9 +224,9 @@ impl World {
         .await
     }
 
-    /// The line `lotusfs ls` prints for the file at `path` in the volume,
-    /// listed as `name`: its permissions and size are the backing
-    /// filesystem's, which the test does not decide.
+    /// The line that `lotusfs ls` prints for the file at `path` in the volume,
+    /// listed as `name`. The permissions and size come from the backing
+    /// filesystem, so the test does not set them.
     fn line(&self, kind: char, path: &str, name: &str) -> String {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(self.volume.path().join(path)).unwrap();
@@ -236,14 +237,14 @@ impl World {
         )
     }
 
-    /// Runs a `lotusfs` command until the filer admits it: what an
-    /// operator writes to the ledger takes a moment to reach the filer.
+    /// Runs a `lotusfs` command until the filer admits it. A change that an
+    /// operator writes to the ledger gets to the filer after a short time.
     async fn admitted(&self, args: &[&str]) -> String {
         eventually(async || self.lotusfs(args).await.ok()).await
     }
 }
 
-/// Tries `step` until it yields something, for as long as [`GRACE`].
+/// Tries `step` until it returns a value, for a maximum of [`GRACE`].
 async fn eventually<T>(mut step: impl AsyncFnMut() -> Option<T>) -> T {
     let started = Instant::now();
     loop {
@@ -255,8 +256,8 @@ async fn eventually<T>(mut step: impl AsyncFnMut() -> Option<T>) -> T {
     }
 }
 
-/// A free loopback UDP port: whatever the OS hands out now is free in a
-/// moment too.
+/// A free loopback UDP port. The test assumes that a port that the OS gives
+/// now is also free a short time later.
 fn free_port() -> u16 {
     UdpSocket::bind("127.0.0.1:0")
         .unwrap()
@@ -269,7 +270,7 @@ fn scratch() -> VolumeName {
     VolumeName::try_new("scratch").unwrap()
 }
 
-/// A session for the volume `ticket` names, at the address it names.
+/// A session for the volume that `ticket` names, at the address in the ticket.
 fn ticket_session(endpoint: &iroh::Endpoint, ticket: &str) -> Session {
     let ticket: Ticket = ticket.parse().unwrap();
     Session::new(endpoint.clone(), ticket.volume, ticket.filer)
@@ -287,11 +288,12 @@ async fn a_volume_goes_from_served_to_read_through_the_commands() {
     std::fs::write(world.volume.path().join("docs/a"), b"a").unwrap();
     let filer = world.start_filer();
 
-    // The filer claims the volume, and any node can print its ticket.
+    // The filer claims the volume, and all nodes can print its ticket.
     let ticket = world.ticket().await;
     assert!(ticket.starts_with("lotusfs1"), "{ticket}");
 
-    // A client the ledger does not list is refused, ticket or no.
+    // The filer refuses a client that is not in the ledger, also if the
+    // client has a ticket.
     let refused = world.lotusfs(&["ls", &ticket]).await.unwrap_err();
     assert!(
         matches!(
@@ -301,7 +303,7 @@ async fn a_volume_goes_from_served_to_read_through_the_commands() {
         "{refused:?}"
     );
 
-    // Listed, it reads.
+    // When the client is in the ledger, it can read.
     world.permit("ro").await;
     let listing = world.admitted(&["ls", &ticket]).await;
     assert_eq!(
@@ -320,7 +322,7 @@ async fn a_volume_goes_from_served_to_read_through_the_commands() {
         "from the filer\n"
     );
 
-    // And what makes no sense says so.
+    // An incorrect command returns an error.
     assert!(matches!(
         world.lotusfs(&["cat", &ticket, "docs"]).await,
         Err(lotusfs::cli::Error::IsDir { .. })
@@ -345,7 +347,7 @@ async fn put_writes_stdin_or_a_local_file_into_a_volume() {
     world.admitted(&["ls", &ticket]).await;
     let on_volume = |path: &str| std::fs::read(world.volume.path().join(path)).unwrap();
 
-    // From standard input, more than one request carries.
+    // Standard input with more data than one request can contain.
     let big: Vec<u8> = (0..MAX_IO_LEN as usize * 2 + 17)
         .map(|i| (i % 251) as u8)
         .collect();
@@ -355,22 +357,22 @@ async fn put_writes_stdin_or_a_local_file_into_a_volume() {
         .unwrap();
     assert!(on_volume("docs/big") == big);
 
-    // Over a longer file, nothing of it is left.
+    // A write over a longer file leaves none of the old contents.
     world
         .lotusfs_fed(&["put", &ticket, "/docs/big"], b"short")
         .await
         .unwrap();
     assert_eq!(on_volume("docs/big"), b"short");
 
-    // `-` is standard input too, and an empty one makes an empty file.
+    // `-` is also standard input. An empty standard input makes an empty file.
     world
         .lotusfs_fed(&["put", &ticket, "empty", "-"], b"")
         .await
         .unwrap();
     assert_eq!(on_volume("empty"), b"");
 
-    // A local file keeps its permissions, and goes into a directory
-    // under its own name.
+    // A local file keeps its permissions, and goes into a directory under
+    // its own name.
     let local = TempDir::new().unwrap();
     let script = local.path().join("run.sh");
     std::fs::write(&script, b"#!/bin/sh\n").unwrap();
@@ -391,7 +393,7 @@ async fn put_writes_stdin_or_a_local_file_into_a_volume() {
         .unwrap();
     assert_eq!(on_volume("copy"), b"#!/bin/sh\n");
 
-    // What makes no sense says so, and writes nothing.
+    // An incorrect command returns an error and writes nothing.
     assert!(matches!(
         world.lotusfs_fed(&["put", &ticket, "docs"], b"x").await,
         Err(lotusfs::cli::Error::IsDir { .. })
@@ -411,7 +413,7 @@ async fn put_writes_stdin_or_a_local_file_into_a_volume() {
         Err(lotusfs::cli::Error::Filer(_))
     ));
 
-    // A client permitted to read only is refused.
+    // The filer refuses a client that has read-only access.
     world.permit("ro").await;
     let refused = eventually(async || {
         world
@@ -453,8 +455,9 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
     std::fs::write(&script, b"#!/bin/sh\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o750)).unwrap();
 
-    // As `find .` lists them: `./`-led, a directory among them, the
-    // destination missing, and more files than run at once.
+    // The list has the format of `find .`: each path starts with `./`, and
+    // one entry is a directory. The destination does not exist, and there
+    // are more files than run at the same time.
     let list = b"./index.html\n./crate/src/lib.rs.html\n./crate/run.sh\n./empty\n";
     let printed = world
         .lotusfs_fed(
@@ -473,7 +476,8 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
     assert_eq!(mode & 0o777, 0o750);
     assert!(world.volume.path().join("docs/v1/empty").is_dir());
 
-    // Each step is printed once; the files in the order they finished.
+    // Each step is printed once. The files are printed in the order in which
+    // they finished.
     let mut lines: Vec<&str> = printed.lines().collect();
     lines.sort_unstable();
     assert_eq!(
@@ -490,8 +494,8 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
         ]
     );
 
-    // Again, from a NUL-separated list file: only what changed is sent,
-    // and no directory is reported made.
+    // Again, from a list file with NUL separators. Only the changed files are
+    // sent, and no directory is reported as made.
     std::fs::write(local.path().join("index.html"), b"<html>2").unwrap();
     let list_file = TempDir::new().unwrap();
     let list = list_file.path().join("list");
@@ -511,9 +515,8 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
     assert_eq!(on_volume("docs/v1/index.html"), b"<html>2");
     assert_eq!(printed, "/docs/v1/index.html\n");
 
-    // Under --json every file is reported, with what was done to it: a
-    // file whose contents the filer holds is not sent again, only given
-    // its mode.
+    // With --json, each file is reported with the action done on it. A file
+    // whose contents the filer has is not sent again. Only its mode is set.
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(local.path().join("crate/src/lib.rs.html"), b"lib2").unwrap();
     let printed = world
@@ -552,8 +555,8 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
     assert_eq!(mode & 0o777, 0o700);
     assert_eq!(on_volume("docs/v1/crate/src/lib.rs.html"), b"lib2");
 
-    // A path that climbs out, or a file that is not there, is refused
-    // before anything is written.
+    // A path that goes outside the directory, or a file that does not exist,
+    // is refused before the command writes anything.
     for (list, refused) in [
         (&b"index.html\n../escape\n"[..], "climbs"),
         (b"index.html\n/etc/passwd\n", "absolute"),
@@ -572,7 +575,7 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
     }
     assert!(!world.volume.path().join("never").exists());
 
-    // A failed write names the file it was putting.
+    // The error of a failed write names the file that it was writing.
     std::fs::write(local.path().join("index.html"), b"<html>3").unwrap();
     world.permit("ro").await;
     let refused = eventually(async || {
@@ -616,7 +619,7 @@ async fn put_of_several_local_files_sends_only_what_changed() {
         at("sub/b.txt").to_str().unwrap().to_owned(),
     );
 
-    // Into a directory made for them, each under its own name.
+    // The files go into a new directory, each under its own name.
     let printed = world
         .lotusfs(&["put", &ticket, "out/new", &a, &b])
         .await
@@ -630,7 +633,7 @@ async fn put_of_several_local_files_sends_only_what_changed() {
         ["/out/", "/out/new/", "/out/new/a.txt", "/out/new/b.txt"]
     );
 
-    // Again, with one changed: only that one is sent.
+    // Again, with one changed file. Only that file is sent.
     std::fs::write(at("a.txt"), b"alpha2").unwrap();
     let printed = world
         .lotusfs(&["put", &ticket, "out/new", &a, &b])
@@ -639,7 +642,8 @@ async fn put_of_several_local_files_sends_only_what_changed() {
     assert_eq!(printed, "/out/new/a.txt\n");
     assert_eq!(on_volume("out/new/a.txt"), b"alpha2");
 
-    // One alone, unchanged, under another name: sent, then kept.
+    // One unchanged file under a different name. The first put sends it, and
+    // the second put keeps it.
     for action in ["wrote", "kept"] {
         let printed = world
             .lotusfs(&["put", "--json", &ticket, "out/renamed", &b])
@@ -653,7 +657,7 @@ async fn put_of_several_local_files_sends_only_what_changed() {
     }
     assert_eq!(on_volume("out/renamed"), b"beta");
 
-    // What makes no sense says so before the volume is touched.
+    // An incorrect command returns an error before it touches the volume.
     std::fs::write(at("b.txt"), b"another beta").unwrap();
     let other_b = at("b.txt").to_str().unwrap().to_owned();
     let sub = at("sub").to_str().unwrap().to_owned();
@@ -705,7 +709,7 @@ async fn mkdir_makes_a_directory_and_with_parents_the_way_to_it() {
     world.lotusfs(&["mkdir", &ticket, "docs/a/"]).await.unwrap();
     assert!(is_dir("docs/a"));
 
-    // Without --parents, a missing parent or a name taken is a failure.
+    // Without --parents, a missing parent or a name that exists is a failure.
     assert_eq!(
         errno(world.lotusfs(&["mkdir", &ticket, "x/y"]).await),
         Some(Errno::NotFound)
@@ -720,7 +724,8 @@ async fn mkdir_makes_a_directory_and_with_parents_the_way_to_it() {
         Some(Errno::Exists)
     );
 
-    // With it, the way is made and what is there already is fine.
+    // With --parents, the missing parents are made, and a directory that
+    // exists is not an error.
     world
         .lotusfs(&["mkdir", &ticket, "-p", "docs/a/b/c"])
         .await
@@ -732,7 +737,7 @@ async fn mkdir_makes_a_directory_and_with_parents_the_way_to_it() {
         .unwrap();
     world.lotusfs(&["mkdir", &ticket, "-p", "/"]).await.unwrap();
 
-    // But a file in the way is not a directory.
+    // But a file on the path is not a directory.
     assert_eq!(
         errno(world.lotusfs(&["mkdir", &ticket, "-p", "file/sub"]).await),
         Some(Errno::NotDir)
@@ -742,7 +747,7 @@ async fn mkdir_makes_a_directory_and_with_parents_the_way_to_it() {
         Some(Errno::NotDir)
     );
 
-    // A client permitted to read only is refused.
+    // The filer refuses a client that has read-only access.
     world.permit("ro").await;
     let refused =
         eventually(async || world.lotusfs(&["mkdir", &ticket, "never"]).await.err()).await;
@@ -774,12 +779,12 @@ async fn rm_removes_a_file_but_not_a_directory() {
     world.lotusfs(&["rm", &ticket, "/docs/a"]).await.unwrap();
     assert!(!at("docs/a").exists());
 
-    // A symlink goes, and what it named stays.
+    // The symlink is removed, and its target stays.
     world.lotusfs(&["rm", &ticket, "link"]).await.unwrap();
     assert!(at("link").symlink_metadata().is_err());
     assert_eq!(std::fs::read(at("kept")).unwrap(), b"kept");
 
-    // A directory, the root among them, is refused and stays.
+    // A directory, also the root, is refused and stays.
     for dir in ["docs", "/"] {
         assert!(matches!(
             world.lotusfs(&["rm", &ticket, dir]).await,
@@ -797,7 +802,7 @@ async fn rm_removes_a_file_but_not_a_directory() {
         "{missing:?}"
     );
 
-    // A client permitted to read only is refused.
+    // The filer refuses a client that has read-only access.
     world.permit("ro").await;
     let refused = eventually(async || world.lotusfs(&["rm", &ticket, "kept"]).await.err()).await;
     assert!(
@@ -878,7 +883,7 @@ async fn chmod_sets_the_permissions_it_is_given() {
         .unwrap();
     assert_eq!(mode("docs"), 0o700);
 
-    // A mode that is not octal is refused before anything is asked.
+    // A mode that is not octal is refused before the command sends a request.
     assert!(
         lotusfs::cli::Cli::try_parse_from(["lotusfs", "chmod", "scratch", "u+x", "docs"]).is_err()
     );
@@ -914,7 +919,8 @@ async fn every_command_reports_in_json_when_asked() {
     let again = run(&["mkdir", "--json", &ticket, "-p", "docs/a"]).await;
     assert_eq!(again["created"], json!(false));
 
-    // A failure, too, reported as `lotusfs` reports it on standard error.
+    // A failure is also reported, in the format that `lotusfs` uses on
+    // standard error.
     let refused = world
         .lotusfs_fed(&["put", "--json", &ticket, "docs/a/"], b"")
         .await
@@ -989,7 +995,8 @@ async fn ls_json_lists_a_directory_or_describes_a_file() {
         )
         .unwrap()
     };
-    // What the backing filesystem says of `path`, as an entry shows it.
+    // The attributes of `path` in the backing filesystem, in the form of an
+    // entry.
     let backing = |path: &str| {
         let meta = std::fs::symlink_metadata(at(path)).unwrap();
         (
@@ -998,8 +1005,8 @@ async fn ls_json_lists_a_directory_or_describes_a_file() {
         )
     };
 
-    // A directory: every entry, in name order, each with its kind and
-    // what the backing filesystem holds.
+    // A directory: all entries, in name order, each with its kind and its
+    // attributes from the backing filesystem.
     let listing = ls("docs").await;
     let entries = listing.as_array().unwrap();
     let shown: Vec<_> = entries
@@ -1027,16 +1034,16 @@ async fn ls_json_lists_a_directory_or_describes_a_file() {
     assert_eq!(entries[2]["mode"], json!("0640"));
     assert_eq!(entries[2]["size"], json!(12));
 
-    // A file: one entry, named as it was asked for.
+    // A file: one entry, with the name that the request used.
     let file = ls("/docs/notes.txt").await;
     assert_eq!(file.as_array().unwrap().len(), 1);
     assert_eq!(file[0]["name"], json!("/docs/notes.txt"));
     assert_eq!(file[0]["kind"], json!("file"));
 
-    // An empty directory is an empty array, not nothing.
+    // An empty directory is an empty array, not no output.
     assert_eq!(ls("docs/empty").await, json!([]));
 
-    // A path that leads nowhere fails, and says why.
+    // A path that does not exist fails, and the error gives the reason.
     let missing = world
         .lotusfs(&["ls", "--json", &ticket, "docs/missing"])
         .await
@@ -1061,10 +1068,10 @@ async fn a_ticket_for_a_volume_nobody_serves_is_refused() {
     ));
 }
 
-/// What a mount does, without the mount: the FUSE layer driven as the
-/// kernel drives it, by inode number, over the endpoint and ticket the
-/// commands produce — through a restart of the filer, which forgets where
-/// every file is.
+/// Tests the work of a mount without a mount. The test calls the FUSE layer
+/// as the kernel does, by inode number, over the endpoint and ticket that the
+/// commands make. The filer restarts during the test and forgets the
+/// location of each file.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fuse_layer_works_a_volume_through_a_filer_restart() {
     let world = World::new().await;
@@ -1094,7 +1101,7 @@ async fn the_fuse_layer_works_a_volume_through_a_filer_restart() {
         })
     };
 
-    // A file two directories down, larger than one request carries.
+    // A file two directories down, larger than one request can contain.
     let docs = volume.entry(ROOT, name("docs"), mkdir).await.unwrap();
     let deep = volume
         .entry(docs.node.ino(), name("deep"), mkdir)
@@ -1122,7 +1129,7 @@ async fn the_fuse_layer_works_a_volume_through_a_filer_restart() {
         .unwrap();
     assert!(read == contents, "read back {} bytes", read.len());
 
-    // Listed, moved, and found where it went.
+    // The file is listed, moved, and found at its new location.
     let listed = volume.list(deep.node.ino()).await.unwrap();
     assert_eq!(
         listed
@@ -1137,9 +1144,9 @@ async fn the_fuse_layer_works_a_volume_through_a_filer_restart() {
         .unwrap();
     assert!(world.volume.path().join("docs/moved").exists());
 
-    // The filer restarts and knows no node. The kernel still holds its
-    // inode numbers, and they still work: the file where it moved to,
-    // and a directory two levels down.
+    // The filer restarts and knows no node. The kernel still has its inode
+    // numbers, and they still work: the file at its new location, and a
+    // directory two levels down.
     filer.stop().await;
     let filer = world.start_filer();
     let after = timeout(GRACE, volume.read(file.node.ino(), 4321, 10))
@@ -1153,12 +1160,13 @@ async fn the_fuse_layer_works_a_volume_through_a_filer_restart() {
         .unwrap();
     assert!(world.volume.path().join("docs/deep/after").exists());
 
-    // A file removed behind the kernel's back is stale, not someone else's.
+    // A file that is removed without the kernel knowing is stale. Its inode
+    // number does not reach a different file.
     std::fs::remove_file(world.volume.path().join("docs/deep/after")).unwrap();
     let stale = volume.read(made.node.ino(), 0, 1).await.unwrap_err();
     assert_eq!(stale.code(), fuser::Errno::ESTALE.code());
 
-    // The filer's refusals reach the kernel as the errno they mean.
+    // The kernel gets each refusal from the filer as the matching errno.
     let missing = volume
         .done(ROOT, |parent| {
             Request::Unlink(Unlink {
@@ -1170,11 +1178,11 @@ async fn the_fuse_layer_works_a_volume_through_a_filer_restart() {
         .unwrap_err();
     assert_eq!(missing.code(), fuser::Errno::ENOENT.code());
 
-    // Once the kernel forgets a node, its number means nothing.
+    // After the kernel forgets a node, its number is not valid.
     volume.forget(file.node.ino(), 1);
     let forgotten = volume.read(file.node.ino(), 0, 1).await.unwrap_err();
     assert_eq!(forgotten.code(), fuser::Errno::ESTALE.code());
-    // And looking it up again makes it known again.
+    // A new lookup makes the node known again.
     let found = volume
         .entry(docs.node.ino(), name("moved"), |parent, name| {
             Request::Lookup(Lookup { parent, name })
@@ -1187,8 +1195,8 @@ async fn the_fuse_layer_works_a_volume_through_a_filer_restart() {
     endpoint.close().await;
 }
 
-/// Narrowed to read-only in the ledger, a client that was writing is
-/// hung up on and comes back able only to read.
+/// When the ledger changes a writing client to read-only, the filer closes
+/// the connection. The client reconnects and can only read.
 #[tokio::test(flavor = "multi_thread")]
 async fn narrowing_a_client_in_the_ledger_stops_its_writes() {
     let world = World::new().await;
@@ -1211,11 +1219,12 @@ async fn narrowing_a_client_in_the_ledger_stops_its_writes() {
 
     world.permit("ro").await;
 
-    // The change takes a moment to reach the filer, and until it does
-    // writes still land — so these write what is already there.
+    // The change gets to the filer after a short time. Until then, writes
+    // still succeed, so these writes write the data that is already there.
     let refused =
         eventually(async || volume.write(seed.node.ino(), 0, b"AS".to_vec()).await.err()).await;
-    // Hung up on mid-write, or refused outright once reconnected.
+    // The filer closes the connection during the write, or refuses the write
+    // after the client reconnects.
     assert!(
         [fuser::Errno::EROFS.code(), fuser::Errno::EACCES.code()].contains(&refused.code()),
         "{refused:?}"
@@ -1232,8 +1241,8 @@ async fn narrowing_a_client_in_the_ledger_stops_its_writes() {
     endpoint.close().await;
 }
 
-/// Beside a lotusd, a client lists itself as allowed and names the volume
-/// with no ticket.
+/// A client with a local lotusd adds itself to the allowed clients and
+/// names the volume without a ticket.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_beside_lotusd_enrolls_itself_and_names_the_volume() {
     let world = World::new().await;
@@ -1270,7 +1279,8 @@ async fn a_client_beside_lotusd_enrolls_itself_and_names_the_volume() {
         "from the filer\n"
     );
 
-    // Enrolled again, it keeps its name; at another mode, it has it there.
+    // A second enroll keeps the name of the client. An enroll with a
+    // different mode sets that mode under the same name.
     assert_eq!(
         world.lotusfs(&["enroll", "scratch"]).await.unwrap(),
         "scratch: already allowed as laptop (read-only)\n"
@@ -1294,7 +1304,7 @@ async fn a_client_beside_lotusd_enrolls_itself_and_names_the_volume() {
         b"written"
     );
 
-    // A name another client is listed under is not taken over.
+    // An enroll does not take a name that is listed for another client.
     let other = iroh::SecretKey::from_bytes(&[9; 32]).public();
     world
         .ledger
@@ -1317,8 +1327,8 @@ async fn a_client_beside_lotusd_enrolls_itself_and_names_the_volume() {
     filer.stop().await;
 }
 
-/// Named, a volume is looked up in the ledger on every dial, so a session
-/// follows its filer to a new address without being made again.
+/// A volume given by name is looked up in the ledger on each dial. Thus a
+/// session finds its filer at a new address without a new session.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_named_volume_follows_its_filer_to_a_new_address() {
     let world = World::new().await;
@@ -1335,7 +1345,8 @@ async fn a_named_volume_follows_its_filer_to_a_new_address() {
     let session = Session::new(endpoint.clone(), scratch(), ledger.clone());
     session.walk("seed.txt").await.unwrap();
 
-    // The filer comes back elsewhere, and says so in the ledger.
+    // The filer starts again at a different address, and writes the address
+    // to the ledger.
     filer.stop().await;
     let moved = free_port();
     let filer = world.start_filer_on(moved);

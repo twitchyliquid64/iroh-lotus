@@ -1,12 +1,17 @@
-//! A filer connection's streams, in the [`Framing`] its ALPN says.
+//! The streams of a filer connection, in the [`Framing`] that its ALPN selects.
 //!
-//! Every stream of a [`Link`] comes as an [`Outbound`] and an [`Inbound`]
-//! that carry the protocol as the framing says, so nothing above them
-//! knows whether it is compressed. An [`Outbound`] may hold written bytes
-//! back until it is flushed, so it ends only by [`Outbound::finish`],
-//! which sends them first, or [`Outbound::reset`]; one dropped unended is
-//! reset, so the far side sees a broken stream rather than one that ends
-//! early as though whole.
+//! Each stream of a [`Link`] is an [`Outbound`] and an [`Inbound`]. These
+//! apply the framing, so the layers above them do not know if the stream is
+//! compressed.
+//!
+//! An [`Outbound`] can keep written bytes until a flush. Thus an
+//! [`Outbound`] ends only by one of these:
+//!  - [`Outbound::finish`], which first sends the kept bytes.
+//!  - [`Outbound::reset`].
+//!
+//! If you drop an [`Outbound`] that has not ended, it is reset. Thus the
+//! other side sees a broken stream, not a stream that ends early and looks
+//! complete.
 
 use std::{
     fmt, io,
@@ -19,15 +24,15 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::{Framing, lz4};
 
-/// The code a stream dropped unended is reset with.
+/// The reset code for a stream that is dropped before it ends.
 const ABANDONED: VarInt = VarInt::from_u32(0);
 
-/// A connection opened under an ALPN other than the [`Framing`]s'.
+/// A connection with an ALPN that is not the ALPN of a [`Framing`].
 #[derive(Debug, thiserror::Error)]
 #[error("the connection was opened under {:?}, no ALPN of the filer protocol", String::from_utf8_lossy(.0))]
 pub struct UnknownAlpn(Vec<u8>);
 
-/// A filer connection, with the framing its streams carry.
+/// A filer connection, with the framing of its streams.
 #[derive(Debug, Clone)]
 pub struct Link {
     conn: Connection,
@@ -35,7 +40,7 @@ pub struct Link {
 }
 
 impl Link {
-    /// The link over `conn`, framed as the ALPN it was opened under says.
+    /// The link over `conn`, with the framing that the ALPN of `conn` selects.
     pub fn new(conn: Connection) -> Result<Self, UnknownAlpn> {
         match Framing::of_alpn(conn.alpn()) {
             Some(framing) => Ok(Self { conn, framing }),
@@ -43,12 +48,12 @@ impl Link {
         }
     }
 
-    /// The connection underneath.
+    /// The underlying connection.
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
 
-    /// What its streams carry the protocol in.
+    /// The framing of the streams.
     pub fn framing(&self) -> Framing {
         self.framing
     }
@@ -58,7 +63,7 @@ impl Link {
         self.conn.open_bi().await.map(|halves| self.frame(halves))
     }
 
-    /// Accepts the next stream the other side opens.
+    /// Accepts the next stream that the other side opens.
     pub async fn accept(&self) -> Result<(Outbound, Inbound), ConnectionError> {
         self.conn.accept_bi().await.map(|halves| self.frame(halves))
     }
@@ -77,12 +82,12 @@ impl Link {
 
 /// The sending half of a stream.
 ///
-/// Ends by [`finish`](Self::finish) or [`reset`](Self::reset); dropped
-/// without either, it is reset.
+/// It ends by [`finish`](Self::finish) or [`reset`](Self::reset). If you drop
+/// it without one of these, it is reset.
 #[must_use = "a stream dropped without `finish` is reset"]
 pub struct Outbound {
     tx: Tx,
-    /// Finished or reset, so dropping it does nothing more.
+    /// The stream is finished or reset, so a drop does nothing.
     ended: bool,
 }
 
@@ -99,7 +104,7 @@ impl Tx {
         }
     }
 
-    /// The stream itself, past whatever the framing holds back.
+    /// The underlying stream, below the bytes that the framing keeps.
     fn stream(&mut self) -> &mut SendStream {
         match self {
             Tx::Plain(send) => send,
@@ -109,18 +114,18 @@ impl Tx {
 }
 
 impl Outbound {
-    /// Sends everything written and ends the stream there.
+    /// Sends all written bytes, then ends the stream.
     pub async fn finish(mut self) -> io::Result<()> {
         self.flush().await?;
         self.ended = true;
         self.tx.stream().finish().map_err(io::Error::other)
     }
 
-    /// Abandons the stream: the far side sees it broken, with `code`, and
-    /// whatever was not yet sent never is.
+    /// Abandons the stream. The other side sees a broken stream with `code`.
+    /// Bytes that were not sent yet are never sent.
     pub fn reset(mut self, code: VarInt) {
         self.ended = true;
-        // Failing only on a stream that has already ended, as this is now.
+        // This fails only on a stream that has already ended. This stream has now ended.
         let _ = self.tx.stream().reset(code);
     }
 }
@@ -128,7 +133,7 @@ impl Outbound {
 impl Drop for Outbound {
     fn drop(&mut self) {
         if !self.ended {
-            // Failing only on a stream that has already ended.
+            // This fails only on a stream that has already ended.
             let _ = self.tx.stream().reset(ABANDONED);
         }
     }
@@ -147,7 +152,7 @@ impl AsyncWrite for Outbound {
         self.get_mut().tx.writer().poll_flush(cx)
     }
 
-    /// Flushes and finishes, as [`finish`](Outbound::finish) does.
+    /// Flushes and finishes the stream, as [`finish`](Outbound::finish) does.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let shut = this.tx.writer().poll_shutdown(cx);
@@ -175,8 +180,8 @@ enum Rx {
 }
 
 impl Inbound {
-    /// Asks the far side to send nothing more, with `code`. Whatever it
-    /// had sent and was not yet read is dropped.
+    /// Tells the other side, with `code`, to stop sending. Bytes that it sent
+    /// and that were not read yet are dropped.
     pub fn stop(&mut self, code: VarInt) -> Result<(), ClosedStream> {
         match &mut self.0 {
             Rx::Plain(recv) => recv.stop(code),

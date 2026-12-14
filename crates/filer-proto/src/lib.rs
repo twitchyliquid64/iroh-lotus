@@ -1,23 +1,27 @@
-//! The protocol a filer client speaks to `filerd`, directly over iroh.
+//! The protocol that a filer client uses to talk to `filerd` directly over iroh.
 //!
-//! A connection is opened under one of the [`Framing`]s' ALPNs and serves
-//! one volume. The framing is the byte stream every stream of the
-//! connection carries — as it is, or compressed ([`lz4`]) — and nothing
-//! above it differs between them. The client
-//! opens a bidirectional stream and sends a [`Hello`] naming the volume;
-//! the filer answers with a [`Welcome`] saying what the client may do
-//! there, or closes the connection with a [`Close`] code. From then on
-//! every further stream the client opens is one filesystem operation
-//! ([`fs`]). Who the client
-//! is never travels in a frame: it is the endpoint id iroh authenticated
-//! at the handshake, and the filer looks that up in the ledger.
+//! A connection opens with the ALPN of one of the [`Framing`]s and serves one
+//! volume. The framing sets the format of the bytes on every stream of the
+//! connection: uncompressed, or compressed with [`lz4`]. All layers above the
+//! framing are the same for each framing.
 //!
-//! Frames are a four-byte big-endian length followed by that many bytes of
-//! canonical CBOR, as on the rest of the cluster's wires.
+//!  1. The client opens a bidirectional stream and sends a [`Hello`] that
+//!     names the volume.
+//!  2. The filer replies with a [`Welcome`] that gives the permissions of the
+//!     client on the volume, or closes the connection with a [`Close`] code.
+//!  3. After that, each stream that the client opens is one filesystem
+//!     operation ([`fs`]).
 //!
-//! Nothing here depends on iroh or on a running lotus — `wire` is taken
-//! for its codec alone — so a client needs neither a ledger nor a control
-//! socket to speak it.
+//! No frame contains the identity of the client. The identity is the endpoint
+//! id that iroh authenticated at the handshake. The filer finds that id in
+//! the ledger.
+//!
+//! A frame is a four-byte big-endian length, followed by that number of bytes
+//! of canonical CBOR. The other protocols of the cluster use the same format.
+//!
+//! This crate does not depend on iroh or on a running lotus. It uses `wire`
+//! only for its codec. Thus a client does not need a ledger or a control
+//! socket to use the protocol.
 
 use core::fmt;
 use std::io;
@@ -33,29 +37,27 @@ pub mod link;
 pub mod lz4;
 pub mod push;
 
-/// The ALPN a filer connection is opened under when its streams carry the
-/// protocol as it is.
+/// The ALPN of a filer connection whose streams are not compressed.
 pub const ALPN: &[u8] = b"lotus-filer/0";
 
-/// The ALPN a filer connection is opened under when its streams carry the
-/// protocol compressed with [`lz4`].
+/// The ALPN of a filer connection whose streams are compressed with [`lz4`].
 pub const ALPN_LZ4: &[u8] = b"lotus-filer/0+lz4";
 
-/// What a connection's streams carry the protocol in, as the ALPN it was
-/// opened under says.
+/// The format of the streams of a connection. The ALPN of the connection
+/// selects it.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Framing {
-    /// As it is.
+    /// Not compressed.
     Plain,
     /// Compressed with [`lz4`].
     Lz4,
 }
 
 impl Framing {
-    /// Every framing, the one to prefer first.
+    /// All framings, in order of preference.
     pub const ALL: [Framing; 2] = [Framing::Lz4, Framing::Plain];
 
-    /// The ALPN a connection in this framing is opened under.
+    /// The ALPN of a connection that uses this framing.
     pub fn alpn(self) -> &'static [u8] {
         match self {
             Framing::Plain => ALPN,
@@ -63,14 +65,14 @@ impl Framing {
         }
     }
 
-    /// The framing of a connection opened under `alpn`, if it is one of
-    /// ours.
+    /// The framing of a connection with the ALPN `alpn`. Returns `None` if
+    /// `alpn` is not a filer ALPN.
     pub fn of_alpn(alpn: &[u8]) -> Option<Self> {
         Self::ALL.into_iter().find(|framing| framing.alpn() == alpn)
     }
 
-    /// Every framing's ALPN, as an endpoint that accepts them all lists
-    /// them.
+    /// The ALPNs of all framings, in the list format that an endpoint uses
+    /// to accept all of them.
     pub fn alpns() -> Vec<Vec<u8>> {
         Self::ALL
             .into_iter()
@@ -88,20 +90,22 @@ impl fmt::Display for Framing {
     }
 }
 
-/// What this build of the protocol speaks, as a [`Welcome`] says it: 0
-/// for the operations of [`fs`] alone, 1 for [`push`] besides.
+/// The protocol revision of this build, as a [`Welcome`] sends it. Revision
+/// 0 supports only the operations of [`fs`]. Revision 1 also supports
+/// [`push`].
 pub const REVISION: u32 = 1;
 
 /// The largest frame body either side will read or write.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
 
-/// The longest a [`VolumeName`] may be, in bytes.
+/// The maximum length of a [`VolumeName`], in bytes.
 pub const MAX_VOLUME_NAME_LEN: usize = 64;
 
-/// The name a volume is served and listed under.
+/// The name with which the filer serves and lists a volume.
 ///
-/// Lowercase ASCII letters, digits, `-` and `_` only, so it is spelled the
-/// same as a ledger key, a path segment and a command-line argument.
+/// The name contains only lowercase ASCII letters, digits, `-` and `_`. Thus
+/// the name has the same spelling as a ledger key, a path segment and a
+/// command-line argument.
 #[nutype(
     validate(predicate = |name| {
         !name.is_empty()
@@ -134,7 +138,8 @@ impl VolumeName {
     }
 }
 
-/// What a client may do on a volume. Ordered by how much it permits.
+/// The permissions of a client on a volume. The order is from the fewest
+/// permissions to the most.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -151,22 +156,22 @@ impl fmt::Display for Mode {
     }
 }
 
-/// The client's first frame: the volume it wants.
+/// The first frame from the client. It names the volume that the client wants.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Hello {
     #[cbor(key = 1)]
     pub volume: VolumeName,
 }
 
-/// The filer's answer to a [`Hello`] it admits.
+/// The reply from the filer to a [`Hello`] that it accepts.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct Welcome {
-    /// What the client may do for as long as the connection stands. A
-    /// grant that later widens is picked up by reconnecting.
+    /// The permissions of the client for the duration of the connection. If
+    /// the grant increases later, the client must reconnect to get it.
     #[cbor(key = 1)]
     pub mode: Mode,
-    /// The [`REVISION`] the filer speaks. `None` from a filer that
-    /// predates saying: revision 0.
+    /// The [`REVISION`] of the filer. A filer that is older than this field
+    /// sends `None`, which means revision 0.
     #[cbor(key = 2)]
     pub revision: Option<u32>,
 }
@@ -180,30 +185,31 @@ impl Welcome {
         }
     }
 
-    /// The revision the filer speaks.
+    /// The protocol revision of the filer.
     pub fn revision(&self) -> u32 {
         self.revision.unwrap_or(0)
     }
 }
 
-/// Why the filer closed a connection, as the QUIC application close code
-/// the client sees.
+/// The reason why the filer closed a connection. The client receives it as
+/// the QUIC application close code.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Close {
     /// The filer is stopping.
     ShuttingDown,
     /// The client broke the protocol.
     Breach,
-    /// The filer broke while serving.
+    /// The filer had an internal error.
     Internal,
-    /// The client is not permitted on the volume it named. Also what an
-    /// unknown volume gets, so the answer does not say which volumes exist.
+    /// The client has no permission on the volume that it named. The filer
+    /// also sends this code for an unknown volume, so that the reply does not
+    /// show which volumes exist.
     NotPermitted,
-    /// The client was permitted when it connected and no longer is, or is
-    /// permitted less.
+    /// The client had permission when it connected. Now it has no
+    /// permission, or fewer permissions.
     Revoked,
-    /// The filer cannot serve the volume right now: it cannot read the
-    /// ledger, or the ledger gives the volume to another filer.
+    /// The filer cannot serve the volume now. The filer cannot read the
+    /// ledger, or the ledger assigns the volume to a different filer.
     Unavailable,
 }
 
@@ -229,14 +235,15 @@ impl Close {
         }
     }
 
-    /// The reason a close code stands for, if it is one of ours.
+    /// The reason for a close code. Returns `None` if the code is not a filer
+    /// close code.
     pub fn from_code(code: u64) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|close| u64::from(close.code()) == code)
     }
 
-    /// The reason phrase sent alongside the code, for logs.
+    /// The reason phrase that the filer sends with the code, for logs.
     pub fn reason(self) -> &'static [u8] {
         match self {
             Close::ShuttingDown => b"shutting down",
@@ -254,7 +261,7 @@ impl Close {
 pub enum FrameError {
     #[error("reading or writing the stream")]
     Io(#[source] io::Error),
-    /// A frame of this many bytes, more than [`MAX_FRAME_LEN`].
+    /// A frame with this number of bytes, which is more than [`MAX_FRAME_LEN`].
     #[error("a frame of {0} bytes is too large")]
     TooLarge(u64),
     #[error("encoding or decoding a frame")]
@@ -287,7 +294,7 @@ where
         .ok()
         .filter(|len| *len <= MAX_FRAME_LEN)
         .ok_or(FrameError::TooLarge(body.len() as u64))?;
-    // One write, so a compressing writer packs the length with the body.
+    // Use one write, so that a compressing writer packs the length with the body.
     let frame = [&len.to_be_bytes()[..], &body].concat();
     writer.write_all(&frame).await.map_err(FrameError::Io)?;
     writer.flush().await.map_err(FrameError::Io)
@@ -339,7 +346,7 @@ mod tests {
         );
     }
 
-    /// A filer that predates revisions sends a welcome without one.
+    /// A filer that is older than revisions sends a welcome without a revision.
     #[tokio::test]
     async fn a_welcome_without_a_revision_is_revision_zero() {
         #[derive(Cbor)]

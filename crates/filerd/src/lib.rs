@@ -1,23 +1,23 @@
-//! The filer daemon: serves volumes of files to clients directly over
-//! iroh, and keeps what the cluster needs to know about them in the
-//! ledger of the lotusd beside it.
+//! The filer daemon. It serves volumes of files to clients directly over
+//! iroh. It writes the data that the cluster needs about the volumes to the
+//! ledger of the local lotusd.
 //!
-//! Which volumes a filer serves, and from where on disk, is its own
-//! configuration ([`Backing`]). The ledger is where it announces them — each volume's
-//! entry in the `filers` namespace names the filer's endpoint and where it
-//! is reachable — and where an operator says who may connect
-//! ([`ledger`]). The filer reaches the ledger only through the local
-//! daemon's control socket; a client reads it only to find the filer, and
-//! only where a lotusd runs beside it.
+//! The filer configuration ([`Backing`]) sets which volumes the filer serves
+//! and their directories on disk. The filer announces the volumes in the
+//! ledger. The entry of each volume in the `filers` namespace gives the
+//! endpoint of the filer and its addresses. An operator writes to the ledger
+//! which clients can connect ([`ledger`]). The filer gets to the ledger only
+//! through the control socket of the local daemon. A client reads the ledger
+//! only to find the filer, and only if a lotusd runs next to the client.
 //!
-//! Three tasks, sharing one reading of the ledger:
+//! There are three tasks. They share one copy of the ledger data:
 //!
-//!  - the view follows the `filers` namespace ([`View`]);
-//!  - the publisher claims the filer's volumes and keeps their listed
-//!    address current;
-//!  - the gate accepts clients, holds each to what the ledger permits its
-//!    endpoint id, and carries out the operations they send against the
-//!    volume's directory.
+//!  - The view follows the `filers` namespace ([`View`]).
+//!  - The publisher claims the volumes of the filer and keeps their listed
+//!    addresses current.
+//!  - The gate accepts clients and limits each client to the permission
+//!    that the ledger gives its endpoint id. It does the operations of the
+//!    clients on the directory of the volume.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -42,7 +42,7 @@ pub use serve::DEFAULT_CONNECTION_LIMIT;
 mod view;
 pub use view::View;
 
-/// A filer, before it is started.
+/// A filer that is not started yet.
 #[derive(Debug)]
 pub struct Filer {
     client: Client,
@@ -54,9 +54,9 @@ pub struct Filer {
 }
 
 impl Filer {
-    /// A filer announcing itself through the daemon `client` reaches and
-    /// serving on `endpoint`, which must have been bound with the ALPNs of
-    /// the framings it serves in ([`filer_proto::Framing::alpns`]).
+    /// A filer that announces itself through the daemon at `client` and
+    /// serves on `endpoint`. `endpoint` must be bound with the ALPNs of the
+    /// framings that the filer serves ([`filer_proto::Framing::alpns`]).
     pub fn new(client: Client, endpoint: Endpoint) -> Self {
         Self {
             client,
@@ -68,32 +68,34 @@ impl Filer {
         }
     }
 
-    /// Serves the directory `backing` holds as the volume `name`.
+    /// Serves the directory of `backing` as the volume `name`.
     pub fn with_volume(mut self, name: VolumeName, backing: Backing) -> Self {
         self.volumes.insert(name, Arc::new(backing));
         self
     }
 
-    /// How long the endpoint's address is left to settle before it is
-    /// published.
+    /// The time that the address of the endpoint must stay the same before
+    /// the filer publishes it.
     pub fn with_settle(mut self, settle: Duration) -> Self {
         self.settle = settle;
         self
     }
 
-    /// Claims volumes the ledger gives to another filer, once, at start.
+    /// Claims volumes that the ledger assigns to a different filer. It does
+    /// this one time, at start.
     pub fn with_takeover(mut self, takeover: bool) -> Self {
         self.takeover = takeover;
         self
     }
 
-    /// Caps how many client connections are served at once.
+    /// Sets the maximum number of client connections that are served at the
+    /// same time.
     pub fn with_connection_limit(mut self, limit: usize) -> Self {
         self.connection_limit = limit;
         self
     }
 
-    /// Starts the filer's tasks, returning the handle it is stopped by.
+    /// Starts the tasks of the filer. Returns the handle that stops the filer.
     pub fn spawn(self) -> FilerHandle {
         let volumes: Arc<[VolumeName]> = self.volumes.keys().cloned().collect();
         let cancel = CancellationToken::new();
@@ -148,19 +150,19 @@ pub struct FilerHandle {
 }
 
 impl FilerHandle {
-    /// Where each volume's listing stood at the last reconcile; a volume
-    /// not yet reconciled is absent.
+    /// The status of the listing of each volume at the last reconcile. A
+    /// volume that is not reconciled yet is not in the map.
     pub fn standings(&self) -> watch::Receiver<BTreeMap<VolumeName, Standing>> {
         self.standings.clone()
     }
 
-    /// The ledger as the filer last read it.
+    /// The ledger data from the last read by the filer.
     pub fn view(&self) -> watch::Receiver<View> {
         self.view.clone()
     }
 
-    /// Stops the filer, hanging up on its clients, and waits for its
-    /// tasks. The endpoint is the caller's to close.
+    /// Stops the filer, closes the client connections, and waits for the
+    /// tasks to end. The caller must close the endpoint.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
         while let Some(res) = self.tasks.join_next().await {

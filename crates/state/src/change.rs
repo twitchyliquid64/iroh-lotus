@@ -1,9 +1,9 @@
-//! What a head movement changed.
+//! The changes that a head movement made.
 //!
-//! A [`ChangeSet`] summarises the namespaces and paths a run of envelopes
-//! touched; a [`ChangeDiffer`] derives one from the log, reorgs included.
-//! Callers use the summary to decide what to go and re-read — it is
-//! deliberately not a diff of values.
+//! A [`ChangeSet`] is a summary of the namespaces and paths that a run of
+//! envelopes touched. A [`ChangeDiffer`] derives a change set from the log,
+//! reorgs included. Callers use the summary to find the state that they must
+//! read again. The summary is intentionally not a diff of values.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,26 +12,28 @@ use wire::{Envelope, EnvelopeDigest, Msg, msg::NamespaceKey, subkey::SubkeyPath}
 
 use crate::Error;
 
-/// What changed inside one namespace.
+/// The changes inside one namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// The namespace was written, removed, or amended at its root, so
-    /// anything under it may differ.
+    /// The namespace was written, removed, or amended at its root. Thus any
+    /// value under it can be different.
     Whole,
-    /// Only these paths were touched. Never empty: a namespace nothing
-    /// touched is absent from the [`ChangeSet`] instead. No path here is a
-    /// prefix of another — the shallowest description of the change is kept
-    /// and the deeper paths it already covers are dropped.
+    /// Only these paths were touched. The set is never empty: a namespace
+    /// that was not touched is not in the [`ChangeSet`]. No path in the set
+    /// is a prefix of another path. The set keeps the shallowest path and
+    /// drops the deeper paths that the shallowest path covers.
     Paths(BTreeSet<SubkeyPath>),
 }
 
-/// The namespaces and paths a run of envelopes touched.
+/// The namespaces and paths that a run of envelopes touched.
 ///
-/// An over-approximation, and meant to stay one: a value written back to
-/// what it already was still appears here, and an append records the array
-/// it landed in rather than the index it created. Reorgs are summarised the
-/// same way — the branch left behind contributes its changes alongside the
-/// branch taken, since both are things a reader must look at again.
+/// The set is an over-approximation, and it must stay one:
+///  - A value that is written with its current value still appears here.
+///  - An append records the array, not the index that it created.
+///
+/// Reorgs are summarised in the same way. The set contains the changes of
+/// the branch that was left and of the branch that was taken, because a
+/// reader must examine both again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeSet(BTreeMap<NamespaceKey, Change>);
 
@@ -41,24 +43,24 @@ impl ChangeSet {
         self.0.is_empty()
     }
 
-    /// What changed in `key`, if anything.
+    /// Returns the changes in `key`, or `None` if `key` did not change.
     pub fn get(&self, key: &NamespaceKey) -> Option<&Change> {
         self.0.get(key)
     }
 
-    /// Every namespace touched and what changed in it, in key order.
+    /// Returns each namespace that was touched and its changes, in key order.
     pub fn iter(&self) -> impl Iterator<Item = (&NamespaceKey, &Change)> {
         self.0.iter()
     }
 
-    /// Whether what `path` addresses in `key` may have changed; `None` asks
-    /// about the namespace as a whole.
+    /// Whether the value at `path` in `key` may have changed. If `path` is
+    /// `None`, the question is about the whole namespace.
     ///
-    /// Paths match in both directions: writing `servers[0].host` is a
-    /// change to a watcher of `servers`, and replacing the whole of
-    /// `servers` is a change to a watcher of `servers[0].host`. Only a
-    /// path that diverges from every recorded one — the same namespace,
-    /// but a sibling — is left out.
+    /// Paths match in both directions. A write to `servers[0].host` is a
+    /// change to a watcher of `servers`. A replacement of all of `servers`
+    /// is a change to a watcher of `servers[0].host`. A path does not match
+    /// only if it diverges from every recorded path, for example a sibling
+    /// path in the same namespace.
     pub fn touches(&self, key: &NamespaceKey, path: Option<&SubkeyPath>) -> bool {
         match (self.0.get(key), path) {
             (None, _) => false,
@@ -80,7 +82,7 @@ impl ChangeSet {
             Msg::SetNamespace(set) => self.touch(&set.key, None),
             Msg::DeleteNamespace(del) => self.touch(&del.key, None),
             Msg::SetNamespaceKey(set) => self.touch(&set.key, Some(&set.path)),
-            // A pathless amend transforms the namespace's whole value.
+            // An amend without a path changes the whole value of the namespace.
             Msg::AmendNamespaceKey(amend) => self.touch(&amend.key, amend.path.as_ref()),
         }
     }
@@ -93,16 +95,16 @@ impl ChangeSet {
         });
     }
 
-    /// Records a change to `path` in `key`; `None` for the whole namespace,
-    /// which absorbs any paths already recorded under it.
+    /// Records a change to `path` in `key`. `None` records a change to the
+    /// whole namespace, which replaces the paths already recorded under it.
     fn touch(&mut self, key: &NamespaceKey, path: Option<&SubkeyPath>) {
         let Some(path) = path else {
             self.0.insert(key.clone(), Change::Whole);
             return;
         };
-        // Seeded with the path rather than empty so `Paths` is never
-        // momentarily the empty set its contract forbids; the arm below
-        // then finds it already covered and leaves it alone.
+        // The new entry starts with the path, not empty, so `Paths` is never
+        // empty, not even for a moment. The arm below then finds that the
+        // path is already covered and does not change it.
         match self
             .0
             .entry(key.clone())
@@ -118,46 +120,46 @@ impl ChangeSet {
     }
 }
 
-/// Whether two paths address overlapping state: one is a prefix of the
-/// other, equal paths included.
+/// Whether two paths address overlapping state: one path is a prefix of the
+/// other, or the paths are equal.
 fn overlaps(a: &SubkeyPath, b: &SubkeyPath) -> bool {
     a.as_ref().iter().zip(b.as_ref()).all(|(a, b)| a == b)
 }
 
-/// Whether `a` covers `b`: everything `b` addresses lies under `a`, equal
-/// paths included. Recording `b` beside `a` would add nothing.
+/// Whether `a` covers `b`: all the state that `b` addresses is under `a`, or
+/// the paths are equal. If `a` is recorded, a record of `b` adds nothing.
 fn covers(a: &SubkeyPath, b: &SubkeyPath) -> bool {
     a.as_ref().len() <= b.as_ref().len() && overlaps(a, b)
 }
 
-/// What one movement of the canonical head did.
+/// The result of one movement of the canonical head.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Movement {
-    /// The envelopes that were on the canonical path and are not any more,
-    /// left there by a reorg. Empty when the head merely moved forward.
+    /// The envelopes that a reorg removed from the canonical path. Empty if
+    /// the head only moved forward.
     ///
-    /// An envelope here is off the chain for good. Fork resolution ranks
-    /// siblings by `(weight, digest)`, both fixed once an envelope is
-    /// stored, and the sibling that beat this one is still in the log — so
-    /// the contest it lost can never come out differently, and neither can
-    /// any contest its descendants hang off.
+    /// An envelope in this set never returns to the chain. Fork resolution
+    /// ranks siblings by `(weight, digest)`. Both values are fixed when an
+    /// envelope is stored, and the sibling that won is still in the log.
+    /// Thus the result of that fork cannot change, and the result of a fork
+    /// among the descendants of the envelope cannot change.
     pub orphaned: BTreeSet<EnvelopeDigest>,
-    /// What the movement changed, counting the branch left behind as much
-    /// as the one taken.
+    /// The changes of the movement. The set includes the changes of the
+    /// branch that was left and of the branch that was taken.
     pub changes: ChangeSet,
 }
 
 impl Movement {
-    /// Folds a movement that followed this one into it, describing both as
-    /// one — how a reader that was not looking catches up in a single step.
+    /// Folds a later movement into this one, so that one movement describes
+    /// both. A reader that missed movements uses this to catch up in one step.
     ///
-    /// Orphans simply accumulate. That is exact rather than approximate
-    /// because an envelope never returns to the chain, which in turn rests
-    /// on a stored envelope's verification status never being raised in
-    /// place — something [`Storage::put_envelope`] contemplates a caller
-    /// doing. Were that ever done, a loser could come to out-weigh the
-    /// sibling that beat it, and an envelope orphaned by one movement could
-    /// be canonical again by the end of the next.
+    /// Orphans accumulate. This is exact, not approximate, because an
+    /// envelope never returns to the chain. That rule holds only while the
+    /// verification status of a stored envelope is never raised in place.
+    /// [`Storage::put_envelope`] permits a caller to do this. If a caller
+    /// does, a loser can get more weight than the sibling that won. Then an
+    /// envelope that one movement orphaned can be canonical again after the
+    /// next movement.
     ///
     /// [`Storage::put_envelope`]: storage::Storage::put_envelope
     pub fn merge(&mut self, next: &Movement) {
@@ -165,7 +167,7 @@ impl Movement {
         self.orphaned.extend(&next.orphaned);
     }
 
-    /// Whether the movement neither changed nor orphaned anything.
+    /// Whether the movement did not change or orphan anything.
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty() && self.orphaned.is_empty()
     }
@@ -173,39 +175,40 @@ impl Movement {
 
 /// Derives the [`Movement`] between two canonical heads.
 ///
-/// Opened at the head standing before a run of envelopes is ingested, then
-/// asked to diff against the head that run left behind — so a caller holds
-/// one across [`Chain::insert_batch`](crate::Chain::insert_batch) and asks
-/// afterwards.
+/// Open the differ at the head before a run of envelopes is ingested. Then
+/// diff it against the head after the run. Thus a caller keeps a differ
+/// across [`Chain::insert_batch`](crate::Chain::insert_batch) and diffs
+/// after the insert.
 ///
-/// The two heads are walked back through the log in step until they reach
-/// the envelope they last agreed on, and everything above it on either side
-/// is recorded: the changes undone by leaving the old branch as well as
-/// those made by taking the new one. Walking both sides at once costs the
-/// distance to that meeting point rather than the length of the chain, so
-/// the ordinary case — a head that simply moved forward — stops as soon as
-/// the new branch reaches the old head.
+/// The differ walks the two heads back through the log together until they
+/// reach their last common envelope. It records all envelopes above that
+/// envelope on the two sides: the changes that leaving the old branch undoes,
+/// and the changes that taking the new branch makes. Because the differ walks
+/// both sides together, the cost is the distance to the common envelope, not
+/// the length of the chain. In the usual case, the head only moved forward,
+/// and the walk stops when the new branch reaches the old head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeDiffer {
     from: EnvelopeDigest,
 }
 
 impl ChangeDiffer {
-    /// Opens a differ at `from`, the head standing before the ingest.
+    /// Opens a differ at `from`, the head before the ingest.
     pub fn opened_at(from: EnvelopeDigest) -> Self {
         Self { from }
     }
 
-    /// The head this differ opened at.
+    /// The head at which this differ was opened.
     pub fn from(&self) -> EnvelopeDigest {
         self.from
     }
 
-    /// What moving from the head this differ opened at to `to` did.
+    /// Returns the movement from the head at which this differ was opened
+    /// to `to`.
     ///
-    /// Both heads must sit on the same chain: two heads whose branches
-    /// share no ancestor the log still holds are [`Error::Diverged`],
-    /// since nothing can be said about what lies between them.
+    /// The two heads must be on the same chain. If their branches have no
+    /// common ancestor in the log, the result is [`Error::Diverged`],
+    /// because the envelopes between the heads are not known.
     pub fn diff<S: Storage>(
         &self,
         storage: &S,
@@ -218,8 +221,8 @@ impl ChangeDiffer {
             if let Some(meet) = undone.meet(&made) {
                 break meet;
             }
-            // Both sides step every round; neither able to is the end of
-            // the log on both branches with nothing in common found.
+            // Both sides step in each round. If neither side can step, the
+            // two branches reached the end of the log with no common envelope.
             let undone_moved = undone.step(storage)?;
             let made_moved = made.step(storage)?;
             if !undone_moved && !made_moved {
@@ -230,8 +233,8 @@ impl ChangeDiffer {
             }
         };
 
-        // The undone walk is the orphan list: those envelopes were on the
-        // canonical path and the new one does not pass through them.
+        // The undone walk is the orphan list. Those envelopes were on the
+        // canonical path, and the new canonical path does not include them.
         let mut movement = Movement::default();
         undone.above(meet).for_each(|(digest, envelope)| {
             movement.orphaned.insert(digest);
@@ -243,18 +246,18 @@ impl ChangeDiffer {
     }
 }
 
-/// Where a branch's walk down the log has got to.
+/// The position of the walk of a branch down the log.
 #[derive(Debug, Clone, Copy)]
 enum Cursor {
     /// The digest to read next.
     At(EnvelopeDigest),
-    /// The walk can go no further, holding where it stopped: `None` at the
-    /// root, or the digest the log turned out not to hold.
+    /// The walk cannot continue. The value is the stop position: `None` at
+    /// the root, or the digest that is not in the log.
     End(Option<EnvelopeDigest>),
 }
 
-/// One side of the walk: the envelopes from a head down to wherever the
-/// walk has reached, head first.
+/// One side of the walk: the envelopes from a head down to the current
+/// position of the walk, head first.
 #[derive(Debug)]
 struct Branch {
     walked: Vec<(EnvelopeDigest, Envelope)>,
@@ -271,7 +274,7 @@ impl Branch {
         }
     }
 
-    /// The digests this branch has reached, head first — read or not.
+    /// The digests that this branch has reached, head first, read or not.
     fn reached(&self) -> impl Iterator<Item = EnvelopeDigest> {
         self.walked
             .iter()
@@ -282,23 +285,23 @@ impl Branch {
             })
     }
 
-    /// The nearest digest both branches have reached, once they have met.
+    /// The nearest digest that both branches have reached, after they meet.
     ///
-    /// Every digest they share is a common ancestor, and ancestors form one
-    /// path, so the first this branch reached is the nearest for the other
-    /// branch too.
+    /// Each digest that the branches share is a common ancestor, and the
+    /// ancestors form one path. Thus the first shared digest that this branch
+    /// reached is also the nearest for the other branch.
     fn meet(&self, other: &Self) -> Option<EnvelopeDigest> {
         self.reached().find(|digest| other.reached.contains(digest))
     }
 
-    /// Reads the envelope at the cursor and moves to its parent. `false`
-    /// once the walk can go no further.
+    /// Reads the envelope at the cursor and moves to its parent. Returns
+    /// `false` when the walk cannot continue.
     fn step<S: Storage>(&mut self, storage: &S) -> Result<bool, Error<S::Error>> {
         let Cursor::At(digest) = self.cursor else {
             return Ok(false);
         };
-        // A digest the log no longer holds ends the walk where it stands,
-        // rather than dropping it: the other branch may yet reach the same
+        // If the log does not contain the digest, the walk stops at the
+        // digest and keeps it. The other branch can still reach the same
         // envelope and make it the meeting point.
         let Some(envelope) = storage.envelope(digest).map_err(Error::Storage)? else {
             self.cursor = Cursor::End(Some(digest));
@@ -316,8 +319,8 @@ impl Branch {
         Ok(matches!(self.cursor, Cursor::At(_)))
     }
 
-    /// The envelopes this branch walked above `meet` — everything it
-    /// contributes to the change set.
+    /// The envelopes that this branch walked above `meet`. These are all
+    /// that the branch adds to the change set.
     fn above(&self, meet: EnvelopeDigest) -> impl Iterator<Item = (EnvelopeDigest, &Envelope)> {
         self.walked
             .iter()
@@ -349,7 +352,7 @@ mod tests {
         SubkeyPath::try_new(segments.into_iter().collect()).unwrap()
     }
 
-    /// A path of map keys, the common case in these tests.
+    /// A path of map keys. This is the usual case in these tests.
     fn keys(segments: &[&str]) -> SubkeyPath {
         path(segments.iter().map(|k| Subkey::Key((*k).to_string())))
     }
@@ -358,7 +361,7 @@ mod tests {
         envelope.digest().unwrap()
     }
 
-    /// A namespace deep enough for paths to resolve inside it.
+    /// A namespace with enough depth that paths resolve inside it.
     fn tree() -> Namespace {
         Namespace {
             value: Value::Map(BTreeMap::from([
@@ -394,8 +397,8 @@ mod tests {
         }))
     }
 
-    /// A namespace holding one string, for the fork tests where only the
-    /// key written matters.
+    /// A namespace that contains one string. The fork tests use it because
+    /// only the written key is important to them.
     fn set_str(prev: EnvelopeDigest, k: &str, v: &str) -> Envelope {
         set_ns(
             prev,
@@ -452,8 +455,8 @@ mod tests {
         }
     }
 
-    /// Ingests a run of envelopes and reports what the head movement
-    /// changed — the way a caller holds a differ across an insert.
+    /// Ingests a run of envelopes and returns the changes of the head
+    /// movement. A caller keeps a differ across an insert in the same way.
     fn ingest(
         store: &mut MemStorage,
         chain: &mut Chain,
@@ -462,7 +465,8 @@ mod tests {
         movement(store, chain, envelopes).changes
     }
 
-    /// The same, kept whole for the tests that weigh what was orphaned.
+    /// The same, but returns the whole movement for the tests that examine
+    /// the orphans.
     fn movement(
         store: &mut MemStorage,
         chain: &mut Chain,
@@ -505,7 +509,7 @@ mod tests {
         let changes = ingest(&mut store, &mut chain, [envelope]);
 
         assert_eq!(changes, expect([whole("a")]));
-        // Written whole, so every path inside it is suspect.
+        // The namespace was written whole, so every path in it can be changed.
         assert!(changes.touches(&key("a"), None));
         assert!(changes.touches(&key("a"), Some(&keys(&["host"]))));
         assert!(!changes.touches(&key("b"), None));
@@ -524,8 +528,8 @@ mod tests {
         );
     }
 
-    /// The case that makes paths worth recording at all: a write inside a
-    /// namespace is not a change to its siblings.
+    /// This case is the reason to record paths: a write inside a namespace
+    /// is not a change to its siblings.
     #[test]
     fn writing_a_key_changes_only_the_path_it_addresses() {
         let (mut store, mut chain) = setup();
@@ -542,7 +546,7 @@ mod tests {
 
         assert_eq!(changes, expect([paths("a", [keys(&["host"])])]));
         assert!(changes.touches(&key("a"), Some(&keys(&["host"]))));
-        // Same namespace, a sibling path: untouched.
+        // A sibling path in the same namespace is not touched.
         assert!(!changes.touches(&key("a"), Some(&keys(&["port"]))));
         // Paths match in both directions: above the write, and below it.
         assert!(changes.touches(&key("a"), None));
@@ -585,7 +589,7 @@ mod tests {
             &key("a"),
             Some(&path([Subkey::Key("tags".to_string()), Subkey::Index(1)]))
         ));
-        // The array the write landed in is above it, so it matches.
+        // The array that contains the written index is above it, so it matches.
         assert!(changes.touches(&key("a"), Some(&keys(&["tags"]))));
     }
 
@@ -607,8 +611,8 @@ mod tests {
         assert!(!changes.touches(&key("a"), Some(&keys(&["host"]))));
     }
 
-    /// A pathless amend transforms the namespace's own value, so there is
-    /// no path to record.
+    /// An amend without a path changes the value of the namespace itself, so
+    /// there is no path to record.
     #[test]
     fn a_pathless_amend_changes_the_whole_namespace() {
         let (mut store, mut chain) = setup();
@@ -654,8 +658,8 @@ mod tests {
         );
     }
 
-    /// Two envelopes in one run, each writing a different namespace: both
-    /// are changes, neither shadows the other.
+    /// Two envelopes in one run write different namespaces. Both are changes,
+    /// and neither hides the other.
     #[test]
     fn two_envelopes_touching_different_namespaces_both_count() {
         let (mut store, mut chain) = setup();
@@ -669,9 +673,9 @@ mod tests {
         assert!(changes.touches(&key("b"), None));
     }
 
-    /// A write over a path already recorded absorbs it: `n.b` covers
-    /// everything `n.b.c` addresses, so recording both would say nothing
-    /// the shallower path does not.
+    /// A write above a recorded path replaces it. `n.b` covers all the state
+    /// that `n.b.c` addresses, so a record of both adds nothing to the
+    /// shallower path.
     #[test]
     fn a_shallower_path_absorbs_the_deeper_one_recorded_before_it() {
         let (mut store, mut chain) = setup();
@@ -689,13 +693,13 @@ mod tests {
         let changes = ingest(&mut store, &mut chain, [first, second]);
 
         assert_eq!(changes, expect([paths("n", [keys(&["b"])])]));
-        // Absorbing loses nothing: the deeper path still reads as changed.
+        // The replacement loses nothing: the deeper path still shows as changed.
         assert!(changes.touches(&key("n"), Some(&keys(&["b", "c"]))));
         assert!(changes.touches(&key("n"), Some(&keys(&["b", "d"]))));
     }
 
-    /// The same, arriving the other way round: a path already covered by a
-    /// shallower one is not recorded beside it.
+    /// The same, in the opposite order: a path that a shallower recorded
+    /// path covers is not recorded beside it.
     #[test]
     fn a_deeper_path_recorded_after_a_shallower_one_adds_nothing() {
         let (mut store, mut chain) = setup();
@@ -719,8 +723,8 @@ mod tests {
         );
     }
 
-    /// A namespace written whole swallows the paths recorded beside it:
-    /// nothing under it can be ruled out any more.
+    /// A namespace written whole replaces the paths recorded for it. After
+    /// that, no path under it can be excluded.
     #[test]
     fn a_whole_write_absorbs_the_paths_recorded_beside_it() {
         let (mut store, mut chain) = setup();
@@ -741,8 +745,8 @@ mod tests {
         assert!(changes.touches(&key("a"), Some(&keys(&["port"]))));
     }
 
-    /// A fork that loses leaves the head where it stood, so nothing an
-    /// existing reader holds has changed.
+    /// A fork that loses does not move the head, so no value that a reader
+    /// already has is changed.
     #[test]
     fn a_losing_fork_changes_nothing() {
         let (mut store, mut chain) = setup();
@@ -755,8 +759,9 @@ mod tests {
         assert!(ingest(&mut store, &mut chain, [loser]).is_empty());
     }
 
-    /// A reorg covers the branch left behind as well as the one taken: the
-    /// loser's write is rolled back, which is a change to anyone reading it.
+    /// A reorg includes the branch that was left and the branch that was
+    /// taken. The write of the loser is rolled back, which is a change for
+    /// each reader of that value.
     #[test]
     fn a_reorg_covers_both_the_branch_left_and_the_branch_taken() {
         let (mut store, mut chain) = setup();
@@ -773,7 +778,8 @@ mod tests {
     }
 
     /// A fork below the head undoes every envelope above it. The envelope
-    /// the branches share is not a change — only what sits above it is.
+    /// that the branches share is not a change. Only the envelopes above it
+    /// are changes.
     #[test]
     fn a_deep_reorg_undoes_every_envelope_above_the_fork() {
         let (mut store, mut chain) = setup();
@@ -791,12 +797,12 @@ mod tests {
 
         assert_eq!(chain.head(), digest(&winner));
         assert_eq!(changes, expect([whole("a"), whole("b"), whole("c")]));
-        // The fork point is common to both branches, so it never moved.
+        // The fork point is common to the two branches, so it did not move.
         assert!(!changes.touches(&key("base"), None));
     }
 
-    /// A deep fork that loses still moves nothing, however many envelopes
-    /// hang off it.
+    /// A deep fork that loses moves nothing, for any number of envelopes on
+    /// that fork.
     #[test]
     fn a_deep_losing_fork_changes_nothing() {
         let (mut store, mut chain) = setup();
@@ -838,11 +844,12 @@ mod tests {
         let movement = movement(&mut store, &mut chain, [winner.clone()]);
 
         assert_eq!(movement.orphaned, BTreeSet::from([digest(&loser)]));
-        // The winner joined the chain; it did not leave it.
+        // The winner was added to the chain. It did not leave the chain.
         assert!(!movement.orphaned.contains(&digest(&winner)));
     }
 
-    /// Everything above the fork goes, not just the tip that was the head.
+    /// All envelopes above the fork are removed, not only the tip that was
+    /// the head.
     #[test]
     fn a_deep_reorg_orphans_every_envelope_above_the_fork() {
         let (mut store, mut chain) = setup();
@@ -864,11 +871,11 @@ mod tests {
             movement.orphaned,
             BTreeSet::from([digest(&loser), digest(&tail)])
         );
-        // The fork point stayed canonical throughout.
+        // The fork point stayed canonical all the time.
         assert!(!movement.orphaned.contains(&digest(&base)));
     }
 
-    /// A fork that never won was never on the chain, so it leaves nothing.
+    /// A fork that never won was never on the chain, so it orphans nothing.
     #[test]
     fn a_losing_fork_orphans_nothing() {
         let (mut store, mut chain) = setup();
@@ -884,8 +891,8 @@ mod tests {
         );
     }
 
-    /// Two chains sharing a store share no ancestor, so nothing can be said
-    /// about the distance between their heads.
+    /// Two chains in one store have no common ancestor, so the distance
+    /// between their heads is not known.
     #[test]
     fn heads_of_different_chains_diverge() {
         let mut store = MemStorage::default();

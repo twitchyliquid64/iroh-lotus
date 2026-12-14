@@ -1,10 +1,11 @@
-//! Schemas: what an operator declares a namespace's value may hold.
+//! Schemas. An operator uses a schema to declare the values that the value
+//! of a namespace can contain.
 //!
-//! A schema is itself a [`Value`] — a map naming a `type` and that type's
-//! keywords — so it is written, read and browsed like any other state.
-//! The language is closed and small on purpose: every node must judge a
-//! value the same way forever, and anything looser (a regex engine, a
-//! float comparison) is somewhere two builds can disagree.
+//! A schema is a [`Value`]: a map that contains a `type` and the keywords
+//! of that type. Thus users write, read and browse a schema as they do all
+//! other state. The language is closed and small on purpose. Every node
+//! must always judge a value the same way. A less strict feature (a regex
+//! engine, a float comparison) can make two builds disagree.
 //!
 //! | `type`   | keywords                         |
 //! |----------|----------------------------------|
@@ -17,15 +18,17 @@
 //! | `map`    | `values`, `min_len`, `max_len`   |
 //! | `struct` | `fields` (required), `required`  |
 //!
-//! A string's length counts Unicode scalar values. `items` and `values`
-//! default to `any`. A `struct` is closed: a field its `fields` does not
-//! name is refused.
+//! The length of a string is the number of Unicode scalar values. The
+//! default for `items` and `values` is `any`. A `struct` is closed: the
+//! schema refuses a field that `fields` does not name.
 //!
-//! Every type also takes `description`, a string saying what the value
-//! is for. It is carried for whoever reads the schema and judges nothing.
+//! Every type also accepts `description`, a string that tells the purpose
+//! of the value. It is for the person who reads the schema. It judges
+//! nothing.
 //!
-//! The crate is the language alone — parsing, checking, and walking a
-//! schema — so a client can read one without the ledger that enforces it.
+//! This crate contains only the language: parsing, checking, and walking a
+//! schema. Thus a client can read a schema without the ledger that enforces
+//! it.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,26 +38,26 @@ use wire::{
     subkey::{Subkey, SubkeyPath},
 };
 
-/// The prefix of the namespaces the ledger reserves for itself. Their
-/// rules are baked in, so a schema may not name one.
+/// The prefix of the namespaces that the ledger reserves for itself. Their
+/// rules are built in, so a schema must not name one of them.
 pub const RESERVED_PREFIX: &str = "_lotus_";
 
-/// The reserved namespace holding the schemas other namespaces are held
-/// to: a [`Value::Map`] from a namespace's name to its [`Schema`], spelled
-/// as a value.
+/// The reserved namespace that contains the schemas of other namespaces. It
+/// is a [`Value::Map`] from the name of a namespace to its [`Schema`],
+/// written as a value.
 pub const SCHEMA_KEY: &str = "_lotus_schema";
 
-/// What a value must look like.
+/// The shape that a value must have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schema {
     kind: Kind,
     description: Option<String>,
 }
 
-/// The type a [`Schema`] names, with that type's keywords.
+/// The type that a [`Schema`] names, with the keywords of that type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
-    /// Anything.
+    /// Any value.
     Any,
     /// A boolean.
     Bool,
@@ -62,42 +65,42 @@ pub enum Kind {
     Key,
     /// A string.
     String {
-        /// How many Unicode scalar values it may hold.
+        /// The permitted number of Unicode scalar values.
         len: Bounds<u64>,
-        /// The only strings admitted, when `enum` lists them.
+        /// The only permitted strings, if `enum` lists them.
         allowed: Option<BTreeSet<String>>,
     },
     /// An integer.
     Int {
-        /// The range it must lie in.
+        /// The range that the integer must be in.
         range: Bounds<i64>,
-        /// The only integers admitted, when `enum` lists them.
+        /// The only permitted integers, if `enum` lists them.
         allowed: Option<BTreeSet<i64>>,
     },
     /// An array.
     Array {
-        /// What every entry must look like.
+        /// The schema of every entry.
         items: Box<Schema>,
-        /// How many entries it may hold.
+        /// The permitted number of entries.
         len: Bounds<u64>,
     },
-    /// A map under free keys.
+    /// A map with any keys.
     Map {
-        /// What every entry must look like.
+        /// The schema of every entry.
         values: Box<Schema>,
-        /// How many entries it may hold.
+        /// The permitted number of entries.
         len: Bounds<u64>,
     },
-    /// A map under declared keys only.
+    /// A map with only declared keys.
     Struct {
-        /// What each field must look like, by name.
+        /// The schema of each field, by name.
         fields: BTreeMap<String, Schema>,
-        /// The fields that must be present; each is one of `fields`.
+        /// The fields that must be present. Each is one of `fields`.
         required: BTreeSet<String>,
     },
 }
 
-/// An inclusive range, open on any side left unset.
+/// An inclusive range. A side that is not set is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds<T> {
     min: Option<T>,
@@ -105,12 +108,12 @@ pub struct Bounds<T> {
 }
 
 impl<T: Copy> Bounds<T> {
-    /// The least admitted, when there is one.
+    /// The minimum permitted value, if there is one.
     pub fn min(&self) -> Option<T> {
         self.min
     }
 
-    /// The most admitted, when there is one.
+    /// The maximum permitted value, if there is one.
     pub fn max(&self) -> Option<T> {
         self.max
     }
@@ -134,51 +137,53 @@ impl<T: fmt::Display> fmt::Display for Bounds<T> {
 }
 
 impl Schema {
-    /// The type the schema names, with its keywords.
+    /// The type that the schema names, with its keywords.
     pub fn kind(&self) -> &Kind {
         &self.kind
     }
 
-    /// What the schema's author says the value is for. Never judged.
+    /// The purpose of the value, as the author of the schema wrote it.
+    /// Never judged.
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
     }
 
-    /// The schema the value at `path` is held to; `None` where the path
-    /// leads nowhere a conforming value can have anything.
+    /// The schema that applies to the value at `path`. Returns `None` if
+    /// no conforming value can have a value at the path.
     pub fn at(&self, path: &[Subkey]) -> Option<&Schema> {
         path.iter()
             .try_fold(self, |schema, segment| schema.descend(segment))
     }
 }
 
-/// What a path-local check may ask about the value a write lands on, as
-/// it stands before the write. Every answer is O(what the path addresses),
-/// never O(namespace).
+/// The queries that a path-local check can make about the value that a
+/// write changes, as it is before the write. The cost of every query is
+/// O(the value that the path addresses), never O(namespace).
 pub trait Standing {
     type Error;
 
-    /// How many entries the array or map at `path` holds; `None` when
-    /// nothing is there, or a leaf is.
+    /// The number of entries in the array or map at `path`. Returns `None`
+    /// if there is no value there, or if the value is a leaf.
     fn len(&self, path: &[Subkey]) -> Result<Option<u64>, Self::Error>;
 
-    /// Whether `path` addresses anything.
+    /// Whether `path` addresses a value.
     fn contains(&self, path: &[Subkey]) -> Result<bool, Self::Error>;
 
     /// The value at `path`, materialized.
     fn value(&self, path: &[Subkey]) -> Result<Option<Value>, Self::Error>;
 }
 
-/// The outcome of judging a write by the path it lands on.
+/// The result of a check of a write by its path.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Local {
-    /// The verdict a check of the whole resulting value would reach.
+    /// The verdict that a check of the whole resulting value would give.
     Judged(Result<(), Violation>),
-    /// The write cannot be judged from its path: check the whole value.
+    /// The path is not sufficient to judge the write. Check the whole
+    /// value.
     Whole,
 }
 
-/// Why a local check stopped short of `Ok`.
+/// The reason why a local check stopped before `Ok`.
 enum Stop<E> {
     Violation(Violation),
     Whole,
@@ -200,17 +205,21 @@ fn local<E>(judged: Result<(), Stop<E>>) -> Result<Local, E> {
     }
 }
 
-/// Local checks: a nested write judged from the path it lands on.
+/// Local checks: these judge a nested write from its path.
 ///
-/// Sound only because a governed namespace conforms at every head: what
-/// the write does not touch already satisfies the schema, so the one
-/// place a violation can appear is what the write changes — the value it
-/// puts down, and the container whose entries it adds to or takes from.
+/// Local checks are correct only because a governed namespace conforms at
+/// every head. The data that the write does not change already satisfies
+/// the schema. Thus a violation can occur only in the data that the write
+/// changes:
+///  - the value that the write puts at the path,
+///  - the container whose entries the write adds or removes.
+///
 /// Each check reports exactly what [`Schema::check`] would report on the
-/// whole result, or [`Local::Whole`] when the standing value is not the
-/// shape the schema says it must be and that promise is off.
+/// whole result. If the current value does not have the shape that the
+/// schema requires, that guarantee is not true, and the check returns
+/// [`Local::Whole`].
 impl Schema {
-    /// Judges setting (`Some`) or clearing (`None`) the value at `path`.
+    /// Judges a set (`Some`) or a clear (`None`) of the value at `path`.
     /// The write is pre-validated, as a
     /// [`NamespaceOp::SetAt`](storage::NamespaceOp::SetAt) is.
     pub fn check_set<T: Standing>(
@@ -222,8 +231,8 @@ impl Schema {
         local(self.set_at(path.as_ref(), value, standing))
     }
 
-    /// Judges amending the value at `path` — the whole value when `None`
-    /// — by `op`. The write is pre-validated, as a
+    /// Judges an amend by `op` of the value at `path`, or of the whole
+    /// value if `path` is `None`. The write is pre-validated, as a
     /// [`NamespaceOp::AmendAt`](storage::NamespaceOp::AmendAt) is.
     pub fn check_amend<T: Standing>(
         &self,
@@ -236,14 +245,14 @@ impl Schema {
     }
 }
 
-/// What every step below an `any` is held to.
+/// The schema of every step below an `any`.
 static ANY: Schema = Schema {
     kind: Kind::Any,
     description: None,
 };
 
 impl Schema {
-    /// The schema one step down, when the step fits this one.
+    /// The schema one step down, if the step fits this schema.
     fn descend(&self, segment: &Subkey) -> Option<&Schema> {
         match (&self.kind, segment) {
             (Kind::Any, _) => Some(&ANY),
@@ -254,7 +263,7 @@ impl Schema {
         }
     }
 
-    /// The schema `path` leads to.
+    /// The schema at `path`.
     fn locate<E>(&self, path: &[Subkey]) -> Result<&Schema, Stop<E>> {
         self.at(path).ok_or(Stop::Whole)
     }
@@ -272,8 +281,8 @@ impl Schema {
                 .map_err(Stop::Standing)?
                 .ok_or(Stop::Whole)
         };
-        // The container's own faults are found at the container; the
-        // value's, under the path it is written to.
+        // Report a fault of the container at the container. Report a fault
+        // of the value at the path where it is written.
         let at_container = |kind: ViolationKind| Stop::from(Violation::from(kind).within(parents));
         let judge = |node: &Schema, value: &Value| {
             node.check(value)
@@ -302,8 +311,8 @@ impl Schema {
                 Subkey::Key(_),
                 Some(value),
             ) => {
-                // Only a fresh key grows the map, and only a maximum can
-                // mind: neither read happens otherwise.
+                // Only a new key makes the map larger, and only a maximum
+                // can fail. If not both, do not read.
                 if bounds.max.is_some() && !standing.contains(path).map_err(Stop::Standing)? {
                     let grown = len()?.checked_add(1).ok_or(Stop::Whole)?;
                     check_len(bounds, grown).map_err(|v| v.within(parents))?;
@@ -332,8 +341,8 @@ impl Schema {
         match op {
             AmendOp::AppendEntry(entry) => {
                 let Some(len) = standing.len(path).map_err(Stop::Standing)? else {
-                    // Nothing there: the append creates a one-entry array
-                    // as a fresh key, which is a set by another name.
+                    // No value: the append creates a one-entry array at a
+                    // new key. This is the same as a set.
                     let created = Value::Array(vec![entry.clone()]);
                     return self.set_at(path, Some(&created), standing);
                 };
@@ -364,9 +373,9 @@ impl Schema {
             }
             AmendOp::DeleteMatching(_) => {
                 let node = self.locate(path)?;
-                // Removing entries can only break a floor: a minimum
-                // length, or a struct's required fields. Without one
-                // there is nothing to read.
+                // Removal of entries can only break a lower limit: a
+                // minimum length, or the required fields of a struct. If
+                // there is no lower limit, do not read.
                 let has_floor = match &node.kind {
                     Kind::Any => false,
                     Kind::Array { len, .. } | Kind::Map { len, .. } => {
@@ -378,8 +387,8 @@ impl Schema {
                 if !has_floor {
                     return Ok(());
                 }
-                // Which entries match is a question about the entries, so
-                // the container is read — it, not the namespace around it.
+                // Only the entries tell which entries match. Thus read the
+                // container, but not the namespace around it.
                 let mut container = standing
                     .value(path)
                     .map_err(Stop::Standing)?
@@ -394,15 +403,16 @@ impl Schema {
 
 type Keywords = BTreeMap<String, Value>;
 
-/// The keywords every type takes.
+/// The keywords that every type accepts.
 const COMMON: [&str; 2] = ["type", "description"];
 
 impl Schema {
-    /// Parses a schema from the value that spells it.
+    /// Parses a schema from its value.
     ///
-    /// Strict: an unknown type or keyword is an error, never ignored. A
-    /// keyword one node enforced and another skipped would have them
-    /// accept different envelopes.
+    /// The parse is strict: an unknown type or keyword is an error. The
+    /// parser never ignores it. If one node enforced a keyword and a
+    /// different node ignored it, the two nodes would accept different
+    /// envelopes.
     pub fn parse(value: &Value) -> Result<Self, SchemaError> {
         let Value::Map(keywords) = value else {
             return Err(SchemaErrorKind::NotAMap.into());
@@ -503,7 +513,7 @@ impl Schema {
         Ok(Schema { kind, description })
     }
 
-    /// Checks `value` against the schema, reporting the first violation.
+    /// Checks `value` against the schema and reports the first violation.
     pub fn check(&self, value: &Value) -> Result<(), Violation> {
         let wrong = |expected| {
             Err(Violation::from(ViolationKind::WrongType {
@@ -514,9 +524,9 @@ impl Schema {
         match (&self.kind, value) {
             (Kind::Any, _) | (Kind::Bool, Value::Bool(_)) | (Kind::Key, Value::Key(_)) => Ok(()),
             (Kind::String { len, allowed }, Value::String(s)) => {
-                // Scalar values, not bytes or graphemes: the one count
-                // that needs no Unicode tables, so it cannot move under
-                // a dependency bump.
+                // Count scalar values, not bytes or graphemes. Only this
+                // count needs no Unicode tables, so a dependency update
+                // cannot change it.
                 check_len(len, len_of(s.chars().count()))?;
                 check_allowed(allowed, s)
             }
@@ -579,9 +589,10 @@ fn type_name(value: &Value) -> &'static str {
     }
 }
 
-/// A container's length as the schema counts it.
+/// The length of a container, as the schema counts it.
 fn len_of(len: usize) -> u64 {
-    // A length past u64 cannot exist; saturating keeps the cast total.
+    // A length larger than u64 cannot exist. Saturation makes the cast
+    // total.
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
@@ -628,7 +639,7 @@ fn len_bounds(keywords: &Keywords) -> Result<Bounds<u64>, SchemaError> {
     bounds(len(keywords, "min_len")?, len(keywords, "max_len")?)
 }
 
-/// Reads `enum`: a non-empty array of one kind of leaf.
+/// Reads `enum`: a non-empty array of leaves of one kind.
 fn allowed<T: Ord>(
     keywords: &Keywords,
     leaf: impl Fn(&Value) -> Option<T>,
@@ -652,7 +663,7 @@ fn nested(keywords: &Keywords, name: &'static str) -> Result<Schema, SchemaError
 }
 
 /// Parses the value of the schema namespace: a map from the name of a
-/// namespace to the schema its value must satisfy.
+/// namespace to the schema that its value must satisfy.
 pub fn parse_set(value: &Value) -> Result<BTreeMap<NamespaceKey, Schema>, SchemaSetError> {
     let Value::Map(entries) = value else {
         return Err(SchemaSetError::NotAMap);
@@ -675,20 +686,20 @@ pub fn parse_set(value: &Value) -> Result<BTreeMap<NamespaceKey, Schema>, Schema
         .collect()
 }
 
-/// Why the schema namespace refused the value a write would leave it
-/// holding.
+/// The reason why the schema namespace refused the value that a write
+/// would put in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SchemaSetError {
-    /// The namespace holds something other than a map of schemas.
+    /// The namespace contains a value that is not a map of schemas.
     NotAMap,
-    /// An entry is filed under a name no namespace can have.
+    /// An entry has a name that is not a valid namespace name.
     BadName(String),
-    /// An entry names a namespace the ledger reserves for itself.
+    /// An entry names a namespace that the ledger reserves for itself.
     Reserved(String),
     /// The entry for `namespace` is not a schema.
     Invalid {
-        /// The namespace the entry is filed under.
+        /// The name of the entry.
         namespace: String,
         /// What is wrong with it.
         error: SchemaError,
@@ -723,7 +734,8 @@ impl core::error::Error for SchemaSetError {
     }
 }
 
-/// Why a value is not a schema, and where inside it the fault lies.
+/// The reason why a value is not a schema, and the location of the fault
+/// in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaError {
     path: Vec<Subkey>,
@@ -731,13 +743,13 @@ pub struct SchemaError {
 }
 
 impl SchemaError {
-    /// The path from the schema's root to the faulty part of it; empty
-    /// when that is the root itself.
+    /// The path from the root of the schema to the faulty part. It is
+    /// empty if the fault is at the root.
     pub fn path(&self) -> &[Subkey] {
         &self.path
     }
 
-    /// What is wrong there.
+    /// The fault at the path.
     pub fn kind(&self) -> &SchemaErrorKind {
         &self.kind
     }
@@ -757,21 +769,21 @@ impl From<SchemaErrorKind> for SchemaError {
     }
 }
 
-/// What is wrong with one part of a schema.
+/// The fault in one part of a schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SchemaErrorKind {
     /// A schema must be a map.
     NotAMap,
-    /// A keyword the type requires is absent.
+    /// A keyword that the type requires is absent.
     MissingKeyword(&'static str),
-    /// A keyword holds a value it cannot.
+    /// A keyword contains a value that is not permitted.
     BadKeyword(&'static str),
     /// The type has no such keyword.
     UnknownKeyword(String),
     /// There is no such type.
     UnknownType(String),
-    /// A minimum exceeds its maximum.
+    /// A minimum is larger than its maximum.
     InvertedBounds,
     /// A struct requires a field it does not declare.
     UnknownRequired(String),
@@ -796,7 +808,7 @@ impl fmt::Display for SchemaError {
 
 impl core::error::Error for SchemaError {}
 
-/// Where a value breaks its schema, and how.
+/// The location and type of a schema violation in a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
     path: Vec<Subkey>,
@@ -804,13 +816,13 @@ pub struct Violation {
 }
 
 impl Violation {
-    /// The path from the namespace's value to the offending part of it;
-    /// empty when that is the value itself.
+    /// The path from the value of the namespace to the part that violates
+    /// the schema. It is empty if that part is the value itself.
     pub fn path(&self) -> &[Subkey] {
         &self.path
     }
 
-    /// How the value there breaks the schema.
+    /// How the value at the path violates the schema.
     pub fn kind(&self) -> &ViolationKind {
         &self.kind
     }
@@ -820,8 +832,8 @@ impl Violation {
         self
     }
 
-    /// Relocates a violation found under `prefix` to where it lies from
-    /// the root.
+    /// Changes the path of a violation found under `prefix` to the path
+    /// from the root.
     fn within(mut self, prefix: &[Subkey]) -> Self {
         self.path.splice(0..0, prefix.iter().cloned());
         self
@@ -837,36 +849,36 @@ impl From<ViolationKind> for Violation {
     }
 }
 
-/// How a value breaks its schema.
+/// How a value violates its schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ViolationKind {
-    /// The value is of another type than the schema names.
+    /// The type of the value is not the type that the schema names.
     WrongType {
-        /// The type the schema names.
+        /// The type that the schema names.
         expected: &'static str,
-        /// The type the value is.
+        /// The type of the value.
         found: &'static str,
     },
-    /// An integer lies outside its range.
+    /// An integer is outside its range.
     OutOfRange {
         /// The integer.
         value: i64,
-        /// The range it must lie in.
+        /// The range that the integer must be in.
         range: Bounds<i64>,
     },
     /// A string, array or map is too short or too long.
     BadLength {
-        /// The length it has.
+        /// The actual length.
         len: u64,
-        /// The lengths it may have.
+        /// The permitted lengths.
         len_range: Bounds<u64>,
     },
-    /// The value is not one its `enum` lists.
+    /// `enum` does not list the value.
     NotAllowed,
-    /// A struct lacks a field it requires.
+    /// A required field is missing from a struct.
     MissingField(String),
-    /// A struct holds a field it does not declare.
+    /// A struct contains a field that it does not declare.
     UnknownField(String),
 }
 
@@ -892,7 +904,7 @@ impl fmt::Display for Violation {
 
 impl core::error::Error for Violation {}
 
-/// Displays where a fault lies: ` at <path>`, or nothing at the root.
+/// Displays the location of a fault: ` at <path>`, or nothing at the root.
 struct At<'a>(&'a [Subkey]);
 
 impl fmt::Display for At<'_> {
@@ -1079,7 +1091,7 @@ mod tests {
             parse_error(&map([("type", "int".into()), ("pattern", "x".into())])),
             "unknown keyword `pattern`"
         );
-        // A keyword of another type is as unknown as one of none.
+        // A keyword of a different type is unknown, as a keyword of no type is.
         assert_eq!(
             parse_error(&map([("type", "bool".into()), ("min", 1.into())])),
             "unknown keyword `min`"
@@ -1176,8 +1188,8 @@ mod tests {
         ))
     }
 
-    /// One value of every kind a ledger can hold, by the name its type
-    /// goes by.
+    /// One value of every kind that a ledger can contain, by the name of
+    /// its type.
     fn one_of_each() -> [(&'static str, Value); 6] {
         [
             ("string", "s".into()),
@@ -1189,7 +1201,8 @@ mod tests {
         ]
     }
 
-    /// Every type, minimally spelled, with the kind of value it admits.
+    /// Every type in its minimal form, with the kind of value that it
+    /// accepts.
     fn every_type() -> [(Schema, &'static str); 7] {
         [
             (schema([("type", "string".into())]), "string"),
@@ -1230,8 +1243,9 @@ mod tests {
         }
     }
 
-    /// A keyword means something under one type only; under another it is
-    /// as unknown as a misspelling, whatever it holds.
+    /// A keyword has a meaning under one type only. Under a different
+    /// type, it is unknown, as a misspelled keyword is. Its value is not
+    /// important.
     #[test]
     fn every_type_refuses_the_keywords_of_the_others() {
         const KEYWORDS: [&str; 9] = [
@@ -1304,8 +1318,8 @@ mod tests {
             at("servers[3].port").map(Schema::kind),
             Some(Kind::Int { .. })
         ));
-        // A closed struct has nothing under a name it does not declare,
-        // and a leaf has nothing under it at all.
+        // A closed struct has no value under a name that it does not
+        // declare. A leaf has no value under it.
         assert_eq!(at("servers[0].colour"), None);
         assert_eq!(at("servers.host"), None);
         assert_eq!(at("servers[0].host.deeper"), None);
@@ -1363,7 +1377,7 @@ mod tests {
             kind_of_error([("type", strings(["int"]))]),
             SchemaErrorKind::BadKeyword("type")
         );
-        // Types are spelled one way.
+        // Each type has only one spelling.
         assert_eq!(
             kind_of_error([("type", "Int".into())]),
             SchemaErrorKind::UnknownType("Int".to_string())
@@ -1477,8 +1491,8 @@ mod tests {
         }
     }
 
-    /// Scalar values: not the bytes of the encoding, and not what a
-    /// reader would call characters.
+    /// The length counts scalar values. It does not count the bytes of the
+    /// encoding or the characters that a reader sees.
     #[test]
     fn a_string_length_counts_neither_bytes_nor_graphemes() {
         let two = schema([
@@ -1512,7 +1526,8 @@ mod tests {
         );
     }
 
-    /// An enum narrows; it does not widen the bounds beside it.
+    /// An enum makes the permitted set smaller. It does not make the bounds
+    /// with it wider.
     #[test]
     fn an_enum_and_bounds_both_apply() {
         let ints = schema([
@@ -1557,8 +1572,8 @@ mod tests {
         }
     }
 
-    /// Two spellings of one schema are one schema: what is compared when
-    /// a write to the schema set is asked what it changed.
+    /// Two spellings of one schema are equal schemas. The ledger compares
+    /// schemas to find what a write to the schema set changed.
     #[test]
     fn spelling_does_not_distinguish_equal_schemas() {
         assert_eq!(
@@ -1642,8 +1657,8 @@ mod tests {
         );
     }
 
-    /// Field names are data, not keywords: a struct can have a field
-    /// called `type`.
+    /// Field names are data, not keywords. A struct can have a field with
+    /// the name `type`.
     #[test]
     fn a_field_may_be_named_like_a_keyword() {
         let schema = schema([
@@ -1680,8 +1695,8 @@ mod tests {
         );
     }
 
-    /// Which violation is reported cannot depend on anything but the
-    /// value: a missing field first, then entries in key or index order.
+    /// The reported violation depends only on the value. A missing field
+    /// comes first, then entries in key or index order.
     #[test]
     fn the_violation_reported_is_the_first_in_order() {
         let ints = schema([("type", "map".into()), ("values", of("int"))]);
@@ -1705,7 +1720,7 @@ mod tests {
             &ViolationKind::MissingField("z".to_string())
         );
 
-        // A container's own length is judged before what it holds.
+        // The check judges the length of a container before its contents.
         let short = schema([
             ("type", "array".into()),
             ("items", of("int")),
@@ -1761,8 +1776,8 @@ mod tests {
         );
     }
 
-    /// A key is a leaf: only `key` (and `any`) admits one, and nothing
-    /// reaches inside it.
+    /// A key is a leaf. Only `key` (and `any`) accepts a key, and no path
+    /// goes into it.
     #[test]
     fn a_key_is_admitted_as_a_key_only() {
         let trusted = schema([("type", "map".into()), ("values", of("key"))]);
@@ -1775,8 +1790,9 @@ mod tests {
         assert_eq!(violation(&record, &a_key()), "expected map, found key");
     }
 
-    /// A schema is state like any other: it must mean the same after the
-    /// trip through the canonical encoding that every node reads it from.
+    /// A schema is state, as all other state is. It must have the same
+    /// meaning after a round trip through the canonical encoding. Every
+    /// node reads the schema from that encoding.
     #[test]
     fn a_schema_means_the_same_after_the_wire() {
         let spelled = map([
@@ -1825,8 +1841,9 @@ mod tests {
         assert_eq!(set["b"], schema([("type", "int".into())]));
     }
 
-    /// Reserved is the `_lotus_` prefix, exactly: every such name, known
-    /// to this build or not, and nothing that merely resembles one.
+    /// Exactly the `_lotus_` prefix is reserved. Every name with this
+    /// prefix is reserved, also if this build does not know it. A name
+    /// that is only similar is not reserved.
     #[test]
     fn only_the_reserved_prefix_is_reserved() {
         for reserved in [
@@ -1883,12 +1900,12 @@ mod tests {
         );
     }
 
-    /// Something a local check asked of the standing value: which
-    /// [`Standing`] method, of which path.
+    /// A query that a local check made on the current value: the
+    /// [`Standing`] method and the path.
     type Question = (&'static str, Vec<Subkey>);
 
-    /// A value standing in for a namespace, noting every question a
-    /// local check asks of it.
+    /// A value that replaces a namespace in tests. It records every query
+    /// that a local check makes on it.
     struct Recorded<'a> {
         value: &'a Value,
         asked: RefCell<Vec<Question>>,
@@ -1938,7 +1955,7 @@ mod tests {
         }
     }
 
-    /// A nested write, as the ledger hands one to a local check.
+    /// A nested write, as the ledger gives it to a local check.
     #[derive(Debug, Clone)]
     enum Op {
         Set(SubkeyPath, Option<Value>),
@@ -1953,7 +1970,7 @@ mod tests {
             }
         }
 
-        /// The value the write leaves, as the stores compute it.
+        /// The value after the write, as the stores calculate it.
         fn applied_to(&self, standing: &Value) -> Value {
             let mut result = standing.clone();
             match self {
@@ -2004,8 +2021,9 @@ mod tests {
         )
     }
 
-    /// Judges `op` locally and wholly, demands they agree, and yields
-    /// the verdict with what the local check asked of the standing value.
+    /// Judges `op` with a local check and with a whole check, and asserts
+    /// that they agree. Returns the verdict and the queries that the local
+    /// check made on the current value.
     fn judged(
         schema: &Schema,
         standing: &Value,
@@ -2032,8 +2050,8 @@ mod tests {
             .map_or_else(|violation| violation.to_string(), |()| "ok".to_string())
     }
 
-    /// `{name, count, tags: [..], limits: {..}, nested: {on}}`, bounded
-    /// on every side a write can push against.
+    /// `{name, count, tags: [..], limits: {..}, nested: {on}}`, with a
+    /// bound on every side that a write can reach.
     fn local_schema() -> Schema {
         schema([
             ("type", "struct".into()),
@@ -2094,8 +2112,8 @@ mod tests {
         ])
     }
 
-    /// Every kind of nested write, judged from its path, reaches the
-    /// verdict — and the wording — a check of the whole result reaches.
+    /// For every kind of nested write, a check from its path gives the
+    /// same verdict and the same text as a check of the whole result.
     #[test]
     fn a_local_check_agrees_with_the_whole_one() {
         let (schema, value) = (local_schema(), local_value());
@@ -2192,7 +2210,8 @@ mod tests {
             verdict(&schema, &value, &append_op("tags", "d")),
             "length 4 is out of range, must be 1 to 3 at tags"
         );
-        // The length is judged before the entry, as the whole check does.
+        // The check judges the length before the entry, as the whole check
+        // does.
         assert_eq!(
             verdict(&schema, &value, &append_op("tags", 1)),
             "length 4 is out of range, must be 1 to 3 at tags"
@@ -2201,13 +2220,13 @@ mod tests {
             verdict(&schema, &value, &set_op("limits.disk", "x")),
             "length 3 is out of range, must be 1 to 2 at limits"
         );
-        // Replacing an entry of a full map grows nothing.
+        // Replacement of an entry in a full map does not make it larger.
         assert_eq!(verdict(&schema, &value, &set_op("limits.mem", 7)), "ok");
         assert_eq!(verdict(&schema, &value, &clear_op("limits.mem")), "ok");
     }
 
-    /// The point of judging locally: a write under a path asks only about
-    /// that path, and materializes nothing it does not have to.
+    /// This is the purpose of a local check: a write under a path queries
+    /// only that path, and materializes only what is necessary.
     #[test]
     fn a_local_check_reads_no_more_than_the_write_touches() {
         let (schema, value) = (local_schema(), local_value());
@@ -2223,8 +2242,8 @@ mod tests {
                 .collect()
         };
 
-        // A set judges what it writes: nothing standing is read at all
-        // unless a length bound makes the container's size matter.
+        // A set judges the value that it writes. It reads no current value,
+        // unless a length bound makes the size of the container important.
         for op in [
             set_op("name", "api"),
             set_op("nested.why", "x"),
@@ -2249,8 +2268,8 @@ mod tests {
             [("len", at("tags").as_ref().to_vec())]
         );
 
-        // An amend reads the one thing it amends, and only when the
-        // schema could mind the result.
+        // An amend reads only the value that it amends, and only if the
+        // schema can refuse the result.
         assert_eq!(materialized(&add_op("count", 1)), paths(&["count"]));
         assert_eq!(materialized(&append_op("tags", "c")), paths(&[]));
         assert_eq!(
@@ -2262,9 +2281,9 @@ mod tests {
         assert_eq!(materialized(&append_op("free.anything", 1)), paths(&[]));
     }
 
-    /// The promise a local check rests on is that the standing value
-    /// conforms. Where it visibly does not, the check does not guess: it
-    /// hands the write back to be judged whole.
+    /// A local check requires that the current value conforms. If the
+    /// check sees that it does not, it does not guess. It returns the
+    /// write for a whole check.
     #[test]
     fn a_local_check_defers_when_the_standing_value_is_not_what_the_schema_says() {
         let schema = schema([
@@ -2295,7 +2314,7 @@ mod tests {
         }
     }
 
-    /// splitmix64: enough randomness to wander the space of schemas,
+    /// splitmix64: sufficient randomness to explore the space of schemas,
     /// values and writes, the same way on every run.
     struct Rng(u64);
 
@@ -2332,7 +2351,7 @@ mod tests {
     const NAMES: [&str; 4] = ["a", "b", "c", "d"];
     const WORDS: [&str; 5] = ["", "a", "b", "cc", "ddd"];
 
-    /// A random schema, spelled as the value that would be written.
+    /// A random schema, as the value that a write would contain.
     fn random_schema(rng: &mut Rng, depth: u32) -> Value {
         let lengths = |rng: &mut Rng| {
             let min = rng.between(0, 2);
@@ -2405,7 +2424,7 @@ mod tests {
         map(keywords)
     }
 
-    /// A random value of no schema in particular.
+    /// A random value that fits no specified schema.
     fn random_value(rng: &mut Rng, depth: u32) -> Value {
         match rng.below(if depth == 0 { 4 } else { 6 }) {
             0 => rng.pick(&WORDS).into(),
@@ -2423,8 +2442,8 @@ mod tests {
         }
     }
 
-    /// A random value built to fit `node` — though an enum at odds with
-    /// its bounds can still leave it short, which the caller checks.
+    /// A random value made to fit `node`. If an enum conflicts with its
+    /// bounds, the value can still fail to fit. The caller checks this.
     fn random_fit(rng: &mut Rng, node: &Schema) -> Value {
         let count = |rng: &mut Rng, len: &Bounds<u64>| {
             let min = i64::try_from(len.min.unwrap_or(0)).unwrap();
@@ -2481,7 +2500,7 @@ mod tests {
         }
     }
 
-    /// Every path into `value`, the empty one — the value itself — first.
+    /// Every path into `value`. The empty path (the value itself) is first.
     fn paths_into(value: &Value) -> Vec<Vec<Subkey>> {
         let below: Vec<(Subkey, &Value)> = match value {
             Value::Map(entries) => entries
@@ -2504,16 +2523,16 @@ mod tests {
             .collect()
     }
 
-    /// A random write the ledger's pre-validation would let through to
-    /// the schema: its path resolves, and its op fits what is there.
+    /// A random write that the pre-validation of the ledger would send to
+    /// the schema. Its path resolves, and its op fits the current value.
     fn random_op(rng: &mut Rng, schema: &Schema, standing: &Value) -> Option<Op> {
         let target = rng.pick(&paths_into(standing));
         let there = storage::value::walk(standing, &target).expect("the path was just walked");
         let extended =
             |segment: Subkey| -> Vec<Subkey> { target.iter().cloned().chain([segment]).collect() };
         let path = |segments: Vec<Subkey>| SubkeyPath::try_new(segments).ok();
-        // What to write at a path: something that fits the schema there,
-        // or something that most likely does not.
+        // The value to write at a path: a value that fits the schema there,
+        // or a value that most likely does not fit.
         let candidate = |rng: &mut Rng, at: &[Subkey]| match schema.locate::<Infallible>(at) {
             Ok(node) if rng.chance(60) => random_fit(rng, node),
             _ => random_value(rng, 2),
@@ -2583,11 +2602,10 @@ mod tests {
         }
     }
 
-    /// The local check against its oracle, over schemas, conforming
-    /// values and writes nobody thought to write down: whatever the
-    /// write, judging it from its path must reach exactly the verdict
-    /// that applying it and checking the whole result reaches — and must
-    /// never need the whole value to get there.
+    /// Compares the local check with its oracle over random schemas,
+    /// conforming values and writes. For every write, a check from its
+    /// path must give exactly the verdict of a check of the whole result
+    /// after the write. The local check must never need the whole value.
     #[test]
     fn a_local_check_agrees_with_the_whole_one_on_random_writes() {
         let mut rng = Rng(0x10705);
@@ -2611,8 +2629,8 @@ mod tests {
                     Local::Judged(whole.clone()),
                     "\nschema: {schema:?}\nstanding: {standing:?}\nop: {op:?}"
                 );
-                // Whatever was materialized was the write's own target,
-                // never anything above it.
+                // Only the target of the write was materialized, never a
+                // value above it.
                 for read in recorded.materialized() {
                     assert_eq!(read, op.target(), "\nschema: {schema:?}\nop: {op:?}");
                 }
@@ -2626,8 +2644,8 @@ mod tests {
             }
         }
 
-        // A generator that drifted into producing only one verdict would
-        // leave this test agreeing about nothing.
+        // If the generator produced only one verdict, this test would
+        // prove nothing.
         assert!(admitted > 2000, "only {admitted} writes were admitted");
         assert!(refused > 2000, "only {refused} writes were refused");
     }

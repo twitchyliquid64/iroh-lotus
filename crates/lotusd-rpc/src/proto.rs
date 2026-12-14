@@ -1,7 +1,8 @@
-//! The wire types: what a client may ask, and what it is answered with.
+//! The wire types: the requests that a client can send, and the responses
+//! that it gets.
 //!
-//! Request payloads are structs rather than bare variants so a method can
-//! grow a field without changing shape.
+//! Request payloads are structs and not bare variants. Thus a method can get
+//! a new field without a change to its shape.
 
 use core::fmt;
 use std::{
@@ -54,19 +55,21 @@ pub enum Request {
     Compact(Compact),
 }
 
-/// Asks the daemon for an invite: one word a blank node joins the cluster
-/// by, with `lotusd bootstrap`. The daemon remembers the token in it until
-/// it is redeemed or `ttl_millis` pass, whichever comes first.
+/// Asks the daemon for an invite. An invite is one word that a blank node
+/// uses with `lotusd bootstrap` to join the cluster. The daemon keeps the
+/// token of the invite until the token is redeemed or until `ttl_millis`
+/// pass, whichever occurs first.
 ///
-/// Answered with one [`InviteCode`]. Refused as [`FailureKind::Rejected`]
-/// when the daemon serves no peers or could not sign an admission alone.
+/// The response is one [`InviteCode`]. The daemon refuses the request as
+/// [`FailureKind::Rejected`] if it serves no peers, or if it cannot sign an
+/// admission with its own key only.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct CreateInvite {
-    /// The weight the joiner's key is trusted at.
+    /// The trust weight of the key of the joining node.
     #[cbor(key = 1)]
     pub weight: u32,
-    /// How long the invite stays good, on the daemon's clock. The daemon
-    /// caps it.
+    /// The time that the invite stays valid, on the daemon's clock. The daemon
+    /// sets a maximum on this value.
     #[cbor(key = 2)]
     pub ttl_millis: u64,
 }
@@ -77,16 +80,17 @@ pub struct InviteCode {
     /// The invite, ready to paste into `lotusd bootstrap`.
     #[cbor(key = 1)]
     pub text: String,
-    /// How long it stays good from when it was issued, after any cap.
+    /// The time that the invite stays valid after the daemon issued it, after
+    /// the daemon applies its maximum.
     #[cbor(key = 2)]
     pub expires_in_millis: u64,
 }
 
-/// Asks the daemon for the value a path addresses in a namespace, at the
-/// canonical head it stands at.
+/// Asks the daemon for the value at a path in a namespace, at the current
+/// canonical head of the daemon.
 ///
-/// Answered with one [`ValueAt`]: the head and the value are read under
-/// one borrow of the chain, so the value is the one that head holds.
+/// The response is one [`ValueAt`]. The daemon reads the head and the value
+/// under one borrow of the chain, so the value is the value at that head.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Read {
     #[cbor(key = 1)]
@@ -99,24 +103,24 @@ pub struct Read {
 /// Answers [`Read`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct ValueAt {
-    /// The canonical head the value was read at.
+    /// The canonical head at which the daemon read the value.
     #[cbor(key = 1)]
     pub head: EnvelopeDigest,
-    /// What the path addresses, or `None` when the namespace is not held
-    /// or the path stops short of anything inside it.
+    /// The value at the path. `None` if the ledger does not hold the
+    /// namespace, or if the path does not reach a value inside it.
     #[cbor(key = 2)]
     pub value: Option<Value>,
 }
 
-/// Asks the daemon what a path holds, rather than what it is: how many
-/// entries a container has, and the keys of a map.
+/// Asks the daemon about the structure at a path, not the value: the number
+/// of entries in a container, and the keys of a map.
 ///
-/// The answer is about the shape of the value, never the values under it,
-/// so counting a map of ten thousand entries costs one small answer
-/// instead of the whole namespace a [`Read`] would carry back.
+/// The response tells the shape of the value, never the values inside it.
+/// Thus the count of a map of ten thousand entries is one small response. A
+/// [`Read`] would return the whole namespace.
 ///
-/// Answered with one [`Queried`]: the head and the answer are read under
-/// one borrow of the chain, so the answer is the one that head holds.
+/// The response is one [`Queried`]. The daemon reads the head and the response
+/// under one borrow of the chain, so the response is correct for that head.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Query {
     #[cbor(key = 1)]
@@ -132,42 +136,42 @@ pub struct Query {
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryKind {
-    /// How many entries it holds, and nothing about what they are.
+    /// The number of entries in the container, and no data about the entries.
     Len,
-    /// The keys of a map, alongside the count. An array is answered with
-    /// its length either way: its keys are `0..len`.
+    /// The keys of a map, and the count. For an array, the response is only
+    /// the length, because the keys of an array are `0..len`.
     Keys,
 }
 
 /// Answers [`Query`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Queried {
-    /// The canonical head the answer was read at.
+    /// The canonical head at which the daemon read the response.
     #[cbor(key = 1)]
     pub head: EnvelopeDigest,
-    /// What the path addresses, or `None` when the namespace is not held
-    /// or the path stops short of anything inside it.
+    /// The structure at the path. `None` if the ledger does not hold the
+    /// namespace, or if the path does not reach a value inside it.
     #[cbor(key = 2)]
     pub meta: Option<ValueMeta>,
 }
 
-/// What a queried path holds — never the values themselves.
+/// The structure at a queried path. It never contains the values.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ValueMeta {
-    /// A single value — a string, an integer, a bool, or a trusted key.
-    /// Nothing inside it to count or name; a [`Read`] fetches it.
+    /// A single value: a string, an integer, a bool, or a trusted key.
+    /// It has no entries to count or name. Use a [`Read`] to get it.
     Leaf,
-    /// An array, and how many entries it holds.
+    /// An array, and the number of its entries.
     Array(Len),
-    /// A map: how many entries it holds, and their keys when the query
+    /// A map: the number of its entries, and their keys if the query
     /// asked for them.
     Map(MapMeta),
 }
 
 impl ValueMeta {
-    /// How many entries the container holds; `None` for a leaf, which
-    /// holds none rather than zero.
+    /// Returns the number of entries in the container. Returns `None` for a
+    /// leaf, because a leaf has no entries (which is different from zero).
     pub fn entries(&self) -> Option<u64> {
         match self {
             ValueMeta::Leaf => None,
@@ -176,7 +180,7 @@ impl ValueMeta {
         }
     }
 
-    /// The shape the path addresses.
+    /// Returns the shape at the path.
     pub fn shape(&self) -> Shape {
         match self {
             ValueMeta::Leaf => Shape::Leaf,
@@ -186,40 +190,39 @@ impl ValueMeta {
     }
 }
 
-/// How many entries a container holds.
+/// The number of entries in a container.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct Len {
     #[cbor(key = 1)]
     pub len: u64,
 }
 
-/// A map, as much of it as was asked for.
+/// A map, with the data that the query asked for.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct MapMeta {
     #[cbor(key = 1)]
     pub len: u64,
-    /// The entry keys, in key order; `None` when the query asked for the
-    /// length alone, which is not the same as a map with no entries.
+    /// The entry keys, in key order. `None` if the query asked only for the
+    /// length. This is different from a map with no entries.
     #[cbor(key = 2)]
     pub keys: Option<Vec<String>>,
 }
 
-/// Asks the daemon for every namespace the ledger holds and the shape of
-/// the value each one carries.
+/// Asks the daemon for all namespaces in the ledger, and the shape of the
+/// value of each namespace.
 ///
-/// Answered with one [`NamespaceList`]: the head and the listing are read
-/// under one borrow of the chain, so the listing is the one that head
-/// holds.
+/// The response is one [`NamespaceList`]. The daemon reads the head and the
+/// list under one borrow of the chain, so the list is correct for that head.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct ListNamespaces {}
 
 /// Answers [`ListNamespaces`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct NamespaceList {
-    /// The canonical head the listing was read at.
+    /// The canonical head at which the daemon read the list.
     #[cbor(key = 1)]
     pub head: EnvelopeDigest,
-    /// Every namespace the ledger holds, in key order.
+    /// All namespaces in the ledger, in key order.
     #[cbor(key = 2)]
     pub namespaces: Vec<NamespaceEntry>,
 }
@@ -233,13 +236,13 @@ pub struct NamespaceEntry {
     pub shape: Shape,
 }
 
-/// What a namespace's value is at its root: what a path can be walked
-/// into, rather than which leaf type sits there.
+/// The structure of the value at the root of a namespace. It tells whether
+/// a path can go into the value. It does not tell the leaf type.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Shape {
-    /// A single value — a string, an integer, a bool, or a trusted key.
-    /// No path reaches inside one.
+    /// A single value: a string, an integer, a bool, or a trusted key.
+    /// A path cannot go inside a leaf.
     Leaf,
     Array,
     Map,
@@ -255,33 +258,34 @@ impl fmt::Display for Shape {
     }
 }
 
-/// Asks the daemon to write `value` where `path` addresses in `key`,
-/// signed by the daemon's own key and chained onto its current head.
+/// Asks the daemon to write `value` at `path` in `key`. The daemon signs the
+/// write with its own key and chains it onto its current head.
 ///
-/// Weak in the sense that the write claims no precondition: it goes onto
-/// whatever head the daemon stands at when it arrives, and carries one
-/// node's signature only, so it is not immune to a heavier fork. The
-/// chain refuses writes the ledger's rules do not allow — a path into a
-/// namespace the ledger does not hold, or a reserved namespace given the
-/// wrong shape — as a [`FailureKind::Rejected`].
+/// The write is "weak" because it has no precondition. The daemon puts it on
+/// its current head when the request arrives. The write has the signature of
+/// one node only, so a fork with more weight can replace it. The chain refuses
+/// writes that the rules of the ledger do not allow, as a
+/// [`FailureKind::Rejected`]. Examples are a path into a namespace that the
+/// ledger does not hold, or a reserved namespace with the wrong shape.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct WeakSet {
     #[cbor(key = 1)]
     pub key: NamespaceKey,
     /// The path within the namespace to set, or `None` to set the whole
-    /// namespace — creating it if the ledger does not hold it.
+    /// namespace. If the ledger does not hold the namespace, `None` creates it.
     #[cbor(key = 2)]
     pub path: Option<SubkeyPath>,
     #[cbor(key = 3)]
     pub value: Value,
 }
 
-/// Asks the daemon to append `value` to the array `path` addresses in
-/// `key` — the namespace's whole value when no path is given — signed and
-/// chained like a [`WeakSet`].
+/// Asks the daemon to append `value` to the array at `path` in `key`. If there
+/// is no path, the array is the whole value of the namespace. The daemon signs
+/// and chains the write as for a [`WeakSet`].
 ///
-/// A path addressing nothing under an existing map becomes a one-entry
-/// array; anything else that is not an array is refused.
+/// If the path is in an existing map and has no value, the daemon creates an
+/// array with one entry at the path. The daemon refuses all other values that
+/// are not arrays.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct WeakPush {
     #[cbor(key = 1)]
@@ -292,9 +296,10 @@ pub struct WeakPush {
     pub value: Value,
 }
 
-/// Asks the daemon to clear what `path` addresses in `key`, or to delete
-/// the whole namespace when no path is given — signed and chained like a
-/// [`WeakSet`]. Clearing what is not there is refused.
+/// Asks the daemon to clear the value at `path` in `key`. If there is no path,
+/// the daemon deletes the whole namespace. The daemon signs and chains the
+/// write as for a [`WeakSet`]. The daemon refuses to clear a value that does
+/// not exist.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct WeakDelete {
     #[cbor(key = 1)]
@@ -303,17 +308,17 @@ pub struct WeakDelete {
     pub path: Option<SubkeyPath>,
 }
 
-/// Asks the daemon to add `delta` to the integer `path` addresses in
-/// `key` — the namespace's whole value when no path is given — clamping
-/// the sum to whichever of `min` and `max` are set. Signed and chained
-/// like a [`WeakSet`]; the integer must exist.
+/// Asks the daemon to add `delta` to the integer at `path` in `key`. If there
+/// is no path, the integer is the whole value of the namespace. The daemon
+/// clamps the sum to `min` and `max`, if they are set. The daemon signs and
+/// chains the write as for a [`WeakSet`]. The integer must exist.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct WeakIncrement {
     #[cbor(key = 1)]
     pub key: NamespaceKey,
     #[cbor(key = 2)]
     pub path: Option<SubkeyPath>,
-    /// Negative to decrement.
+    /// A negative value decrements.
     #[cbor(key = 3)]
     pub delta: i64,
     #[cbor(key = 4)]
@@ -322,10 +327,11 @@ pub struct WeakIncrement {
     pub max: Option<i64>,
 }
 
-/// Asks the daemon to remove every entry of the map or array `path`
-/// addresses in `key` — the namespace's whole value when no path is
-/// given — that `predicate` matches. Signed and chained like a
-/// [`WeakSet`]; the container must exist, but matching nothing is fine.
+/// Asks the daemon to remove each entry that `predicate` matches from the map
+/// or array at `path` in `key`. If there is no path, the container is the
+/// whole value of the namespace. The daemon signs and chains the write as for
+/// a [`WeakSet`]. The container must exist. It is not an error if no entry
+/// matches.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct WeakDeleteMatching {
     #[cbor(key = 1)]
@@ -336,11 +342,11 @@ pub struct WeakDeleteMatching {
     pub predicate: Predicate,
 }
 
-/// Answers every weak write: [`WeakSet`], [`WeakPush`], [`WeakDelete`],
+/// The response to all weak writes: [`WeakSet`], [`WeakPush`], [`WeakDelete`],
 /// [`WeakIncrement`] and [`WeakDeleteMatching`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Written {
-    /// The digest of the envelope the write was signed into.
+    /// The digest of the signed envelope that contains the write.
     #[cbor(key = 1)]
     pub digest: EnvelopeDigest,
     /// The canonical head after the write.
@@ -350,8 +356,8 @@ pub struct Written {
     pub outcome: WriteOutcome,
 }
 
-/// What a write did to the canonical head — [`state::Insert`] as the
-/// control protocol spells it.
+/// The effect of a write on the canonical head. This is [`state::Insert`] in
+/// the format of the control protocol.
 ///
 /// [`state::Insert`]: https://docs.rs/state
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
@@ -359,7 +365,7 @@ pub struct Written {
 pub enum WriteOutcome {
     /// The head moved forward onto the new envelope.
     Extended,
-    /// The canonical chain switched branches, abandoning `from`.
+    /// The canonical chain changed to a different branch and abandoned `from`.
     Reorged(Reorged),
     /// The head did not move: the envelope lost its fork.
     Unchanged,
@@ -380,33 +386,35 @@ impl fmt::Display for WriteOutcome {
     }
 }
 
-/// The head a reorg abandoned.
+/// The head that a reorg abandoned.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Reorged {
     #[cbor(key = 1)]
     pub from: EnvelopeDigest,
 }
 
-/// Asks the daemon to prune envelopes past its retention policy, now and
-/// eagerly — the periodic pass it runs anyway waits for enough to be
-/// worth a sweep. What the policy keeps — the newest envelopes, the
-/// ledger's min-keep-minutes floor, roots pinned by pending invites —
-/// stays either way.
+/// Asks the daemon to prune envelopes outside its retention policy, now.
+/// The periodic pass of the daemon waits until enough envelopes are eligible.
+/// This request always keeps the envelopes that the policy keeps:
+///  - the newest envelopes,
+///  - the envelopes within the min-keep-minutes floor of the ledger,
+///  - the roots that pending invites pin.
 ///
 /// Answered with one [`Compacted`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Compact {}
 
-/// Answers [`Compact`]: how the oldest held envelope moved.
+/// The response to [`Compact`]: the change to the oldest held envelope.
 #[derive(Debug, Clone, Copy, Cbor, PartialEq, Eq)]
 pub struct Compacted {
-    /// Where the oldest envelope stood before.
+    /// The oldest envelope before the compaction.
     #[cbor(key = 1)]
     pub from: EnvelopeDigest,
-    /// Where it stands now — `from`, when nothing was eligible.
+    /// The oldest envelope after the compaction. It is `from` if no envelope
+    /// was eligible.
     #[cbor(key = 2)]
     pub to: EnvelopeDigest,
-    /// How many envelopes were pruned — removed from the log.
+    /// The number of envelopes that were pruned (removed from the log).
     #[cbor(key = 3)]
     pub pruned: u64,
 }
@@ -415,12 +423,13 @@ pub struct Compacted {
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct GetVersion {}
 
-/// Asks the daemon how much of the chain it holds.
+/// Asks the daemon for the part of the chain that it holds.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct GetChainRange {}
 
-/// Asks the daemon who it is, how much of the chain it holds, and how it
-/// stands with its peers — everything `status` prints, in one answer.
+/// Asks the daemon for its identity, the part of the chain that it holds, and
+/// the state of its peers. The one response contains all data that `status`
+/// prints.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct GetStatus {}
 
@@ -429,49 +438,51 @@ pub struct GetStatus {}
 pub struct NodeStatus {
     #[cbor(key = 1)]
     pub version: String,
-    /// The node's id in the cluster: the id of its signing key.
+    /// The id of the node in the cluster. This is the id of its signing key.
     #[cbor(key = 2)]
     pub node: KeyId,
-    /// The iroh endpoint it serves peers on; `None` when it runs without one.
+    /// The iroh endpoint on which the node serves peers. `None` if the node
+    /// runs without an endpoint.
     #[cbor(key = 3)]
     pub endpoint: Option<EndpointInfo>,
     #[cbor(key = 4)]
     pub chain: ChainRange,
-    /// Every node the daemon keeps a connection to, in node id order.
+    /// All nodes to which the daemon keeps a connection, in node id order.
     #[cbor(key = 5)]
     pub peers: Vec<PeerInfo>,
-    /// How many connections from peers the daemon is serving.
+    /// The number of connections from peers that the daemon serves.
     #[cbor(key = 6)]
     pub inbound: u32,
-    /// Whether the ledger's listing of this node carries the address its
-    /// endpoint reports; `None` when it runs without an endpoint.
+    /// Tells if the ledger entry for this node contains the address that the
+    /// endpoint reports. `None` if the node runs without an endpoint.
     #[cbor(key = 7)]
     pub published: Option<Published>,
-    /// What the cluster's listing of this node calls it; `None` when it
-    /// sets no name, or from a daemon too old to say.
+    /// The name of this node in the cluster listing. `None` if the listing
+    /// sets no name, or if the daemon is too old to send the name.
     #[cbor(key = 8)]
     pub name: Option<String>,
 }
 
-/// Where the daemon's own `cluster-nodes` listing stands against the
-/// address its endpoint reports.
+/// The state of the `cluster-nodes` entry for the daemon, compared with the
+/// address that its endpoint reports.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Published {
-    /// Nothing has been compared yet.
+    /// The daemon has not compared them yet.
     Unchecked(Unchecked),
-    /// The ledger lists the address the endpoint reports.
+    /// The ledger contains the address that the endpoint reports.
     Published(Unchecked),
-    /// The address moved; the listing is about to be, or being, updated.
+    /// The address changed. The update of the entry is pending or in progress.
     Pending(Unchecked),
     /// The ledger does not list this node.
     NotListed(Unchecked),
-    /// The ledger lists this node under another endpoint id, given in
-    /// z-base-32, so the listing is not this endpoint's to keep.
+    /// The ledger lists this node under a different endpoint id (in z-base-32).
+    /// Thus this endpoint does not update the entry.
     OtherEndpoint(OtherEndpoint),
-    /// The listing is stale and the node cannot sign the update alone.
+    /// The entry is stale, and the node cannot sign the update with its own
+    /// key only.
     CannotSign(Reason),
-    /// The last update failed; it is retried.
+    /// The last update failed. The daemon tries it again.
     Failed(Reason),
 }
 
@@ -493,41 +504,43 @@ impl fmt::Display for Published {
     }
 }
 
-/// A state that carries nothing yet; a struct so it can.
+/// A state that contains no data. It is a struct so that it can get fields
+/// in the future.
 #[derive(Debug, Clone, Cbor, Default, PartialEq, Eq)]
 pub struct Unchecked {}
 
-/// The endpoint id a listing names instead of the daemon's, in z-base-32.
+/// The endpoint id that an entry contains in place of the endpoint id of the
+/// daemon, in z-base-32.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct OtherEndpoint {
     #[cbor(key = 1)]
     pub endpoint: String,
 }
 
-/// Why a state was reached, for a person.
+/// The reason for a state, for a person to read.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Reason {
     #[cbor(key = 1)]
     pub reason: String,
 }
 
-/// An iroh endpoint as the control protocol describes it: the endpoint id
-/// in z-base-32, and each transport address in iroh's own `kind:addr`
-/// spelling. Strings rather than iroh's types, so a client need not carry
-/// iroh to read a status.
+/// An iroh endpoint in the format of the control protocol: the endpoint id in
+/// z-base-32, and each transport address in the `kind:addr` format of iroh.
+/// These are strings and not iroh types, so a client does not need iroh to
+/// read a status.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct EndpointInfo {
     #[cbor(key = 1)]
     pub id: String,
     #[cbor(key = 2)]
     pub addrs: Vec<String>,
-    /// The IP families the endpoint has sockets bound for; `None` when it
-    /// has none, or from a daemon too old to say.
+    /// The IP families for which the endpoint has bound sockets. `None` if it
+    /// has none, or if the daemon is too old to send this field.
     #[cbor(key = 3)]
     pub ip_family: Option<IpFamily>,
 }
 
-/// The IP families an endpoint has sockets bound for.
+/// The IP families for which an endpoint has bound sockets.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum IpFamily {
@@ -546,32 +559,32 @@ impl fmt::Display for IpFamily {
     }
 }
 
-/// One peer the daemon keeps a connection to.
+/// One peer to which the daemon keeps a connection.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct PeerInfo {
-    /// The peer's node id, as `cluster-nodes` lists it.
+    /// The node id of the peer, as `cluster-nodes` lists it.
     #[cbor(key = 1)]
     pub node: KeyId,
-    /// The endpoint id the ledger says to reach it at, in z-base-32.
+    /// The endpoint id of the peer in the ledger, in z-base-32.
     #[cbor(key = 2)]
     pub endpoint: String,
     #[cbor(key = 3)]
     pub state: PeerState,
-    /// What the cluster's listing of the peer calls it; `None` when it
-    /// sets no name, or from a daemon too old to say.
+    /// The name of the peer in the cluster listing. `None` if the listing
+    /// sets no name, or if the daemon is too old to send the name.
     #[cbor(key = 4)]
     pub name: Option<String>,
 }
 
-/// Where a peer's connection stands.
+/// The state of the connection to a peer.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerState {
-    /// A dial is in progress; `attempt` counts the failures before it.
+    /// A dial is in progress. `attempt` is the number of failures before it.
     Dialing(Attempt),
     /// The connection is up.
     Connected(Connected),
-    /// The last dial failed; waiting before the next one.
+    /// The last dial failed. The daemon waits before the next dial.
     Backoff(Attempt),
 }
 
@@ -588,7 +601,7 @@ impl fmt::Display for PeerState {
     }
 }
 
-/// How many dials have failed so far.
+/// The number of dials that failed.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Attempt {
     #[cbor(key = 1)]
@@ -598,12 +611,13 @@ pub struct Attempt {
 /// A connected peer.
 #[derive(Debug, Clone, Cbor, Default, PartialEq, Eq)]
 pub struct Connected {
-    /// The software version the peer says it runs; `None` until it has
-    /// said, when it does not, or from a daemon too old to ask.
+    /// The software version that the peer reports. `None` if the peer has not
+    /// sent its version yet, if it does not send it, or if the daemon is too
+    /// old to ask for it.
     #[cbor(key = 1)]
     pub version: Option<String>,
-    /// The path the connection's traffic takes; `None` while iroh has
-    /// selected none, or from a daemon too old to say.
+    /// The path of the traffic of the connection. `None` if iroh has not
+    /// selected a path, or if the daemon is too old to send this field.
     #[cbor(key = 2)]
     pub route: Option<Route>,
 }
@@ -621,11 +635,11 @@ impl fmt::Display for Connected {
     }
 }
 
-/// The path a connection's traffic takes to its peer.
+/// The path of the traffic of a connection to its peer.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
-    /// Straight to the peer's address.
+    /// Directly to the address of the peer.
     Direct(Direct),
     /// Through a relay server.
     Relay(Relay),
@@ -646,7 +660,7 @@ impl fmt::Display for Route {
 /// A direct path.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Direct {
-    /// The peer's socket address, as `ip:port`.
+    /// The socket address of the peer, as `ip:port`.
     #[cbor(key = 1)]
     pub addr: String,
 }
@@ -654,7 +668,7 @@ pub struct Direct {
 /// A path over a custom transport.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Custom {
-    /// The peer's address on that transport.
+    /// The address of the peer on that transport.
     #[cbor(key = 1)]
     pub addr: String,
 }
@@ -662,16 +676,16 @@ pub struct Custom {
 /// A relayed path.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Relay {
-    /// The relay server's URL.
+    /// The URL of the relay server.
     #[cbor(key = 1)]
     pub url: String,
 }
 
-/// Asks the daemon for envelopes it holds.
+/// Asks the daemon for envelopes that it holds.
 ///
-/// Answered with one [`Response::Envelope`] per envelope and nothing else,
-/// so a client that asked for envelopes the node does not hold learns it
-/// from the stream simply ending.
+/// The response is one [`Response::Envelope`] for each envelope and nothing
+/// else. If a client asks for envelopes that the node does not hold, the
+/// stream ends without them.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct GetEnvelopes {
     #[cbor(key = 1)]
@@ -679,7 +693,7 @@ pub struct GetEnvelopes {
 }
 
 impl GetEnvelopes {
-    /// Asks for the whole canonical chain the node still holds.
+    /// Asks for the whole canonical chain that the node still holds.
     pub fn chain() -> Self {
         Self {
             select: EnvelopeSelector::Chain(ChainWalk::default()),
@@ -691,12 +705,12 @@ impl GetEnvelopes {
         Self::walk(ChainWalk::default().with_limit(limit))
     }
 
-    /// Asks for the envelopes the node stored within the last `since`.
+    /// Asks for the envelopes that the node stored within the last `since`.
     pub fn since(since: Duration) -> Self {
         Self::walk(ChainWalk::default().with_since(since))
     }
 
-    /// Asks for the part of the canonical chain `walk` describes.
+    /// Asks for the part of the canonical chain that `walk` describes.
     pub fn walk(walk: ChainWalk) -> Self {
         Self {
             select: EnvelopeSelector::Chain(walk),
@@ -711,35 +725,35 @@ impl GetEnvelopes {
     }
 }
 
-/// Which envelopes a [`GetEnvelopes`] asks for.
+/// The envelopes that a [`GetEnvelopes`] asks for.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvelopeSelector {
     /// The canonical chain, oldest first.
     Chain(ChainWalk),
-    /// Only these envelopes, in the order asked for and wherever they sit
-    /// in the log — an orphan included. Digests the node does not hold are
-    /// left out of the answer rather than reported.
+    /// Only these envelopes, in the requested order, at any position in the
+    /// log. This includes orphans. The response does not include digests
+    /// that the node does not hold, and does not report them.
     Digests(Vec<EnvelopeDigest>),
 }
 
 /// How much of the canonical chain to send.
 ///
-/// Both bounds are counted back from the head, and both may be set: the
-/// walk stops at whichever it reaches first.
+/// The two bounds are counted back from the head. Both bounds can be set.
+/// The walk stops at the first bound that it reaches.
 #[derive(Debug, Copy, Clone, Cbor, Default, PartialEq, Eq)]
 pub struct ChainWalk {
-    /// At most this many envelopes, counted back from the head; `None` for
-    /// everything the node still holds.
+    /// The maximum number of envelopes, counted back from the head. `None`
+    /// for all envelopes that the node still holds.
     #[cbor(key = 1)]
     pub limit: Option<u32>,
-    /// Only envelopes the node stored within this many milliseconds of
-    /// now, by that node's own clock; `None` for however far back its log
-    /// goes.
+    /// Only envelopes that the node stored within this number of milliseconds
+    /// before now, by the clock of the node. `None` for all envelopes in its
+    /// log.
     ///
-    /// A window, not an instant, precisely because the clock is the
-    /// daemon's: a client naming an absolute time would be naming it on a
-    /// clock the daemon does not read.
+    /// This is a window and not an instant because the clock is the clock of
+    /// the daemon. An absolute time from a client would be on a different
+    /// clock, which the daemon does not read.
     #[cbor(key = 2)]
     pub since_millis: Option<u64>,
 }
@@ -751,48 +765,49 @@ impl ChainWalk {
         self
     }
 
-    /// Stops the walk at the envelopes the node stored longer than `since`
-    /// ago. A window past what a `u64` of milliseconds holds saturates,
-    /// which reaches further back than any log goes.
+    /// Stops the walk at the envelopes that the node stored more than `since`
+    /// ago. A window larger than a `u64` of milliseconds saturates. The
+    /// saturated value goes back further than any log.
     pub fn with_since(mut self, since: Duration) -> Self {
         self.since_millis = Some(u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
         self
     }
 
-    /// The window this walk asks for, if it asks for one.
+    /// Returns the window of this walk, if it has a window.
     pub fn since(&self) -> Option<Duration> {
         self.since_millis.map(Duration::from_millis)
     }
 }
 
-/// One envelope of a [`GetEnvelopes`] answer.
+/// One envelope of a [`GetEnvelopes`] response.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct EnvelopeFrame {
-    /// The digest the node holds this envelope under. Derivable from the
-    /// envelope, and sent anyway so a client need not re-encode to name
-    /// what it was given.
+    /// The digest under which the node holds this envelope. A client can
+    /// derive it from the envelope. The node sends it so that the client
+    /// does not have to encode the envelope again to get the digest.
     #[cbor(key = 1)]
     pub digest: EnvelopeDigest,
     #[cbor(key = 2)]
     pub envelope: Envelope,
-    /// What the sending node made of the signatures. Outside the
-    /// envelope's canonical encoding, so it travels beside it.
+    /// The result of the signature verification on the sending node. It is
+    /// not part of the canonical encoding of the envelope, so it is sent
+    /// next to the envelope.
     #[cbor(key = 3)]
     pub verification: Verification,
-    /// When the sending node's log first stored the envelope, in
-    /// milliseconds since the unix epoch on that node's clock.
+    /// The time at which the log of the sending node first stored the
+    /// envelope, in milliseconds since the unix epoch on the clock of that
+    /// node.
     ///
-    /// For an operator reading a log and nothing else. Two nodes disagree
-    /// about it by construction, so nothing that decides anything may
-    /// read it — the ledger's own notion of time is a signed timestamp
-    /// inside the envelope.
+    /// This is only for an operator who reads a log. Different nodes have
+    /// different values, so no decision may use it. The time of the ledger
+    /// is the signed timestamp inside the envelope.
     #[cbor(key = 4)]
     pub stored_at_millis: i64,
 }
 
 impl EnvelopeFrame {
-    /// The frame carrying `envelope` as the node holds it — verification
-    /// status, and when the log first saw it.
+    /// Returns the frame that contains `envelope` as the node holds it, with
+    /// the verification status and the time that the log first stored it.
     pub fn new(digest: EnvelopeDigest, envelope: Envelope, stored_at_millis: i64) -> Self {
         Self {
             digest,
@@ -802,20 +817,21 @@ impl EnvelopeFrame {
         }
     }
 
-    /// When the sending node first stored this envelope, as a datetime —
-    /// `None` only for a number no datetime can hold, which is a peer
-    /// sending nonsense rather than anything a log produces.
+    /// Returns the time at which the sending node first stored this envelope,
+    /// as a datetime. Returns `None` only if a datetime cannot hold the
+    /// number. A log does not make such a number, so the peer sent an
+    /// invalid value.
     ///
-    /// The instant the number names, which is UTC by construction: it
-    /// crosses as milliseconds since the epoch, so whoever shows it can
-    /// put it into whatever zone their reader is in.
+    /// The datetime is always UTC, because the value is sent as milliseconds
+    /// since the epoch. The code that shows it can convert it to the time
+    /// zone of the reader.
     pub fn stored_at(&self) -> Option<DateTime<Utc>> {
         DateTime::from_timestamp_millis(self.stored_at_millis)
     }
 
-    /// The envelope as the sending node holds it: the verification status
-    /// put back where it belongs, so a reader sees what that node
-    /// concluded rather than an unchecked envelope.
+    /// Returns the envelope as the sending node holds it. The verification
+    /// status is put back into the envelope. Thus a reader sees the result
+    /// from that node, and not an unchecked envelope.
     pub fn into_parts(self) -> (EnvelopeDigest, Envelope) {
         let mut envelope = self.envelope;
         envelope.set_verification_status(self.verification.into());
@@ -823,19 +839,20 @@ impl EnvelopeFrame {
     }
 }
 
-/// How an envelope's signatures scored on the node that holds it.
+/// The result of the signature verification of an envelope on the node that
+/// holds it.
 ///
-/// Mirrors [`wire::VerificationStatus`], which never crosses the ledger
-/// wire: it is what a node concluded about an envelope, not something the
-/// envelope carries.
+/// This is a copy of [`wire::VerificationStatus`], which is never sent on the
+/// ledger wire. It is the result that a node calculated for an envelope. The
+/// envelope does not contain it.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Verification {
-    /// Nothing has checked the signatures yet.
+    /// The signatures are not checked yet.
     Unchecked,
-    /// These keys' signatures did not verify.
+    /// The signatures of these keys did not verify.
     Failed(BTreeSet<KeyId>),
-    /// Every signature verified, together worth this much.
+    /// All signatures verified. The value is their total weight.
     AllMatched(u32),
 }
 
@@ -865,32 +882,32 @@ impl From<Verification> for VerificationStatus {
     }
 }
 
-/// Asks the daemon to report every movement of the chain that `selector`
-/// picks out, until the connection is dropped.
+/// Asks the daemon to report each movement of the chain that `selector`
+/// selects, until the connection is dropped.
 ///
-/// One selector per watch: a connection carries one request, so a client
-/// watching several things opens several connections.
+/// A watch has one selector. A connection contains one request, so a client
+/// that watches more than one thing opens more than one connection.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Watch {
     #[cbor(key = 1)]
     pub selector: WatchSelector,
 }
 
-/// What a [`Watch`] asks to hear about.
+/// The changes that a [`Watch`] asks to receive.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchSelector {
-    /// Every movement of the canonical head, whatever it changed.
+    /// Each movement of the canonical head, for all changes.
     Head,
-    /// Any change anywhere under a namespace.
+    /// A change at any location in a namespace.
     Namespace(NamespaceKey),
-    /// A change to what a path addresses in a namespace.
+    /// A change to the value at a path in a namespace.
     Path(WatchPath),
-    /// One envelope leaving the canonical chain.
+    /// The removal of one envelope from the canonical chain.
     Orphaned(EnvelopeDigest),
 }
 
-/// The path a [`WatchSelector::Path`] watches.
+/// The path that a [`WatchSelector::Path`] watches.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct WatchPath {
     #[cbor(key = 1)]
@@ -899,51 +916,51 @@ pub struct WatchPath {
     pub path: SubkeyPath,
 }
 
-/// One frame of a [`Watch`]'s answer.
+/// One frame of the response to a [`Watch`].
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchEvent {
-    /// The chain moved in a way the watch selects.
+    /// The chain moved in a way that the watch selects.
     Changed(Changed),
-    /// A digest the watch asked about is already off the chain. An
-    /// orphaned envelope never returns, so there is nothing further to
-    /// say and the stream ends here.
+    /// A digest that the watch asked about is already removed from the chain.
+    /// An orphaned envelope never comes back, so there are no more events and
+    /// the stream ends here.
     AlreadyOrphaned(EnvelopeDigest),
 }
 
-/// One movement of the chain, as a watcher is told about it.
+/// One movement of the chain, as the daemon reports it to a watcher.
 ///
-/// A movement the watcher slept through is merged into the next one, so
-/// `from` is where it was last told the head stood rather than the head
-/// immediately before `head`.
+/// If a movement occurs while the watcher does not read, the daemon merges it
+/// into the next movement. Thus `from` is the head in the last report to the
+/// watcher, and not always the head immediately before `head`.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Changed {
-    /// The head the chain stood at before these changes.
+    /// The head of the chain before these changes.
     #[cbor(key = 1)]
     pub from: EnvelopeDigest,
-    /// The head it stands at now.
+    /// The head of the chain now.
     #[cbor(key = 2)]
     pub head: EnvelopeDigest,
-    /// What changed, by namespace. Everything the movement did, not only
-    /// the part the selector picked out.
+    /// The changes, by namespace. This contains all changes of the movement,
+    /// not only the part that the selector selected.
     #[cbor(key = 3)]
     pub changes: BTreeMap<NamespaceKey, NamespaceChange>,
-    /// The envelopes that left the canonical chain on the way.
+    /// The envelopes that the movement removed from the canonical chain.
     #[cbor(key = 4)]
     pub orphaned: BTreeSet<EnvelopeDigest>,
 }
 
-/// What changed inside one namespace.
+/// The changes inside one namespace.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NamespaceChange {
     /// The namespace was written, removed, or amended at its root.
     Whole,
-    /// Only these paths were touched. No path here is a prefix of another.
+    /// Only these paths changed. No path here is a prefix of another path.
     Paths(BTreeSet<SubkeyPath>),
 }
 
-/// One frame of the answer to a request.
+/// One frame of the response to a request.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Response {
@@ -953,9 +970,9 @@ pub enum Response {
     ChainRange(ChainRange),
     /// Answers [`GetStatus`].
     Status(NodeStatus),
-    /// Answers [`GetEnvelopes`], once per envelope sent.
+    /// Answers [`GetEnvelopes`], once for each envelope sent.
     Envelope(EnvelopeFrame),
-    /// Answers [`Watch`], as many times as the chain moves.
+    /// Answers [`Watch`], once for each movement of the chain.
     Watch(WatchEvent),
     /// Answers [`Read`].
     Value(ValueAt),
@@ -963,19 +980,19 @@ pub enum Response {
     Namespaces(NamespaceList),
     /// Answers [`Query`].
     Queried(Queried),
-    /// Answers every weak write, [`WeakSet`] and its siblings.
+    /// Answers all weak writes: [`WeakSet`] and the related requests.
     Written(Written),
     /// Answers [`CreateInvite`].
     Invite(InviteCode),
     /// Answers [`Compact`].
     Compacted(Compacted),
-    /// Ends the stream: the request could not be served to completion.
+    /// Ends the stream. The daemon could not serve the request completely.
     Failed(Failure),
 }
 
 impl Response {
-    /// The name of this variant, for reporting an answer to a question
-    /// nobody asked.
+    /// Returns the name of this variant. Used to report a response that does
+    /// not match the request.
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Response::Version(_) => "version",
@@ -994,35 +1011,37 @@ impl Response {
     }
 }
 
-/// How much of the chain a node holds: everything from `root` to `head`.
+/// The part of the chain that a node holds: all envelopes from `root` to `head`.
 ///
-/// Both ends come from one read, so `root` never overtakes the `head` it
-/// arrives with — reading them apart could catch compaction mid-move.
+/// The daemon reads the two ends in one read, so `root` is never after the
+/// `head` that it arrives with. Two separate reads could occur in the middle
+/// of a compaction.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct ChainRange {
-    /// The oldest envelope still held, until compaction moves it forward.
+    /// The oldest envelope that the node still holds. Compaction moves it
+    /// forward.
     #[cbor(key = 1)]
     pub root: EnvelopeDigest,
-    /// The canonical head the node stands at.
+    /// The current canonical head of the node.
     #[cbor(key = 2)]
     pub head: EnvelopeDigest,
 }
 
-/// Why a request could not be served.
+/// The reason that the daemon could not serve a request.
 ///
-/// Coarse on purpose: the daemon's internal error types are not part of the
-/// protocol, and a client can only act on the category.
+/// This type is intentionally general. The internal error types of the daemon
+/// are not part of the protocol, and a client can only act on the category.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Failure {
     #[cbor(key = 1)]
     pub kind: FailureKind,
-    /// For an operator to read, never for a client to parse.
+    /// For an operator to read. A client must not parse it.
     #[cbor(key = 2)]
     pub message: String,
 }
 
 impl Failure {
-    /// The daemon broke while serving a request it understood.
+    /// The daemon failed while it served a request that it understood.
     pub fn internal(message: impl Into<String>) -> Self {
         Self {
             kind: FailureKind::Internal,
@@ -1030,8 +1049,8 @@ impl Failure {
         }
     }
 
-    /// The daemon does not serve this request — an older build than the
-    /// client, or a request it could not decode at all.
+    /// The daemon does not serve this request. The daemon is an older build
+    /// than the client, or it could not decode the request.
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self {
             kind: FailureKind::Unsupported,
@@ -1039,8 +1058,7 @@ impl Failure {
         }
     }
 
-    /// The daemon understood the request, and the chain refused what it
-    /// asked for.
+    /// The daemon understood the request, and the chain refused the request.
     pub fn rejected(message: impl Into<String>) -> Self {
         Self {
             kind: FailureKind::Rejected,
@@ -1059,11 +1077,11 @@ impl fmt::Display for Failure {
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
-    /// The daemon could not carry the request out.
+    /// The daemon could not do the request.
     Internal,
     /// The daemon does not serve this request.
     Unsupported,
-    /// The chain refused what the request asked for. Asking again the
-    /// same way gets the same answer; the request itself has to change.
+    /// The chain refused the request. The same request gets the same
+    /// response again. The request must change.
     Rejected,
 }

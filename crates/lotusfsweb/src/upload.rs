@@ -1,8 +1,10 @@
-//! Files arriving from a browser's form, written into a directory.
+//! Writes the files from a browser form into a directory.
 //!
-//! A file is written under a name of its own beside where it is going and
-//! moved there once all of it has arrived, so an upload cut off part way —
-//! a closed tab, a lost connection — leaves what was there as it was.
+//! Each file is written under a temporary name in the destination
+//! directory. When all of the file has arrived, it is moved to its
+//! destination name. Thus an upload that stops before it completes (for
+//! example, a closed tab or a lost connection) does not change the file
+//! that was there.
 
 use std::{io, pin::pin, sync::Arc};
 
@@ -17,14 +19,14 @@ use tokio_util::io::StreamReader;
 
 use crate::Error;
 
-/// The form field files arrive in.
+/// The form field that contains the files.
 pub const FIELD: &str = "file";
 
-/// What the name of a file still arriving ends in.
+/// The suffix of the name of a file that is not yet complete.
 pub const PARTIAL_SUFFIX: &str = ".lotusfsweb-part";
 
-/// The permissions a new file is given, as a shell's `>` gives one under
-/// the usual umask.
+/// The permissions of a new file. These are the permissions that the `>` of
+/// a shell gives with the usual umask.
 const FILE_MODE: u32 = 0o644;
 
 /// Finds `name` in the directory `parent`.
@@ -38,7 +40,7 @@ pub async fn lookup(session: &Session, parent: NodeId, name: &Name) -> Result<At
         .map_err(Error::Filer)
 }
 
-/// Finds `name` in the directory `parent`, when there is such an entry.
+/// Finds `name` in the directory `parent`, if the entry exists.
 pub async fn find(session: &Session, parent: NodeId, name: &Name) -> Result<Option<Attr>, Error> {
     match lookup(session, parent, name).await {
         Ok(attr) => Ok(Some(attr)),
@@ -47,14 +49,14 @@ pub async fn find(session: &Session, parent: NodeId, name: &Name) -> Result<Opti
     }
 }
 
-/// A file still arriving, under the name it has until it is whole.
-/// Dropped before it is [`kept`](Self::keep), it is removed again —
-/// however the upload stopped, the request being abandoned included.
+/// A file that is not yet complete, under its temporary name. If it is
+/// dropped before it is [`kept`](Self::keep), it is removed. This is true
+/// for all causes of a stopped upload, also an abandoned request.
 struct Partial {
     session: Arc<Session>,
     parent: NodeId,
     node: NodeId,
-    /// `None` once kept.
+    /// `None` after the file is kept.
     name: Option<Name>,
 }
 
@@ -80,7 +82,8 @@ impl Partial {
         })
     }
 
-    /// Moves the file to `name` beside it, replacing what is there.
+    /// Moves the file to `name` in the same directory, and replaces the
+    /// entry that is there.
     async fn keep(mut self, name: &Name) -> Result<(), Error> {
         let partial = self.name.clone().expect("kept once, by value");
         self.session
@@ -101,7 +104,7 @@ impl Drop for Partial {
         let Some(name) = self.name.take() else {
             return;
         };
-        // No runtime means the process is going; the file stays behind.
+        // If there is no runtime, the process is stopping. The file stays.
         let Ok(runtime) = Handle::try_current() else {
             return;
         };
@@ -121,8 +124,8 @@ impl Drop for Partial {
     }
 }
 
-/// Writes every file `form` carries into the directory `dir`, each under
-/// the name the browser gave it, and says which those were.
+/// Writes each file in `form` into the directory `dir`, under the name that
+/// the browser gave it. Returns the names of the files.
 pub async fn receive(
     session: &Arc<Session>,
     dir: NodeId,
@@ -135,7 +138,7 @@ pub async fn receive(
             Ok(None) => break None,
             Err(e) => break Some(Error::Upload(io::Error::other(e))),
         };
-        // A file input nothing was chosen in still submits a part: no name.
+        // A file input with no file chosen still submits a part, with no name.
         let file_name = field.file_name().unwrap_or_default();
         if field.name() != Some(FIELD) || file_name.is_empty() {
             continue;
@@ -161,7 +164,7 @@ pub async fn receive(
     }
 }
 
-/// `names`, as a sentence lists them.
+/// Returns `names` as a list in a sentence.
 pub fn listed(names: &[Name]) -> String {
     names
         .iter()
@@ -170,8 +173,9 @@ pub fn listed(names: &[Name]) -> String {
         .join(", ")
 }
 
-/// Writes what `field` carries to `name` in `dir`, replacing a file or
-/// symlink already there; a file replaced lends its permissions.
+/// Writes the data of `field` to `name` in `dir`, and replaces a file or
+/// symlink that is there. The new file gets the permissions of a replaced
+/// file.
 async fn store(
     session: &Arc<Session>,
     dir: NodeId,

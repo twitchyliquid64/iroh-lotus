@@ -18,7 +18,7 @@ struct Cli {
     )]
     listen: SocketAddr,
 
-    /// The daemon's state directory, where its control socket is (default:
+    /// The state directory of the daemon, which contains its control socket (default:
     /// $XDG_STATE_DIR/iroh-lotus, or /var/lib/lotus when only that exists)
     #[arg(long, alias = "sd", env = "LOTUS_STATE_DIR")]
     state_dir: Option<PathBuf>,
@@ -88,7 +88,7 @@ async fn async_main() -> Result<(), MainError> {
 
     axum::serve(listener, lotusweb::router(client))
         .with_graceful_shutdown(async {
-            // Nothing to do if the signal can't be listened for: serve until killed.
+            // If the signal cannot be received, serve until the process is killed.
             if let Err(error) = tokio::signal::ctrl_c().await {
                 tracing::warn!(%error, "not listening for ctrl-c");
                 std::future::pending::<()>().await;

@@ -1,6 +1,7 @@
-//! `lotusctl get` and the write verbs, driven end to end: the real CLI
-//! binary, over a real control socket, against a real daemon — alone, and
-//! against a pair of nodes so a write on one is read back from the other.
+//! End-to-end tests of `lotusctl get` and the write commands. They run the
+//! real CLI binary over a real control socket, against a real daemon. The
+//! daemon runs alone, and also as a pair of nodes, so that a write on one node
+//! is read back from the other.
 
 use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 
@@ -19,11 +20,11 @@ use wire::{
     msg::{Namespace, NamespaceKey, SetNamespace, Value},
 };
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The time limit for a step, after which the step is hung. The limit is
+/// large because it only bounds a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(20);
 
-/// What `lotusctl --state-dir dir <args>` printed, and whether it succeeded.
+/// The output of `lotusctl --state-dir dir <args>`, and whether it succeeded.
 async fn run(dir: &TempDir, args: &[&str]) -> (bool, String, String) {
     let out = timeout(
         GRACE,
@@ -48,7 +49,7 @@ async fn run(dir: &TempDir, args: &[&str]) -> (bool, String, String) {
     )
 }
 
-/// The same, failing the test on a non-zero exit.
+/// The same, but the test fails on a non-zero exit.
 async fn output(dir: &TempDir, args: &[&str]) -> String {
     let (ok, text, err) = run(dir, args).await;
     assert!(ok, "lotusctl {args:?} failed, printing {text}{err}");
@@ -61,8 +62,8 @@ async fn json(dir: &TempDir, args: &[&str]) -> serde_json::Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("not one JSON document ({e}): {text}"))
 }
 
-/// Copies every regular file in `from` into `to` — how a second node
-/// comes to share a genesis before any join mechanism exists.
+/// Copies every regular file in `from` into `to`. This gives a second node
+/// the same genesis without a join mechanism.
 fn copy_state_dir(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -70,7 +71,7 @@ fn copy_state_dir(from: &Path, to: &Path) {
     }
 }
 
-/// An endpoint on `network` only, dialled by id alone.
+/// An endpoint only on `network`, dialled by id only.
 async fn endpoint(network: &TestNetwork, secret: SecretKey) -> Endpoint {
     let transport = network.create_transport(secret.public()).unwrap();
     Endpoint::builder(presets::Minimal)
@@ -84,27 +85,27 @@ async fn endpoint(network: &TestNetwork, secret: SecretKey) -> Endpoint {
         .unwrap()
 }
 
-/// A running node, on the socket `lotusctl --state-dir dir` looks for.
+/// A running node, on the socket that `lotusctl --state-dir dir` uses.
 struct Node {
     dir: TempDir,
     handle: ServerHandle,
     _join: JoinHandle<()>,
     endpoint: Option<Endpoint>,
-    /// The key it signs the envelopes these tests write with.
+    /// The key that signs the envelopes that these tests write.
     keys: NodeKeys,
     genesis: EnvelopeDigest,
 }
 
 impl Node {
     /// Starts a daemon over the cluster state in `dir`, on an endpoint on
-    /// `network` if one is given.
+    /// `network` if `network` is given.
     ///
-    /// `secret` of `None` puts the node on the endpoint its own genesis
-    /// names, which is what makes it a node its peers' ledgers already
-    /// list — a node serves only peers its ledger names, so a pair whose
-    /// endpoints are both strangers to it could never introduce itself.
-    /// The copied state dirs share that key, so a second node must pass
-    /// one of its own.
+    /// If `secret` is `None`, the node uses the endpoint that its own genesis
+    /// names. Thus the ledgers of its peers already list it. A node serves
+    /// only the peers that its ledger names. If the ledger named neither
+    /// endpoint of a pair, the pair could never connect.
+    /// The copied state dirs share that key, so a second node must supply
+    /// its own key.
     async fn start(dir: TempDir, network: Option<&TestNetwork>, secret: Option<SecretKey>) -> Self {
         let core = Core::init_with_state_dir(dir.path().to_path_buf())
             .await
@@ -165,9 +166,9 @@ impl Node {
         self.handle.insert([envelope]).await.unwrap();
     }
 
-    /// What `namespace` holds at `path`, read from the daemon itself rather
-    /// than through the CLI, so a test sees the value's type and not how
-    /// `get` spells it.
+    /// The value of `namespace` at `path`, read from the daemon directly, not
+    /// through the CLI. Thus a test sees the type of the value, not the
+    /// output format of `get`.
     async fn stored(&self, namespace: &str, path: Option<&str>) -> Option<Value> {
         self.handle
             .read(rpc::Read {
@@ -179,7 +180,7 @@ impl Node {
             .value
     }
 
-    /// Waits until this node is serving `n` inbound connections.
+    /// Waits until this node serves `n` inbound connections.
     async fn wait_for_connections(&self, n: usize) {
         timeout(GRACE, async {
             while self.handle.peer_connections().await.unwrap() != n {
@@ -190,7 +191,7 @@ impl Node {
         .unwrap_or_else(|_| panic!("expected {n} inbound connections"));
     }
 
-    /// Waits until this node stands at `head`.
+    /// Waits until the head of this node is `head`.
     async fn wait_for_head(&self, head: &str) {
         timeout(GRACE, async {
             while hex(self.handle.head().await.unwrap()) != head {
@@ -211,13 +212,13 @@ async fn alone() -> Node {
     Node::start(dir, None, None).await
 }
 
-/// Two nodes of one cluster on one network, each keeping a connection to
-/// the other, so a head movement on either reaches both.
+/// Two nodes of one cluster on one network. Each node keeps a connection to
+/// the other, so a head change on one node reaches both.
 async fn pair() -> (Node, Node) {
     let dir_a = TempDir::new().unwrap();
     let dir_b = TempDir::new().unwrap();
     {
-        // The core drops here, closing its store before the copy.
+        // The core is dropped here, which closes its store before the copy.
         Core::create_in_state_dir(dir_a.path().to_path_buf(), IfInitialized::Fail)
             .await
             .unwrap();
@@ -239,7 +240,7 @@ async fn pair() -> (Node, Node) {
     ])
     .await;
     b.wait_for_connections(1).await;
-    // B pulls the listing back over that connection and dials A in turn.
+    // B pulls the listing over that connection, then dials A.
     a.wait_for_connections(1).await;
     (a, b)
 }
@@ -275,15 +276,15 @@ async fn reading_what_is_not_set_says_so() {
     assert_eq!(json["value"], serde_json::Value::Null);
 }
 
-/// The global options are global: they parse after the subcommand and its
-/// arguments, not only in front of it, and take effect from there.
+/// The global options are global. They parse after the subcommand and its
+/// arguments, not only before it, and they apply from that position.
 #[tokio::test]
 async fn the_global_options_may_trail_the_subcommand() {
     let node = alone().await;
     json(&node.dir, &["set", "cfg", r#"{"port": 80}"#]).await;
 
-    // --state-dir is what points these at the node at all, so reaching the
-    // daemon is itself the proof it was read from the tail.
+    // Only --state-dir points these commands at the node. Thus, if the
+    // command reaches the daemon, the CLI read the option from the end.
     let text = output(
         &node.dir,
         &["get", "cfg", "port", "--format", "json", "--color", "never"],
@@ -293,8 +294,8 @@ async fn the_global_options_may_trail_the_subcommand() {
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"));
     assert_eq!(read["value"], 80);
 
-    // Given in both places, the one after the subcommand wins: clap
-    // propagates a global from the deepest level it was named at.
+    // If an option is in both positions, the one after the subcommand wins.
+    // Clap propagates a global from the deepest level that names it.
     let text = output(
         &node.dir,
         &["--format", "json", "get", "cfg", "--format", "text"],
@@ -306,8 +307,8 @@ async fn the_global_options_may_trail_the_subcommand() {
     );
 }
 
-/// `list` names every namespace the ledger holds, at the head it was read
-/// at, with the shape of each one's value.
+/// `list` names each namespace in the ledger, at the head where it was read,
+/// with the shape of the value of each namespace.
 #[tokio::test]
 async fn list_names_every_namespace_and_its_shape() {
     let node = alone().await;
@@ -321,8 +322,8 @@ async fn list_names_every_namespace_and_its_shape() {
     assert_eq!(
         listed["namespaces"],
         serde_json::json!([
-            // The reserved namespaces the genesis installs are listed in
-            // key order like any other.
+            // The reserved namespaces that the genesis installs are listed
+            // in key order, as all other namespaces are.
             {"key": "_lotus_min_envelope_signatures", "shape": "leaf"},
             {"key": "_lotus_nodes", "shape": "map"},
             {"key": "_lotus_trusted_keys", "shape": "map"},
@@ -347,8 +348,8 @@ async fn list_names_every_namespace_and_its_shape() {
     );
 }
 
-/// `len` reports the size of what a path addresses, and `keys` names its
-/// entries, at the head each was read at.
+/// `len` reports the size of the value at a path, and `keys` names its
+/// entries. Each reports the head where it read the value.
 #[tokio::test]
 async fn len_and_keys_report_a_container_without_its_values() {
     let node = alone().await;
@@ -368,7 +369,7 @@ async fn len_and_keys_report_a_container_without_its_values() {
     assert_eq!(digest_in(&listed, "head"), head);
     assert_eq!(listed["keys"], serde_json::json!(["servers"]));
 
-    // An array is named by the indices its length covers.
+    // The keys of an array are the indices from 0 to its length minus one.
     let listed = json(&node.dir, &["keys", "cfg", "servers"]).await;
     assert_eq!(listed["keys"], serde_json::json!(["0", "1"]));
 
@@ -382,8 +383,8 @@ async fn len_and_keys_report_a_container_without_its_values() {
     );
 }
 
-/// A leaf holds no entries and has no keys, and a path addressing nothing
-/// says so rather than reporting an empty container.
+/// A leaf has no entries and no keys. For a path with no value, the output
+/// says so, and does not report an empty container.
 #[tokio::test]
 async fn len_and_keys_tell_a_leaf_and_a_missing_path_apart() {
     let node = alone().await;
@@ -411,7 +412,7 @@ async fn len_and_keys_tell_a_leaf_and_a_missing_path_apart() {
     );
 }
 
-/// A namespace deleted leaves the listing.
+/// A deleted namespace is removed from the listing.
 #[tokio::test]
 async fn list_drops_a_deleted_namespace() {
     let node = alone().await;
@@ -430,7 +431,7 @@ async fn list_drops_a_deleted_namespace() {
     assert!(!keys(&json(&node.dir, &["list"]).await).contains(&"cfg".to_owned()));
 }
 
-/// A namespace written whole reads back whole, and by path.
+/// A namespace that is written whole reads back whole, and by path.
 #[tokio::test]
 async fn a_namespace_written_by_set_reads_back() {
     let node = alone().await;
@@ -463,7 +464,7 @@ async fn a_namespace_written_by_set_reads_back() {
     assert_eq!(text, format!("head   {head}\nvalue  80\n"));
 }
 
-/// A write at a path replaces that value and nothing beside it.
+/// A write at a path replaces only that value.
 #[tokio::test]
 async fn set_at_a_path_replaces_one_value() {
     let node = alone().await;
@@ -476,8 +477,8 @@ async fn set_at_a_path_replaces_one_value() {
     assert_eq!(read["value"], serde_json::json!({"host": "a", "port": 443}));
 }
 
-/// The value is JSON and nothing else: a string is quoted, a bare word is
-/// refused rather than guessed at.
+/// The value is JSON only. A string must be quoted. A bare word is refused;
+/// the CLI does not guess.
 #[tokio::test]
 async fn a_value_is_always_json() {
     let node = alone().await;
@@ -522,9 +523,9 @@ async fn the_tagged_form_round_trips() {
     assert_eq!(read["value"], serde_json::json!([1]));
 }
 
-/// A trusted key, which plain JSON has no shape for, is written in the
-/// tagged form and lands in the ledger as a key — not a map that looks
-/// like one.
+/// Plain JSON has no form for a trusted key. A trusted key is written in the
+/// tagged form, and the ledger stores it as a key, not as a map with the
+/// same fields.
 #[tokio::test]
 async fn the_tagged_form_writes_a_key() {
     let node = alone().await;
@@ -554,10 +555,10 @@ async fn the_tagged_form_writes_a_key() {
     );
 }
 
-/// What `get --tagged` prints, fed back to `set --tagged`, writes the
-/// same value: a namespace holding every value type, and the schema that
-/// governs it, both copy under a new name exactly — the copy held to the
-/// copied schema.
+/// If the output of `get --tagged` is given to `set --tagged`, it writes the
+/// same value. The test copies a namespace that contains every value type,
+/// and the schema for it, exactly to a new name. The copy must conform to
+/// the copied schema.
 #[tokio::test]
 async fn what_the_tagged_form_reads_writes_back_exactly() {
     let node = alone().await;
@@ -661,14 +662,14 @@ async fn what_the_tagged_form_reads_writes_back_exactly() {
     assert!(err.contains("schema"), "got {err}");
 }
 
-/// An Ed25519 key of `byte` repeated, and how the CLI spells it.
+/// An Ed25519 key of `byte` repeated, and its text form in the CLI.
 fn ed25519(byte: u8) -> (PublicKey, String) {
     let key = PublicKey::Ed25519(Ed25519PublicKey::from_bytes([byte; 32]));
     let text = key.to_string();
     (key, text)
 }
 
-/// `set-key` writes a key spelled as it is printed, with no tagged JSON.
+/// `set-key` writes a key in its printed form, without tagged JSON.
 #[tokio::test]
 async fn set_key_writes_a_key() {
     let node = alone().await;
@@ -721,7 +722,7 @@ async fn set_key_refuses_what_is_not_a_key() {
     assert_eq!(node.handle.head().await.unwrap(), node.genesis);
 }
 
-/// A value the ledger cannot hold is refused before anything is sent.
+/// A value that the ledger cannot store is refused before anything is sent.
 #[tokio::test]
 async fn a_value_the_ledger_cannot_hold_is_refused() {
     let node = alone().await;
@@ -737,7 +738,7 @@ async fn a_value_the_ledger_cannot_hold_is_refused() {
     );
 }
 
-/// A write the chain refuses is reported as such, and the head stays put.
+/// A write that the chain refuses is reported, and the head does not change.
 #[tokio::test]
 async fn a_write_the_chain_refuses_fails() {
     let node = alone().await;
@@ -750,7 +751,7 @@ async fn a_write_the_chain_refuses_fails() {
     assert_eq!(read["head"], json_digest(node.genesis));
 }
 
-/// A write on one node is announced to its peer, which pulls it and reads
+/// A write on one node is announced to its peer. The peer pulls it and reads
 /// it back at the same head.
 #[tokio::test]
 async fn a_write_on_one_node_is_read_from_its_peer() {
@@ -764,7 +765,7 @@ async fn a_write_on_one_node_is_read_from_its_peer() {
     assert_eq!(digest_in(&read, "head"), head);
     assert_eq!(read["value"], "a.example");
 
-    // And the other way round, onto the head both now share.
+    // The same in the other direction, onto the head that both nodes now share.
     let written = json(&b.dir, &["set", "cfg", "host", "\"b.example\""]).await;
     let head = digest_in(&written, "head");
     a.wait_for_head(&head).await;
@@ -773,8 +774,8 @@ async fn a_write_on_one_node_is_read_from_its_peer() {
     assert_eq!(read["value"], serde_json::json!({"host": "b.example"}));
 }
 
-/// `append` appends, `increment` adds within bounds, and `unset` clears
-/// a value or the whole namespace.
+/// `append` appends, `increment` adds within bounds, and `unset` removes a
+/// value or the whole namespace.
 #[tokio::test]
 async fn append_increment_and_unset_edit_in_place() {
     let node = alone().await;
@@ -806,7 +807,7 @@ async fn append_increment_and_unset_edit_in_place() {
     assert_eq!(read["value"], serde_json::Value::Null);
 }
 
-/// An edit the ledger cannot make is reported as rejected.
+/// An edit that the ledger cannot apply is reported as rejected.
 #[tokio::test]
 async fn an_edit_the_chain_refuses_fails() {
     let node = alone().await;
@@ -828,8 +829,8 @@ async fn an_edit_the_chain_refuses_fails() {
     );
 }
 
-/// The value is always the last argument, so a lone one writes the
-/// namespace whole and a pair names a path first.
+/// The value is always the last argument. Thus one argument writes the whole
+/// namespace, and with two arguments the first is a path.
 #[tokio::test]
 async fn a_write_names_its_path_before_its_value() {
     let node = alone().await;
@@ -843,14 +844,14 @@ async fn a_write_names_its_path_before_its_value() {
     json(&node.dir, &["set", "cfg", "port", "443"]).await;
     assert_eq!(json(&node.dir, &["get", "cfg", "port"]).await["value"], 443);
 
-    // A path that is not one is refused rather than read as a value.
+    // A path that is not valid is refused. It is not read as a value.
     let (ok, _out, err) = run(&node.dir, &["set", "cfg", "port[", "443"]).await;
     assert!(!ok, "an unparseable path should be refused");
     assert!(err.contains("is not a path"), "got {err}");
 }
 
-/// `delete` removes whichever entries meet every condition: a field of an
-/// entry with `PATH=VALUE`, the entry itself with `=VALUE`.
+/// `delete` removes the entries that meet every condition. `PATH=VALUE`
+/// matches a field of an entry, and `=VALUE` matches the entry itself.
 #[tokio::test]
 async fn delete_removes_the_entries_that_match() {
     let node = alone().await;
@@ -880,7 +881,8 @@ async fn delete_removes_the_entries_that_match() {
         serde_json::json!([1, 3])
     );
 
-    // Every condition must hold, and matching nothing still lands.
+    // Every condition must hold. A delete that matches nothing is still
+    // written to the chain.
     let written = json(
         &node.dir,
         &[
@@ -901,7 +903,7 @@ async fn delete_removes_the_entries_that_match() {
     );
 
     // A condition that is not [PATH]=VALUE is refused before anything is
-    // sent, and a delete with no condition at all is refused by clap.
+    // sent. Clap refuses a delete with no condition.
     let (ok, _out, err) = run(&node.dir, &["delete", "cfg", "nodes", "--where", "id"]).await;
     assert!(!ok);
     assert!(err.contains("is not [PATH]=VALUE"), "got {err}");

@@ -1,5 +1,5 @@
-//! The server actor: one mainloop task owning the [`Core`], reached only by
-//! the messages a [`ServerHandle`] sends it.
+//! The server actor: one mainloop task that owns the [`Core`]. Other code
+//! reaches it only through the messages that a [`ServerHandle`] sends.
 
 use core::fmt;
 use std::{
@@ -37,25 +37,26 @@ use crate::{
     peer_ingress::{PeerIngress, PeerIngressHandle},
 };
 
-/// The longest an invite may be good for. A token is a bearer secret:
-/// one that outlives the operator's attention is one they forgot.
+/// The maximum time that an invite is valid. A token is a bearer secret.
+/// If it is valid for longer than the operator remembers it, it is a
+/// forgotten secret.
 pub const MAX_INVITE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How many of the newest envelopes compaction keeps regardless of age,
-/// until [`Server::with_keep_envelopes`] says otherwise.
+/// The number of newest envelopes that compaction keeps, whatever their
+/// age. [`Server::with_keep_envelopes`] can change it.
 pub const DEFAULT_KEEP_ENVELOPES: NonZeroU32 = NonZeroU32::new(32).unwrap();
 
-/// How often the mainloop looks for envelopes to prune.
+/// The interval at which the mainloop looks for envelopes to prune.
 const COMPACT_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// The fewest prunable envelopes the periodic pass acts on: the sweep is
-/// not worth paying for less. A [`ServerHandle::compact`] prunes eagerly
-/// instead.
+/// The minimum number of prunable envelopes for the periodic pass to prune.
+/// A sweep for fewer envelopes costs more than it saves. A
+/// [`ServerHandle::compact`] prunes eagerly instead.
 const COMPACT_MIN_PRUNE: u64 = 40;
 
-/// A freshly issued invite and the window the sponsor will honour it for.
-/// `ttl` is the granted window, capped at [`MAX_INVITE_TTL`], not a clock
-/// reading: it is what the invite book enforces, so it is what to report.
+/// A newly issued invite, and the time for which the sponsor accepts it.
+/// `ttl` is the granted time, capped at [`MAX_INVITE_TTL`], not a clock
+/// value. The invite records enforce this value, so report this value.
 #[derive(Debug, Clone)]
 pub struct Issued {
     pub invite: Invite,
@@ -100,9 +101,9 @@ enum ServerMsg {
     Published(Responder<Option<PublishState>, ()>),
 }
 
-/// A write a local client asks for, to be signed by this node onto its
-/// current head: the control protocol's weak writes, under one roof so
-/// the mainloop and the handle serve them through one path.
+/// A write that a local client requests. This node signs it onto its
+/// current head. These are the weak writes of the control protocol, in one
+/// type so that the mainloop and the handle serve them through one path.
 #[derive(Debug, Clone)]
 pub enum WeakWrite {
     Set(rpc::WeakSet),
@@ -143,11 +144,12 @@ impl From<rpc::WeakIncrement> for WeakWrite {
 }
 
 impl WeakWrite {
-    /// The ledger message this write is, chained onto `prev`.
+    /// The ledger message for this write, chained onto `prev`.
     ///
-    /// A path picks the nested form; none, the whole-namespace one — a
-    /// pathless amend addresses the namespace's whole value, which the
-    /// ledger allows when that value is one array or one integer.
+    /// With a path, the message is the nested form. Without a path, it is
+    /// the whole-namespace form. An amend without a path applies to the
+    /// whole value of the namespace. The ledger allows this when that value
+    /// is one array or one integer.
     fn message(self, prev: EnvelopeDigest) -> Msg {
         match self {
             WeakWrite::Set(rpc::WeakSet {
@@ -215,16 +217,16 @@ impl WeakWrite {
     }
 }
 
-/// Who a running node is: its id in the cluster, and the endpoint it
-/// serves peers on, if any.
+/// The identity of a running node: its id in the cluster, and the endpoint
+/// that it serves peers on, if it has one.
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub node: KeyId,
-    /// The endpoint's id and the addresses it is reachable at right now —
-    /// what an operator compares against the ledger's entry for this node.
+    /// The id of the endpoint and its current reachable addresses. An
+    /// operator compares this with the ledger entry for this node.
     pub endpoint: Option<EndpointAddr>,
-    /// The IP families the endpoint has sockets bound for; `None` without
-    /// an endpoint or without IP sockets.
+    /// The IP families that the endpoint has bound sockets for. `None` if
+    /// there is no endpoint or no IP socket.
     pub ip_family: Option<IpFamily>,
 }
 
@@ -233,9 +235,9 @@ pub struct Identity {
 pub struct Server {
     core: Core,
     local_sock: UnixListener,
-    /// Bound by the caller, so a test can wire several nodes together
-    /// however it likes. Without one the node has no peers: local control
-    /// still works, nothing is served over the network.
+    /// The caller binds the endpoint, so a test can connect many nodes in
+    /// any configuration. Without an endpoint, the node has no peers: local
+    /// control works, but the node serves nothing over the network.
     endpoint: Option<Endpoint>,
     peer_connection_limit: Option<usize>,
     advertise_settle: Option<Duration>,
@@ -254,9 +256,9 @@ impl Server {
         })
     }
 
-    /// Serves peers on `endpoint`. It must have been bound with the ALPNs
-    /// [`Protocol::alpns`] lists, or peers speaking them will be refused
-    /// at the handshake.
+    /// Serves peers on `endpoint`. The endpoint must be bound with the ALPNs
+    /// that [`Protocol::alpns`] lists. If not, the handshake refuses peers
+    /// that use those protocols.
     ///
     /// [`Protocol::alpns`]: crate::peer_ingress::Protocol::alpns
     pub fn with_endpoint(mut self, endpoint: Endpoint) -> Self {
@@ -264,25 +266,25 @@ impl Server {
         self
     }
 
-    /// Caps how many peer connections are served at once, overriding
+    /// Sets the maximum number of peer connections that are served at the
+    /// same time. Overrides
     /// [`DEFAULT_CONNECTION_LIMIT`](crate::peer_ingress::DEFAULT_CONNECTION_LIMIT).
     pub fn with_peer_connection_limit(mut self, limit: usize) -> Self {
         self.peer_connection_limit = Some(limit);
         self
     }
 
-    /// How long the endpoint's address is left to settle after it moves
-    /// before the node publishes it to the ledger, overriding
+    /// Sets the time that the address of the endpoint must stay the same
+    /// after a change before the node publishes it to the ledger. Overrides
     /// [`DEFAULT_SETTLE`](crate::addr_publish::DEFAULT_SETTLE).
     pub fn with_advertise_settle(mut self, settle: Duration) -> Self {
         self.advertise_settle = Some(settle);
         self
     }
 
-    /// How many of the newest envelopes compaction keeps regardless of
-    /// age, overriding [`DEFAULT_KEEP_ENVELOPES`]. The ledger's
-    /// min-keep-minutes floor binds either way; this knob only ever keeps
-    /// more.
+    /// Sets the number of newest envelopes that compaction keeps, whatever
+    /// their age. Overrides [`DEFAULT_KEEP_ENVELOPES`]. The min-keep-minutes
+    /// floor of the ledger always applies. This setting can only keep more.
     pub fn with_keep_envelopes(mut self, keep: NonZeroU32) -> Self {
         self.keep_envelopes = keep;
         self
@@ -291,9 +293,9 @@ impl Server {
     /// Consumes the initialized server and starts an async task for its mainloop, returning
     /// a handle that can be used to query and control the server.
     ///
-    /// The peer ingress and egress, and the publisher of this node's own
-    /// address, are spawned here as the mainloop's children, and are
-    /// brought down before the mainloop returns by either route out of it.
+    /// This function spawns the peer ingress, the peer egress and the
+    /// address publisher of this node as children of the mainloop. On each
+    /// exit path, the mainloop stops them before it returns.
     pub async fn run(self) -> (ServerHandle, JoinHandle<()>) {
         let Self {
             mut core,
@@ -315,9 +317,9 @@ impl Server {
             }
             .spawn()
         });
-        // Both are handed the core to register their subscriptions
-        // against: neither may await the mainloop before it is serving
-        // its own channel, since the mainloop awaits them in turn.
+        // Both get the core to register their subscriptions on. Neither
+        // can await the mainloop before it serves its own channel, because
+        // the mainloop also awaits them.
         let egress = endpoint
             .clone()
             .map(|ep| PeerEgress::new(ep, weak.clone(), core.key_id()).spawn(&core));
@@ -342,36 +344,36 @@ impl Server {
             compact.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
-                    // Control messages win over new connections, so a shutdown is not held
-                    // off by a socket that keeps accepting.
+                    // Control messages have priority over new connections, so a socket
+                    // that accepts continuously does not delay a shutdown.
                     biased;
 
                     msg = hnd_recv.recv() => {
-                        // Every handle dropped: nothing can drive us any more.
+                        // All handles are dropped: no caller can send messages now.
                         let Some(msg) = msg else {
                             return peers.close().await;
                         };
                         if let ControlFlow::Break(r) = Self::handle_message(&mut core, &peers, &mut invites, keep_envelopes, msg).await {
-                            // Shutdown, r is to respond when we are done shutting down.
+                            // Shutdown. Respond on r when the shutdown is complete.
                             peers.close().await;
                             r.respond(Ok(()));
                             return;
                         }
                     }
                     conn = local_sock.accept() => match conn {
-                        // Served on its own task via own handle to avoid blocking the mainloop
+                        // Serve on its own task with its own handle, so the mainloop does not block
                         Ok((stream, _addr)) => match weak.upgrade() {
                             Some(handle) => {
                                 tokio::spawn(Self::handle_connection(handle, stream));
                             }
-                            // Server about to be garbage collected
+                            // The server is about to be dropped
                             None => drop(stream),
                         },
                         Err(e) => tracing::warn!(error = %e, "accepting local connection"),
                     },
-                    // Lazy on purpose: the pass runs only when enough is
-                    // prunable to be worth a sweep. `lotusctl compact`
-                    // prunes eagerly.
+                    // Lazy by design: the pass prunes only when enough
+                    // envelopes are prunable to justify a sweep. `lotusctl
+                    // compact` prunes eagerly.
                     _ = compact.tick() => {
                         let pinned = invites.pinned_roots(Instant::now());
                         match core.compact(keep_envelopes, COMPACT_MIN_PRUNE, &pinned).await {
@@ -393,11 +395,10 @@ impl Server {
         (handle, join_hnd)
     }
 
-    /// Routes one message to the handler for it, lending each the components it needs.
+    /// Routes one message to its handler, and gives each handler the components that it needs.
     ///
-    /// Handlers take `&mut Core` rather than `&Core`: the SQLite connection is `Send` but not
-    /// `Sync`, so only a unique borrow of the core can be held across an await in the spawned
-    /// mainloop.
+    /// Handlers take `&mut Core`, not `&Core`: the SQLite connection is `Send` but not `Sync`,
+    /// so the spawned mainloop can hold only a unique borrow of the core across an await.
     async fn handle_message(
         core: &mut Core,
         peers: &Peers,
@@ -409,10 +410,9 @@ impl Server {
             ServerMsg::Shutdown(r) => return ControlFlow::Break(r),
             ServerMsg::ChainRange(r) => Self::handle_chain_range(core, r).await,
             ServerMsg::Envelopes(select, r) => r.respond(Self::read_envelopes(core, select)),
-            // Both run to completion here on the mainloop: advancing the
-            // chain and registering against it are the operations whose
-            // ordering against each other is the whole guarantee, so
-            // neither may be handed to a task that could reorder them.
+            // Both run to completion here on the mainloop. The guarantee
+            // depends on the order of chain advances and registrations.
+            // Thus neither can go to a task that could change that order.
             ServerMsg::Insert(envelopes, r) => r.respond(core.insert(envelopes)),
             ServerMsg::SyncAnswer(query, r) => {
                 r.respond(core.sync_answer(query).map_err(ChainError::Storage));
@@ -457,8 +457,8 @@ impl Server {
                     })
                     .map_err(ChainError::Storage),
             ),
-            // On the mainloop for the same reason `Insert` is: the write
-            // is signed onto the head the core stands at right now.
+            // On the mainloop for the same reason as `Insert`: the write is
+            // signed onto the current head of the core.
             ServerMsg::WeakWrite(write, r) => r.respond(
                 core.sign_write(|prev| write.message(prev))
                     .map(|(digest, insert)| rpc::Written {
@@ -468,7 +468,7 @@ impl Server {
                     }),
             ),
             ServerMsg::Compact(r) => {
-                // Eager: however little is past the policy goes.
+                // Eager: prune all envelopes outside the policy, however few.
                 let pinned = invites.pinned_roots(Instant::now());
                 r.respond(core.compact(keep_envelopes, 1, &pinned).await);
             }
@@ -489,8 +489,8 @@ impl Server {
                             .map_err(InviteError::Chain)
                     }),
             ),
-            // On the mainloop like any write: signed onto the head the core
-            // stands at right now, both envelopes before anything else runs.
+            // On the mainloop, as all writes are: both envelopes are signed
+            // onto the current head of the core before other code runs.
             ServerMsg::Admit(key, addr, r) => r.respond(core.admit(key, &addr)),
             ServerMsg::Advertise(addr, r) => r.respond(core.advertise(&addr)),
             ServerMsg::Published(r) => r.handle(peers.published()).await,
@@ -499,11 +499,11 @@ impl Server {
         ControlFlow::Continue(())
     }
 
-    /// Issues an invite admitting one node at `weight`, good for `ttl`.
+    /// Issues an invite that admits one node at `weight`, valid for `ttl`.
     ///
-    /// Refused up front when this node could not sign the admission
-    /// alone: the joiner would otherwise pull the whole chain and only
-    /// then learn nothing could let it in.
+    /// Refused immediately if this node cannot sign the admission alone.
+    /// Otherwise, the joiner pulls the full chain and only then finds that
+    /// no node can admit it.
     fn create_invite(
         core: &Core,
         peers: &Peers,
@@ -543,7 +543,7 @@ impl Server {
         })
     }
 
-    /// Reads how much of the chain the core holds.
+    /// Reads the range of the chain that the core holds.
     async fn handle_chain_range(core: &mut Core, r: Responder<rpc::ChainRange, ()>) {
         r.handle(async move {
             Ok(rpc::ChainRange {
@@ -554,12 +554,12 @@ impl Server {
         .await
     }
 
-    /// Reads whatever `select` picks out of the log.
+    /// Reads the log entries that `select` selects.
     ///
-    /// A `since` window is turned into a cutoff here, against this node's
-    /// clock: it is the only clock the times in the log were read from. A
-    /// window too wide to subtract reaches further back than any log goes,
-    /// which is the same as asking for all of it.
+    /// This function converts a `since` window into a cutoff time, by the
+    /// clock of this node. The times in the log came only from this clock.
+    /// If a window is too large to subtract, it goes back further than any
+    /// log. This is the same as a request for the full log.
     fn read_envelopes(
         core: &Core,
         select: rpc::EnvelopeSelector,
@@ -575,8 +575,8 @@ impl Server {
 
     /// Serves one client on the local control socket.
     ///
-    /// One connection, one request: dropping the stream on the way out is
-    /// what ends the answer's stream.
+    /// One connection has one request. When this function returns, it drops
+    /// the stream, and this ends the stream of responses.
     async fn handle_connection(handle: ServerHandle, mut stream: UnixStream) {
         if let Err(e) = rpc::serve(&mut stream, &mut Rpc(handle)).await {
             tracing::warn!(error = %e, "serving local connection");
@@ -584,7 +584,7 @@ impl Server {
     }
 }
 
-/// What an insert did, as the control protocol spells it.
+/// The result of an insert, in the format of the control protocol.
 fn outcome(insert: Insert) -> rpc::WriteOutcome {
     match insert {
         Insert::Extended => rpc::WriteOutcome::Extended,
@@ -594,7 +594,8 @@ fn outcome(insert: Insert) -> rpc::WriteOutcome {
     }
 }
 
-/// What a namespace's root holds, as the control protocol spells it.
+/// The type of value at the root of a namespace, in the format of the
+/// control protocol.
 fn shape(kind: NodeKind) -> rpc::Shape {
     match kind {
         NodeKind::Leaf => rpc::Shape::Leaf,
@@ -603,9 +604,9 @@ fn shape(kind: NodeKind) -> rpc::Shape {
     }
 }
 
-/// What a queried path holds, as the control protocol spells it. A
-/// map's keys are read either way — they are the same index scan that
-/// counts them — and are sent only when they were asked for.
+/// The metadata of the value at a queried path, in the format of the
+/// control protocol. The keys of a map are always read, because the same
+/// index scan counts them. They are sent only if the query requests them.
 fn value_meta(meta: ValueMeta, kind: rpc::QueryKind) -> rpc::ValueMeta {
     match meta {
         ValueMeta::Leaf => rpc::ValueMeta::Leaf,
@@ -617,8 +618,8 @@ fn value_meta(meta: ValueMeta, kind: rpc::QueryKind) -> rpc::ValueMeta {
     }
 }
 
-/// The mainloop's side of the network: the actors it owns and the
-/// endpoint they share.
+/// The network components of the mainloop: the actors that it owns and
+/// the endpoint that they share.
 #[derive(Debug)]
 struct Peers {
     ingress: Option<PeerIngressHandle>,
@@ -628,7 +629,7 @@ struct Peers {
 }
 
 impl Peers {
-    /// How many peers are connected; none, when there is no endpoint.
+    /// The number of connected peers. Zero if there is no endpoint.
     async fn connections(&self) -> Result<usize, ()> {
         match &self.ingress {
             Some(ingress) => ingress.connections().await,
@@ -636,7 +637,7 @@ impl Peers {
         }
     }
 
-    /// Every peer the egress keeps; none, when there is no endpoint.
+    /// All peers that the egress keeps. Empty if there is no endpoint.
     async fn statuses(&self) -> Result<Vec<PeerStatus>, ()> {
         match &self.egress {
             Some(egress) => egress.peers().await,
@@ -644,7 +645,7 @@ impl Peers {
         }
     }
 
-    /// Where this node's own listing stands; `None` when there is no
+    /// The status of the listing of this node. `None` if there is no
     /// endpoint to list.
     async fn published(&self) -> Result<Option<PublishState>, ()> {
         match &self.publisher {
@@ -653,8 +654,8 @@ impl Peers {
         }
     }
 
-    /// Brings the actors down and then closes the endpoint, in that order:
-    /// closing first would pull the endpoint out from under them.
+    /// Stops the actors, then closes the endpoint. Keep this order: if the
+    /// endpoint closes first, the actors lose it while they still use it.
     async fn close(&mut self) {
         if let Some(publisher) = self.publisher.take() {
             publisher.shutdown().await;
@@ -671,11 +672,11 @@ impl Peers {
     }
 }
 
-/// Answers local control requests, asking the server for whatever they need.
+/// Answers local control requests. It gets the necessary data from the server.
 ///
-/// Holds a handle rather than the core: it runs off the mainloop, so the
-/// state it reports has to come back through the same actor messages any
-/// other caller would use.
+/// Holds a handle, not the core: it runs outside the mainloop, so it must
+/// get the state that it reports through the same actor messages that all
+/// other callers use.
 struct Rpc(ServerHandle);
 
 impl rpc::Handler for Rpc {
@@ -773,10 +774,10 @@ impl rpc::Handler for Rpc {
 }
 
 impl Rpc {
-    /// Gathers everything `status` reports.
+    /// Collects all the data that `status` reports.
     ///
-    /// Several trips to the mainloop rather than one: none of these reads
-    /// needs to be consistent with the others, and a status is a glance,
+    /// Uses many requests to the mainloop, not one: these reads do not need
+    /// to be consistent with each other. A status is an approximate view,
     /// not a snapshot.
     async fn status(&self) -> Result<rpc::NodeStatus, rpc::Error> {
         let gone = || rpc::Failure::internal("the server is shutting down");
@@ -785,8 +786,8 @@ impl Rpc {
         let peers = self.0.peers().await.map_err(|()| gone())?;
         let inbound = self.0.peer_connections().await.map_err(|()| gone())?;
         let published = self.0.published().await.map_err(|()| gone())?;
-        // Names are a nicety: an unreadable listing is reported, not fatal
-        // to the rest of the status.
+        // Names are optional: if the listing cannot be read, log it and
+        // return the remaining status.
         let mut names = self.0.node_names().await.unwrap_or_else(|error| {
             tracing::warn!(%error, "reading node names for status");
             BTreeMap::new()
@@ -836,7 +837,7 @@ impl Rpc {
                     },
                 })
                 .collect(),
-            // More connections than fit a u32 is not a count anyone reads.
+            // No user reads a count of connections larger than a u32.
             inbound: u32::try_from(inbound).unwrap_or(u32::MAX),
             published: published.map(|state| match state {
                 PublishState::Unchecked => rpc::Published::Unchecked(rpc::Unchecked {}),
@@ -856,15 +857,15 @@ impl Rpc {
         })
     }
 
-    /// Signs `write` onto the chain and answers with what that did.
+    /// Signs `write` onto the chain and replies with the result.
     async fn write(
         &self,
         write: impl Into<WeakWrite>,
         responses: &mut rpc::Responses<'_>,
     ) -> Result<(), rpc::Error> {
         let written = self.0.weak_write(write).await.map_err(|err| match err {
-            // The chain judged the write and said no: the client's to fix.
-            // Anything else is the daemon's.
+            // The chain refused the write: the client must fix it.
+            // All other errors are faults of the daemon.
             RequestError::Chain(ChainError::Apply(reason)) => {
                 rpc::Failure::rejected(reason.to_string())
             }
@@ -873,11 +874,12 @@ impl Rpc {
         responses.send(rpc::Response::Written(written)).await
     }
 
-    /// Streams the envelopes `select` picks out, one response frame each.
+    /// Streams the envelopes that `select` selects, one response frame for
+    /// each envelope.
     ///
-    /// Read in one trip to the mainloop and then written out: a frame per
-    /// envelope keeps a long chain off the frame size limit, and it is the
-    /// stream, not the answer, that is chunked.
+    /// Reads them in one request to the mainloop, then writes them. One
+    /// frame for each envelope keeps a long chain below the frame size
+    /// limit. The stream is split into frames, not the read.
     async fn envelopes(
         &self,
         select: rpc::EnvelopeSelector,
@@ -901,11 +903,11 @@ impl Rpc {
         Ok(())
     }
 
-    /// Streams what `selector` picks out until the client hangs up or the
-    /// daemon stops.
+    /// Streams the changes that `selector` selects, until the client closes
+    /// the connection or the daemon stops.
     ///
-    /// Returning is what ends the stream: the connection closes, and with it
-    /// the subscription, which deregisters itself as it drops.
+    /// The return ends the stream: the connection closes, and the
+    /// subscription drops and deregisters itself.
     async fn watch(
         &self,
         selector: rpc::WatchSelector,
@@ -913,7 +915,7 @@ impl Rpc {
     ) -> Result<(), rpc::Error> {
         let mut subscription = match self.subscribe(selector).await? {
             Watching::Subscribed(subscription) => subscription,
-            // Nothing further can ever be said about it, so say that and go.
+            // No more events can occur for it. Send this and return.
             Watching::AlreadyOrphaned(digest) => {
                 return responses
                     .send(rpc::Response::Watch(rpc::WatchEvent::AlreadyOrphaned(
@@ -933,8 +935,8 @@ impl Rpc {
         Ok(())
     }
 
-    /// Registers `selector`, taking the orphan case through the check that
-    /// makes registering it race-free.
+    /// Registers `selector`. For an orphan selector, it uses the check that
+    /// makes the registration race-free.
     async fn subscribe(&self, selector: rpc::WatchSelector) -> Result<Watching, rpc::Error> {
         let gone = || rpc::Failure::internal("the server is shutting down");
 
@@ -955,10 +957,10 @@ impl Rpc {
     }
 }
 
-/// What registering a watch came to.
+/// The result of a watch registration.
 enum Watching {
     Subscribed(SubscriptionHandle),
-    /// The envelope asked about is already off the chain.
+    /// The requested envelope is already off the chain.
     AlreadyOrphaned(EnvelopeDigest),
 }
 
@@ -968,14 +970,14 @@ pub struct ServerHandle(mpsc::Sender<ServerMsg>);
 
 /// A handle that does not keep the server running.
 ///
-/// The mainloop exits once every [`ServerHandle`] is gone, so anything the
-/// mainloop itself owns must hold one of these instead and upgrade when it
-/// has work: a strong handle there would be a cycle nothing could break.
+/// The mainloop exits when all [`ServerHandle`]s are gone. Thus each object
+/// that the mainloop owns must hold this handle and upgrade it when it has
+/// work. A strong handle there makes a reference cycle that cannot break.
 #[derive(Debug, Clone)]
 pub(crate) struct WeakServerHandle(mpsc::WeakSender<ServerMsg>);
 
 impl WeakServerHandle {
-    /// A strong handle, unless the server is already gone.
+    /// A strong handle, or `None` if the server is already gone.
     pub(crate) fn upgrade(&self) -> Option<ServerHandle> {
         self.0.upgrade().map(ServerHandle)
     }
@@ -989,7 +991,7 @@ impl ServerHandle {
     }
 
     /// Issues a server shutdown. If the server is running, this future resolves with
-    /// and Ok value when shutdown is finished. If the server is not running or otherwise
+    /// an Ok value when the shutdown is complete. If the server is not running or is
     /// in a broken state, an Err value is returned immediately.
     pub async fn shutdown(&self) -> Result<(), ()> {
         let (send, recv) = Responder::channel();
@@ -1000,11 +1002,11 @@ impl ServerHandle {
         }
     }
 
-    /// Reads how much of the chain this node holds.
+    /// Reads the range of the chain that this node holds.
     ///
-    /// The one read both ends come from: [`head`](Self::head) and
-    /// [`root`](Self::root) are conveniences over it, and asking for them
-    /// separately can catch the chain mid-move.
+    /// This one read gets both ends. [`head`](Self::head) and
+    /// [`root`](Self::root) are helpers that use it. If you read them
+    /// separately, the chain can move between the two reads.
     pub async fn chain_range(&self) -> Result<rpc::ChainRange, ()> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::ChainRange(send)).await;
@@ -1019,13 +1021,13 @@ impl ServerHandle {
         self.chain_range().await.map(|range| range.head)
     }
 
-    /// Reads the oldest envelope this node still holds — the chain's root,
-    /// until compaction moves it forward.
+    /// Reads the oldest envelope that this node still holds. This is the
+    /// root of the chain, until compaction moves it forward.
     pub async fn root(&self) -> Result<EnvelopeDigest, ()> {
         self.chain_range().await.map(|range| range.root)
     }
 
-    /// Reads the envelopes `select` picks out of the node's log.
+    /// Reads the envelopes that `select` selects from the log of the node.
     pub async fn envelopes(
         &self,
         select: rpc::EnvelopeSelector,
@@ -1035,12 +1037,12 @@ impl ServerHandle {
         Self::answer(recv.await)
     }
 
-    /// Ingests a parent-first run of envelopes, waking every subscriber the
-    /// head movement concerns.
+    /// Ingests a run of envelopes, parents first. Wakes each subscriber
+    /// whose filter selects the head movement.
     ///
     /// The run must be continuous, as [`Chain::insert_batch`] requires: each
-    /// envelope chains onto the one before it, and the first one's parent is
-    /// already stored.
+    /// envelope chains onto the envelope before it, and the parent of the
+    /// first envelope is already stored.
     ///
     /// [`Chain::insert_batch`]: state::Chain::insert_batch
     pub async fn insert(
@@ -1055,8 +1057,8 @@ impl ServerHandle {
         Self::answer(recv.await)
     }
 
-    /// Answers one sync-machine query against this node's chain — what
-    /// the sync driver resolves an `Effect::Ask` with.
+    /// Answers one sync-machine query against the chain of this node. The
+    /// sync driver uses this to resolve an `Effect::Ask`.
     ///
     /// [`Effect::Ask`]: sync::Effect::Ask
     pub async fn sync_answer(&self, query: sync::Query) -> Result<sync::Answer, RequestError> {
@@ -1065,12 +1067,12 @@ impl ServerHandle {
         Self::answer(recv.await)
     }
 
-    /// Registers a subscription for the changes `filter` selects.
+    /// Registers a subscription for the changes that `filter` selects.
     ///
-    /// Takes a bare [`ChangeSelector`] too, for watching just one thing.
-    /// Registering happens on the mainloop, so the head the subscription
-    /// [opened at](SubscriptionHandle::opened_at) is one nothing can have
-    /// moved past before it was registered.
+    /// Also accepts a bare [`ChangeSelector`], to watch for one type of
+    /// change. The registration occurs on the mainloop, so the chain cannot
+    /// move past the head that the subscription
+    /// [opened at](SubscriptionHandle::opened_at) before the registration.
     ///
     /// [`ChangeSelector`]: crate::ChangeSelector
     pub async fn subscribe(
@@ -1085,10 +1087,10 @@ impl ServerHandle {
         }
     }
 
-    /// How many subscriptions are registered against the core.
+    /// The number of subscriptions registered on the core.
     ///
-    /// Every local watch holds one, so this counts the clients currently
-    /// being told about the chain.
+    /// Each local watch holds one subscription, so this is the number of
+    /// clients that currently get chain notifications.
     pub async fn watchers(&self) -> Result<usize, ()> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::Watchers(send)).await;
@@ -1098,9 +1100,9 @@ impl ServerHandle {
         }
     }
 
-    /// How many peers are connected to this node's endpoint.
+    /// The number of peers connected to the endpoint of this node.
     ///
-    /// Zero when the server was started without an endpoint.
+    /// Zero if the server was started without an endpoint.
     pub async fn peer_connections(&self) -> Result<usize, ()> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::PeerConnections(send)).await;
@@ -1110,21 +1112,23 @@ impl ServerHandle {
         }
     }
 
-    /// How to reach each node the cluster lists, as the ledger has it now.
+    /// The address of each node that the cluster lists, from the ledger at
+    /// the current head.
     pub async fn peer_addresses(&self) -> Result<BTreeMap<KeyId, EndpointAddr>, RequestError> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::PeerAddresses(send)).await;
         Self::answer(recv.await)
     }
 
-    /// What the cluster calls each node it lists a name for.
+    /// The name of each node that has a name in the cluster listing.
     pub async fn node_names(&self) -> Result<BTreeMap<KeyId, String>, RequestError> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::NodeNames(send)).await;
         Self::answer(recv.await)
     }
 
-    /// Who this node is: its id, and the endpoint it serves peers on.
+    /// The identity of this node: its id, and the endpoint that it serves
+    /// peers on.
     pub async fn identity(&self) -> Result<Identity, ()> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::Identity(send)).await;
@@ -1134,9 +1138,10 @@ impl ServerHandle {
         }
     }
 
-    /// Every node the egress keeps a connection to, and where each stands.
+    /// All nodes that the egress keeps a connection to, with the status of
+    /// each.
     ///
-    /// Empty when the server was started without an endpoint.
+    /// Empty if the server was started without an endpoint.
     pub async fn peers(&self) -> Result<Vec<PeerStatus>, ()> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::Peers(send)).await;
@@ -1146,9 +1151,9 @@ impl ServerHandle {
         }
     }
 
-    /// Whether `digest` lies on the canonical chain.
+    /// Whether `digest` is on the canonical chain.
     ///
-    /// O(chain) in the daemon: this walks the head back to the root.
+    /// O(chain) in the daemon: this walks from the head back to the root.
     pub async fn contains(&self, digest: EnvelopeDigest) -> Result<bool, RequestError> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::Contains(digest, send)).await;
@@ -1156,12 +1161,13 @@ impl ServerHandle {
     }
 
     /// Registers a subscription that fires when `digest` leaves the
-    /// canonical chain, or `None` when it is not on the chain already.
+    /// canonical chain. Returns `None` if the envelope is already not on
+    /// the chain.
     ///
-    /// `None` is the answer, not a failure: an envelope that is already off
-    /// the chain will never be taken off it again, so there is nothing left
-    /// to wait for. The check and the registration share one trip to the
-    /// mainloop, so no reorg can slip between them.
+    /// `None` is a valid answer, not a failure: an envelope that is already
+    /// off the chain cannot leave it again, so there is no event to wait
+    /// for. The check and the registration use one request to the
+    /// mainloop, so no reorg can occur between them.
     pub async fn watch_orphaned(
         &self,
         digest: EnvelopeDigest,
@@ -1171,34 +1177,35 @@ impl ServerHandle {
         Self::answer(recv.await)
     }
 
-    /// Reads the value `read` addresses, at the head the core stands at.
+    /// Reads the value at the location in `read`, at the current head of
+    /// the core.
     pub async fn read(&self, read: rpc::Read) -> Result<rpc::ValueAt, RequestError> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::Read(read, send)).await;
         Self::answer(recv.await)
     }
 
-    /// Answers what the value `query` addresses holds — its size, and a
-    /// map's keys — at the head the core stands at, without reading the
-    /// value itself.
+    /// Returns the metadata of the value at the location in `query`: its
+    /// size, and the keys of a map. Uses the current head of the core, and
+    /// does not read the value.
     pub async fn query(&self, query: rpc::Query) -> Result<rpc::Queried, RequestError> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::Query(query, send)).await;
         Self::answer(recv.await)
     }
 
-    /// Lists every namespace the ledger holds and the shape of each one's
-    /// value, at the head the core stands at.
+    /// Lists all namespaces in the ledger and the shape of the value of
+    /// each, at the current head of the core.
     pub async fn namespaces(&self) -> Result<rpc::NamespaceList, RequestError> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::Namespaces(send)).await;
         Self::answer(recv.await)
     }
 
-    /// Signs `write` into an envelope with the node's key and inserts it
-    /// onto the current head, waking every subscriber the movement
-    /// concerns — the peers announce it from there like any other head
-    /// movement.
+    /// Signs `write` into an envelope with the key of the node and inserts
+    /// it onto the current head. Wakes each subscriber whose filter selects
+    /// the movement. The peer connections then announce it, the same as all
+    /// other head movements.
     pub async fn weak_write(
         &self,
         write: impl Into<WeakWrite>,
@@ -1208,19 +1215,21 @@ impl ServerHandle {
         Self::answer(recv.await)
     }
 
-    /// Prunes the envelope log past the daemon's retention policy,
-    /// eagerly: however little is eligible goes. What the policy keeps —
-    /// the newest envelopes, the ledger's min-keep floor, the roots
-    /// pending invites pinned — stays either way.
+    /// Prunes the envelope log outside the retention policy of the daemon.
+    /// The prune is eager: it removes all eligible envelopes, however few.
+    /// The policy always keeps:
+    ///  - The newest envelopes.
+    ///  - The envelopes inside the min-keep floor of the ledger.
+    ///  - The roots that pending invites pinned.
     pub async fn compact(&self) -> Result<Compacted, CompactError> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::Compact(send)).await;
         recv.await.map_err(|_| CompactError::ServerGone)?
     }
 
-    /// Issues an invite admitting one node at `weight`, honoured for `ttl`
-    /// (capped at [`MAX_INVITE_TTL`]). The token lives in the mainloop's
-    /// memory only.
+    /// Issues an invite that admits one node at `weight`, valid for `ttl`
+    /// (capped at [`MAX_INVITE_TTL`]). The token is only in the memory of
+    /// the mainloop.
     pub async fn create_invite(&self, weight: u32, ttl: Duration) -> Result<Issued, InviteError> {
         let (send, recv) = Responder::channel();
         let _ = self
@@ -1230,16 +1239,16 @@ impl ServerHandle {
         recv.await.map_err(|_| InviteError::ServerGone)?
     }
 
-    /// Consumes the invite `token` names, handing back what a joiner is
-    /// owed for it: the root to build on and the weight it will hold.
+    /// Consumes the invite of `token`. Returns the data for the joiner: the
+    /// root to build on and the weight of its key.
     pub(crate) async fn redeem_invite(&self, token: Token) -> Result<Welcomed, InviteError> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::RedeemInvite(token, send)).await;
         recv.await.map_err(|_| InviteError::ServerGone)?
     }
 
-    /// Trusts `key` and lists `addr` under its id, signed by this node —
-    /// see [`Core::admit`]. Returns the digest of the listing.
+    /// Trusts `key` and lists `addr` under its id, signed by this node. See
+    /// [`Core::admit`]. Returns the digest of the listing.
     pub async fn admit(
         &self,
         key: wire::Key,
@@ -1250,7 +1259,7 @@ impl ServerHandle {
         recv.await.map_err(|_| AdmitError::ServerGone)?
     }
 
-    /// Brings this node's own listing in line with `addr` — see
+    /// Makes the listing of this node agree with `addr`. See
     /// [`Core::advertise`].
     pub async fn advertise(&self, addr: EndpointAddr) -> Result<Advertised, AdvertiseError> {
         let (send, recv) = Responder::channel();
@@ -1258,16 +1267,16 @@ impl ServerHandle {
         recv.await.map_err(|_| AdvertiseError::ServerGone)?
     }
 
-    /// Where this node's own listing stands; `None` when it serves no
-    /// endpoint.
+    /// The status of the listing of this node. `None` if the node serves
+    /// no endpoint.
     pub async fn published(&self) -> Result<Option<PublishState>, ()> {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::Published(send)).await;
         recv.await.map_err(|_| ())?
     }
 
-    /// Unwraps what came back down a responder, reading a dropped sender as
-    /// the server having gone away.
+    /// Unwraps the result from a responder. A dropped sender means that the
+    /// server is gone.
     fn answer<T>(
         received: Result<Result<T, ChainError>, oneshot::error::RecvError>,
     ) -> Result<T, RequestError> {
@@ -1279,10 +1288,10 @@ impl ServerHandle {
     }
 }
 
-/// Why a request that touches the chain could not be answered.
+/// The reason that a request for the chain could not be answered.
 #[derive(Debug)]
 pub enum RequestError {
-    /// The server is not running, or is on its way down.
+    /// The server is not running, or is stopping.
     ServerGone,
     /// The chain refused the request, or could not answer it.
     Chain(ChainError),

@@ -1,24 +1,28 @@
-//! A web view onto volumes served by an iroh-lotus filer: `lotusfs` as
-//! pages.
+//! A web view of volumes that an iroh-lotus filer serves. It shows `lotusfs`
+//! as web pages.
 //!
-//! The server is a filer client like any other — one endpoint, admitted
-//! by its id — holding a [`Session`](filer_client::Session) per volume it
-//! was given: by name, for the filer the local lotusd's ledger lists, or
-//! by ticket, with no lotusd at all. Whoever reaches the page reads and
-//! writes the volumes as this one client, so it listens on loopback unless
-//! told otherwise.
+//! The server is a usual filer client: it has one endpoint, and the filer
+//! admits it by its endpoint id. It holds one [`Session`](filer_client::Session)
+//! for each volume that it gets. A volume is given in one of two ways:
+//!  - By name. The server finds the filer in the ledger of the local lotusd.
+//!  - By ticket. No lotusd is necessary.
 //!
-//! The pages are plain HTML over htmx, laid out as `lotusweb`'s are: a
-//! sidebar of volumes beside a main pane walked like a file browser.
+//! All users of the page read and write the volumes as this one client.
+//! Thus the server listens on loopback by default.
 //!
-//! - [`Place`] is a volume and a path down it, and how a URL spells one.
-//! - `app` routes requests to the filer and renders what it answers.
-//! - `raw` is a file's contents as a response, a byte range of it where
-//!   asked, read from the filer as the browser takes it.
-//! - `upload` writes the files of a form into a directory, each moved
-//!   into place only once whole.
-//! - `view` is the pages, as HTML; `frame` decides how much of one a
-//!   request gets back.
+//! The pages are plain HTML over htmx, with the same layout as `lotusweb`: a
+//! sidebar of volumes next to a main pane. The user moves through the main
+//! pane as in a file browser.
+//!
+//! - [`Place`] is a volume and a path in it. It also gives the URL form of the path.
+//! - `app` routes requests to the filer and renders the replies.
+//! - `raw` sends the contents of a file as a response, or a byte range of the
+//!   contents if the request asks for one. It reads from the filer only as fast
+//!   as the browser receives the data.
+//! - `upload` writes the files of a form into a directory. It moves each file
+//!   into its final location only when the file is complete.
+//! - `view` contains the pages, as HTML. `frame` decides how much of a page
+//!   a request gets.
 //! - [`cli`] is the `lotusfsweb` command.
 
 mod app;

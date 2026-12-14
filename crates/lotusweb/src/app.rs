@@ -1,12 +1,16 @@
-//! The server: its routes, and what each does with the daemon.
+//! The server: its routes, and the daemon requests that each route makes.
 //!
-//! Every location has one URL, `/ns/<namespace>[/<path>]`, and the HTTP
-//! method says what happens there: `GET` shows it, `PUT` replaces what it
-//! holds, `POST` adds an entry inside it, `PATCH` amends it in place — adds
-//! to the integer it is, moves it to another key of the map it is in, or
-//! sets the password of the `auth.users.<user>` entry it is — and `DELETE`
-//! removes it. `/chain` shows the canonical chain, bounded by
-//! its query string; `/peers` how the node stands with the rest of the
+//! Each location has one URL, `/ns/<namespace>[/<path>]`. The HTTP method
+//! selects the operation:
+//!  - `GET` shows the location.
+//!  - `PUT` replaces its value.
+//!  - `POST` adds an entry inside it.
+//!  - `PATCH` amends it in place. It adds to an integer, moves a map entry to
+//!    another key, or sets the password of an `auth.users.<user>` entry.
+//!  - `DELETE` removes it.
+//!
+//! `/chain` shows the canonical chain, bounded by its query string. `/peers`
+//! shows the state of the connections from this node to the rest of the
 //! cluster.
 
 use axum::{
@@ -36,10 +40,10 @@ use crate::{
 const HTMX: &str = include_str!("../static/htmx.min.js");
 const STYLE: &str = include_str!("../static/style.css");
 
-/// The response header that moves the browser's URL after a write.
+/// The response header that changes the URL in the browser after a write.
 const HX_PUSH_URL: HeaderName = HeaderName::from_static("hx-push-url");
 
-/// Where the whole ledger is browsed from.
+/// The URL of the home pane, which shows the whole ledger.
 const HOME_URL: &str = "/";
 
 #[derive(Debug, Clone)]
@@ -73,9 +77,10 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, content_type)], body)
 }
 
-/// What the amend forms submit: how much to add to an integer, negative
-/// to take, the key a map entry moves to, or a user's new password. Told
-/// apart by the field.
+/// The data that an amend form submits. The field name identifies the form:
+///  - the value to add to an integer (negative to subtract),
+///  - the new key for a map entry, or
+///  - the new password of a user.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum AmendForm {
@@ -85,7 +90,7 @@ enum AmendForm {
 }
 
 impl std::fmt::Debug for AmendForm {
-    /// Never the password itself.
+    /// Does not show the password.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Increment { delta } => f.debug_struct("Increment").field("delta", delta).finish(),
@@ -95,15 +100,15 @@ impl std::fmt::Debug for AmendForm {
     }
 }
 
-/// What the create-namespace form submits.
+/// The data that the create-namespace form submits.
 #[derive(Debug, Deserialize)]
 struct NamespaceForm {
     key: String,
     value: String,
 }
 
-/// How the chain page is bounded, as its form submits it: read as text so
-/// a slip is answered in the page, not by the extractor.
+/// The bounds of the chain page, as its form submits them. They are read as
+/// text, so that the page reports a typing error, not the extractor.
 #[derive(Debug, Default, Deserialize)]
 struct ChainQuery {
     limit: Option<String>,
@@ -244,7 +249,7 @@ async fn remove(State(app): State<App>, frame: Frame, location: Location) -> Res
     }
 }
 
-/// Reads form text as a value, a failure being the request's.
+/// Reads form text as a value. A failure is an error in the request.
 fn parse(text: &str) -> Result<lotus_sdk::Value, Error> {
     json::parse(text).map_err(|e| Error::Invalid(e.to_string()))
 }
@@ -253,32 +258,32 @@ fn wrote(location: &Location, written: &Written) -> String {
     format!("Wrote {location}; {}", moved(written))
 }
 
-/// What a write did to the chain, for a notice.
+/// The change that a write made to the chain, for a notice.
 fn moved(written: &Written) -> String {
     let head: String = written.head.to_hex().as_ref().chars().take(12).collect();
     format!("head {} at {head}", written.outcome)
 }
 
-/// `response` with the browser's URL moved to `url`.
+/// Returns `response` with a header that changes the URL in the browser to `url`.
 fn pushed(mut response: Response, url: &str) -> Response {
     let url = HeaderValue::from_str(url).expect("a percent-encoded URL is ASCII");
     response.headers_mut().insert(HX_PUSH_URL, url);
     response
 }
 
-/// What a form at a location writes.
+/// The target of a form at a location.
 #[derive(Debug, Clone, Copy)]
 enum Target {
-    /// The value there.
+    /// The value at the location.
     Itself,
-    /// A new entry of the container there.
+    /// A new entry of the container at the location.
     Entry,
 }
 
 impl App {
-    /// The schema the ledger holds `key`'s value to, if any. One this
-    /// build cannot read is as good as none: the pages fall back to JSON,
-    /// and the ledger still judges every write.
+    /// The schema that the value of `key` must conform to in the ledger, if
+    /// there is one. A schema that this build cannot parse counts as no
+    /// schema: the pages use JSON, and the ledger still checks every write.
     async fn schema(&self, key: &NamespaceKey) -> Option<Schema> {
         if key.as_ref().starts_with(RESERVED_PREFIX) {
             return None;
@@ -303,8 +308,8 @@ impl App {
         }
     }
 
-    /// The value a form at `location` submitted: JSON as typed, or typed
-    /// fields read by the schema the form was drawn from.
+    /// The value that a form at `location` submitted. It is the JSON as typed,
+    /// or typed fields read with the schema that the form was drawn from.
     async fn submitted(
         &self,
         fields: &Fields,
@@ -322,7 +327,7 @@ impl App {
             Target::Itself => held,
             Target::Entry => held.and_then(known::entry),
         };
-        // The form was drawn from a schema that has since gone.
+        // The schema that the form was drawn from no longer exists.
         let schema = schema.ok_or_else(|| {
             Error::Invalid(format!(
                 "the schema no longer types what this form writes at {location}; reload the page"
@@ -331,7 +336,7 @@ impl App {
         form::decode(schema, fields)
     }
 
-    /// The namespace list, as far as the daemon allows.
+    /// The namespace list, or the reason that the daemon could not supply it.
     async fn sidebar(&self) -> Sidebar {
         match self.client.list_namespaces().await {
             Ok(list) => Sidebar::Listed {
@@ -359,9 +364,10 @@ impl App {
         )
     }
 
-    /// The chain, as far as `walk` asks for it. The range and the
-    /// envelopes are two requests — one connection carries one — so the
-    /// chain can move between them: a stale mark, never a wrong envelope.
+    /// The part of the chain that `walk` requests. The range and the
+    /// envelopes are two requests, because one connection carries one
+    /// request. The chain can change between them. The result can then have
+    /// a stale mark, but never a wrong envelope.
     async fn chain(&self, frame: &Frame, walk: &Walk) -> Response {
         let read = async {
             let range = self.client.chain_range().await?;
@@ -394,8 +400,9 @@ impl App {
         }
     }
 
-    /// How the node stands with its peers. A failure is shown inside the
-    /// poll, so the page recovers on its own when the daemon does.
+    /// The state of the connections from this node to its peers. A failure is
+    /// shown inside the poll, so the page recovers automatically when the
+    /// daemon recovers.
     async fn peers(&self, frame: &Frame) -> Response {
         let status = self.client.status().await.map_err(Error::from);
         let sidebar = self.sidebar().await;
@@ -418,7 +425,7 @@ impl App {
         )
     }
 
-    /// What `location` holds, read now, with `notice` above it.
+    /// The current value at `location`, with `notice` above it.
     async fn show(&self, frame: &Frame, location: &Location, notice: Option<&str>) -> Response {
         let read = self
             .client
@@ -477,9 +484,10 @@ impl App {
         }
     }
 
-    /// Moves the map entry at `location` to `key` beside it. The chain
-    /// has no move: the value is written at the new key, then cleared at
-    /// the old, so a failure between the two leaves a copy, never a loss.
+    /// Moves the map entry at `location` to the sibling key `key`. The chain
+    /// has no move operation. Thus the value is written at the new key, then
+    /// deleted at the old key. A failure between the two leaves a copy, but
+    /// never loses the value.
     async fn rename(&self, frame: Frame, location: Location, key: String) -> Response {
         let renamed = async {
             let from = location
@@ -561,9 +569,10 @@ impl App {
         }
     }
 
-    /// Where a write on `from` leaves the browser: at `destination` —
-    /// home, for `None` — reading `notice`. A plain form submission is
-    /// redirected there, so a reload never repeats the write.
+    /// Sends the browser to `destination` after a write on `from`, with
+    /// `notice` shown. If `destination` is `None`, the browser goes to the
+    /// home pane. A plain form submission is redirected there, so a reload
+    /// never repeats the write.
     async fn landed(
         &self,
         frame: Frame,
@@ -576,9 +585,9 @@ impl App {
         match frame {
             Frame::Document => axum::response::Redirect::to(&url).into_response(),
             Frame::Pane { .. } => {
-                // Pushing the URL the browser already shows would leave a
-                // duplicate history entry: a row deleted from the table it
-                // is listed in lands on the page it was deleted from.
+                // Do not push the URL that the browser already shows: that
+                // makes a duplicate history entry. For example, after a row
+                // is deleted from a table, the browser stays on that page.
                 let already_there = frame.shows(&url) || (from.is_some() && destination == from);
                 let response = match destination {
                     Some(destination) => self.show(&frame, destination, Some(notice)).await,
@@ -593,7 +602,7 @@ impl App {
         }
     }
 
-    /// `error`, in the pane, at `location` when the request had one.
+    /// Shows `error` in the pane, at `location` if the request had a location.
     async fn fail(&self, frame: &Frame, location: Option<&Location>, error: &Error) -> Response {
         tracing::warn!(location = location.map(ToString::to_string), error = %error.describe(), "refused");
         let sidebar = self.sidebar().await;
@@ -609,8 +618,8 @@ impl App {
         )
     }
 
-    /// `error`, in the pane, with `active` marked in the sidebar: for a
-    /// page that is no ledger location.
+    /// Shows `error` in the pane, with `active` marked in the sidebar. It is
+    /// for a page that is not a ledger location.
     async fn fail_at(&self, frame: &Frame, active: Active<'_>, error: &Error) -> Response {
         let sidebar = self.sidebar().await;
         let status = error.status();

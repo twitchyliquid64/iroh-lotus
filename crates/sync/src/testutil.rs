@@ -6,8 +6,8 @@ use wire::{
     msg::{Namespace, NamespaceKey, SetNamespace, Value},
 };
 
-/// A `SetNamespace` envelope chaining onto `prev` — the workhorse test
-/// envelope, unsigned.
+/// An unsigned `SetNamespace` envelope after `prev`. Most tests use this
+/// envelope.
 pub fn set(prev: EnvelopeDigest, key: &str, value: &str) -> Envelope {
     Envelope::new(Msg::SetNamespace(SetNamespace {
         prev,

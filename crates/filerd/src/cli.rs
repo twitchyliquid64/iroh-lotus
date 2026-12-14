@@ -1,8 +1,9 @@
-//! The `filerd` command: its arguments, and what each subcommand does.
+//! The `filerd` command: its arguments, and the action of each subcommand.
 //!
-//! Here rather than in the binary so a test can run the command as an
-//! operator would, in its own process: [`execute`] is everything `main`
-//! does but read the arguments, set up logging and listen for signals.
+//! This is in the library, not in the binary, so that a test can run the
+//! command as an operator does, in the test process. [`execute`] does all
+//! that `main` does, except to read the arguments, set up logging and
+//! listen for signals.
 
 use std::{
     future::Future,
@@ -21,11 +22,11 @@ use crate::{Backing, DEFAULT_SETTLE, Filer};
 use iroh::{Endpoint, endpoint::presets, tls::CaTlsConfig};
 use lotus_sdk::Client;
 
-/// The directory under the user's state directory the filer keeps its key
-/// in by default.
+/// The default directory for the filer key, under the state directory of
+/// the user.
 const STATE_DIR_NAME: &str = "iroh-lotus-filer";
 
-/// The file the filer's endpoint key is kept in, under its state directory.
+/// The file for the endpoint key of the filer, under its state directory.
 const SECRET_FILENAME: &str = "filer-secret";
 
 #[derive(Debug, Parser)]
@@ -35,8 +36,8 @@ pub struct Cli {
     #[command(subcommand)]
     command: Command,
 
-    /// The lotus daemon's state directory, where its control socket is
-    /// (default: $XDG_STATE_DIR/iroh-lotus, or /var/lib/lotus when only
+    /// The state directory of the lotus daemon, which contains its control
+    /// socket (default: $XDG_STATE_DIR/iroh-lotus, or /var/lib/lotus if only
     /// that exists)
     #[arg(long, env = "LOTUS_STATE_DIR", global = true)]
     lotus_state_dir: Option<PathBuf>,
@@ -46,7 +47,7 @@ pub struct Cli {
 enum Command {
     /// Runs the filer in the foreground
     Run(RunArgs),
-    /// Prints the ticket a client mounts a volume with
+    /// Prints the ticket that a client uses to mount a volume
     #[command(long_about = "Prints the ticket a client mounts a volume with.\n\n\
         Read from the ledger, so it works on any node of the cluster once a \
         filer has claimed the volume. The ticket says where the filer is and \
@@ -61,8 +62,8 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct RunArgs {
-    /// A volume to serve, as NAME=DIRECTORY; repeat for more, or separate
-    /// them with commas
+    /// A volume to serve, as NAME=DIRECTORY. Repeat for more volumes, or
+    /// separate them with commas
     #[arg(
         long = "volume",
         short,
@@ -74,39 +75,40 @@ struct RunArgs {
     )]
     volumes: Vec<(VolumeName, PathBuf)>,
 
-    /// Where the filer keeps its endpoint key (default: iroh-lotus-filer
-    /// under the user's state directory, or their local data directory
-    /// where the platform has none)
+    /// The directory for the endpoint key of the filer (default:
+    /// iroh-lotus-filer under the state directory of the user, or under the
+    /// local data directory if the platform has no state directory)
     #[arg(long, env = "LOTUS_FILER_STATE_DIR")]
     state_dir: Option<PathBuf>,
 
-    /// Which relays the iroh endpoint uses: `none` (direct connections
-    /// only), `n0` (the n0 public relay network), or the http(s) URL of a
-    /// relay server of your own
+    /// The relays that the iroh endpoint uses: `none` (only direct
+    /// connections), `n0` (the n0 public relay network), or the http(s) URL
+    /// of your own relay server
     #[arg(long, env = "LOTUS_FILER_RELAY", default_value_t = Relay::N0)]
     relay: Relay,
 
-    /// Bind the iroh endpoint's UDP socket here instead of 0.0.0.0:0 and
-    /// [::]:0; repeat for one address per IP family
+    /// Bind the UDP socket of the iroh endpoint to this address, not to
+    /// 0.0.0.0:0 and [::]:0. Repeat for one address per IP family
     #[arg(long, env = "LOTUS_FILER_BIND", value_delimiter = ',')]
     bind: Vec<SocketAddr>,
 
-    /// Claim volumes the ledger lists under another filer, once, at start.
+    /// Claim volumes that the ledger lists under a different filer, one
+    /// time, at start.
     ///
-    /// Without it such a volume is left alone and not served: moving a
-    /// volume between filers is an operator's decision.
+    /// Without this flag, the filer does not change or serve such a volume.
+    /// Only an operator decides to move a volume between filers.
     #[arg(long)]
     takeover: bool,
 
-    /// How long, in seconds, the endpoint's address is left to settle
-    /// after it moves before it is written to the ledger
+    /// The time, in seconds, that the address of the endpoint must stay the
+    /// same after a change before the filer writes it to the ledger
     #[arg(long, value_name = "SECONDS", value_parser = parse_seconds, default_value_t = DEFAULT_SETTLE.as_secs_f64())]
     settle: f64,
 }
 
 #[derive(Debug, Args)]
 struct TicketArgs {
-    /// The volume to print a ticket for
+    /// The volume for the ticket
     #[arg(value_parser = parse_volume_name)]
     volume: VolumeName,
 }
@@ -119,7 +121,7 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("`{text}` is not a number of seconds"))
 }
 
-/// Reads a volume's name, for clap.
+/// Reads the name of a volume, for clap.
 fn parse_volume_name(name: &str) -> Result<VolumeName, String> {
     VolumeName::try_new(name).map_err(|_| {
         format!("`{name}` is not a volume name: lowercase letters, digits, `-` and `_` only")
@@ -134,7 +136,7 @@ fn parse_volume(text: &str) -> Result<(VolumeName, PathBuf), String> {
     Ok((parse_volume_name(name)?, PathBuf::from(path)))
 }
 
-/// Why the command failed.
+/// The reason why the command failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("no state directory found; pass --state-dir to set one")]
@@ -164,8 +166,8 @@ pub enum Error {
     Ticket(#[source] filer_client::TicketError),
 }
 
-/// Carries out the command `cli` asks for, printing what it prints to
-/// `out`. A filer runs until `shutdown` resolves.
+/// Does the command in `cli` and prints its output to `out`. A filer runs
+/// until `shutdown` resolves.
 pub async fn execute(
     cli: Cli,
     out: &mut impl Write,
@@ -183,13 +185,13 @@ pub async fn execute(
     }
 }
 
-/// Prints the ticket for a volume as the ledger lists it.
+/// Prints the ticket for a volume, with the data that the ledger lists.
 async fn ticket(client: Client, args: TicketArgs, out: &mut impl Write) -> Result<(), Error> {
     let ticket = Ledger::new(client).ticket(&args.volume).await?;
     writeln!(out, "{}", ticket.encode().map_err(Error::Ticket)?).map_err(Error::Output)
 }
 
-/// Serves the volumes given until `shutdown` resolves.
+/// Serves the given volumes until `shutdown` resolves.
 async fn run(
     client: Client,
     args: RunArgs,

@@ -1,6 +1,7 @@
-//! Schemas, as a ledger and a chain enforce them: every way a write can
-//! reach a governed namespace or the schema set itself, on every storage
-//! backend — the lookups a schema check makes are the backend's own.
+//! Schemas, as a ledger and a chain enforce them. The tests cover every way
+//! that a write can reach a governed namespace or the schema set itself, on
+//! every storage backend. The backend itself does the lookups that a schema
+//! check makes.
 
 use std::{cell::RefCell, collections::BTreeMap};
 
@@ -111,7 +112,7 @@ fn a_key() -> Value {
     ))
 }
 
-/// A message, short of the envelope it chains onto.
+/// A message, without the envelope that it chains onto.
 type Write = Box<dyn Fn(EnvelopeDigest) -> Msg>;
 
 fn set(k: &str, value: Value) -> Write {
@@ -198,7 +199,7 @@ fn checkpoint(namespaces: impl IntoIterator<Item = (&'static str, Value)>) -> Fu
     }
 }
 
-/// A ledger and the store it stands in.
+/// A ledger and its store.
 struct World<S> {
     store: S,
     ledger: Ledger,
@@ -210,7 +211,8 @@ impl<S: Storage> World<S> {
         Self { store, ledger }
     }
 
-    /// A ledger holding [`app`] under `app`, with [`app_schema`] in force.
+    /// A ledger that contains [`app`] under `app`, with [`app_schema`]
+    /// applied.
     fn governed(store: S) -> Self {
         let mut world = Self::genesis(store, [("app", app())]);
         world.ok(set(SCHEMA_KEY, map([("app", app_schema())])));
@@ -226,7 +228,8 @@ impl<S: Storage> World<S> {
         self.try_apply(&write).unwrap();
     }
 
-    /// Applies a write that must be refused, checking it moved nothing.
+    /// Applies a write that must be refused, and checks that it changed
+    /// nothing.
     fn refused(&mut self, write: Write) -> ApplyError<S::Error> {
         let (head, state) = (self.ledger.head(), self.state());
         let err = self
@@ -237,8 +240,8 @@ impl<S: Storage> World<S> {
         err
     }
 
-    /// The namespace a refused write would have left breaking its schema,
-    /// and how.
+    /// Returns the namespace that a refused write would have made break its
+    /// schema, and the violation.
     fn violation(&mut self, write: Write) -> String {
         match self.refused(write) {
             ApplyError::SchemaViolation { key, violation } => format!("{key}: {violation}"),
@@ -246,7 +249,8 @@ impl<S: Storage> World<S> {
         }
     }
 
-    /// Why the schema set refused a write, or could not be read for one.
+    /// The reason that the schema set refused a write, or could not be read
+    /// for a write.
     fn unreadable(&mut self, write: Write) -> String {
         match self.refused(write) {
             ApplyError::InvalidValue {
@@ -281,7 +285,7 @@ fn app() -> Value {
     ])
 }
 
-/// The schema [`app`] conforms to, with a constraint of every kind:
+/// The schema that [`app`] conforms to, with a constraint of every kind:
 ///
 /// - `name` (required): a string of 1 to 8
 /// - `replicas` (required): an int from 1 to 5
@@ -439,7 +443,7 @@ fn a_required_field_cannot_be_cleared<S: Storage>(new: fn() -> S) {
         world.violation(clear("app", "replicas")),
         "app: required field `replicas` is missing"
     );
-    // What the schema does not require is free to go.
+    // A field that the schema does not require can be removed.
     world.ok(clear("app", "tags"));
     world.ok(clear("app", "limits.cpu"));
 }
@@ -461,7 +465,7 @@ fn an_increment_is_judged_by_where_it_lands<S: Storage>(new: fn() -> S) {
         world.violation(add("app", "replicas", -3)),
         "app: 0 is out of range, must be 1 to 5 at replicas"
     );
-    // The op's own clamp runs first; the schema judges the clamped sum.
+    // The clamp of the op runs first. Then the schema checks the clamped sum.
     assert_eq!(
         world.violation(clamped(100, None, Some(6))),
         "app: 6 is out of range, must be 1 to 5 at replicas"
@@ -511,7 +515,7 @@ fn an_array_cannot_shrink_below_its_minimum<S: Storage>(new: fn() -> S) {
         world.violation(remove("app", Some("tags"), "b")),
         "app: length 0 is out of range, must be 1 to 3 at tags"
     );
-    // Matching nothing removes nothing.
+    // If nothing matches, nothing is removed.
     world.ok(remove("app", Some("tags"), "nope"));
 }
 
@@ -544,7 +548,7 @@ fn a_map_cannot_outgrow_its_maximum<S: Storage>(new: fn() -> S) {
         world.violation(set_at("app", "limits.net", Value::Int(1))),
         "app: length 4 is out of range, must be at most 3 at limits"
     );
-    // Replacing an entry is not growth.
+    // A replacement of an entry does not increase the length.
     world.ok(set_at("app", "limits.disk", Value::Int(2)));
     assert_eq!(
         world.violation(set_at("app", "limits.disk", Value::from("2"))),
@@ -568,7 +572,7 @@ fn an_append_that_creates_its_array_is_judged<S: Storage>(new: fn() -> S) {
 }
 
 /// A namespace whose value is a leaf or an array has no path to write
-/// under: its amends carry none, and are judged all the same.
+/// under. Its amends have no path, but the schema still checks them.
 fn root_values_are_held_to_root_schemas<S: Storage>(new: fn() -> S) {
     let mut world = World::genesis(new(), [("count", 3.into()), ("list", strings(["a"]))]);
     world.ok(set(
@@ -697,7 +701,7 @@ fn a_schema_its_namespace_breaks_is_refused<S: Storage>(new: fn() -> S) {
     );
     assert_eq!(world.value(SCHEMA_KEY), None);
 
-    // One keyword off is as refused as the wrong type.
+    // One incorrect keyword is refused, as the wrong type is.
     let mut tight = app_schema();
     let at = path("fields.replicas.max");
     storage::value::set_at(&mut tight, &at, Some(2.into()));
@@ -723,8 +727,9 @@ fn a_whole_schema_set_is_judged_entry_by_entry<S: Storage>(new: fn() -> S) {
         world.violation(set(SCHEMA_KEY, map([("a", of("int")), ("b", of("int"))]))),
         "b: expected int, found string"
     );
-    // An entry is added for a namespace that conforms, changed for one
-    // that still does, and dropped for one that no longer needs it.
+    // An entry is added for a namespace that conforms, changed for a
+    // namespace that still conforms, and removed for a namespace that no
+    // longer needs it.
     let wide = map([("type", "int".into()), ("max", 5.into())]);
     world.ok(set(SCHEMA_KEY, map([("a", wide), ("c", of("bool"))])));
     world.ok(set("b", 7.into()));
@@ -755,8 +760,8 @@ fn tightening_in_place_is_judged_and_loosening_is_free<S: Storage>(new: fn() -> 
     world.ok(set_at(SCHEMA_KEY, max, Value::Int(9)));
     world.ok(set_at("app", "replicas", Value::Int(9)));
 
-    // Dropping a bound loosens too; dropping the field the value holds
-    // does not.
+    // Removal of a bound also makes the schema less strict. Removal of the
+    // field that the value contains does not.
     world.ok(clear(SCHEMA_KEY, max));
     world.ok(set_at("app", "replicas", Value::Int(i64::MAX)));
     assert_eq!(
@@ -769,8 +774,10 @@ fn amends_to_a_schema_are_judged<S: Storage>(new: fn() -> S) {
     let mut world = World::governed(new());
     let required = "app.required";
 
-    // Requiring a field the value has is fine; one it lacks is not, and
-    // one the schema does not declare is no schema at all.
+    // A requirement for a field that the value has is accepted. A
+    // requirement for a field that the value does not have is refused. A
+    // requirement for a field that the schema does not declare makes the
+    // schema invalid.
     world.ok(append(SCHEMA_KEY, required, "mode"));
     assert_eq!(
         world.violation(clear("app", "mode")),
@@ -807,7 +814,7 @@ fn amends_to_a_schema_are_judged<S: Storage>(new: fn() -> S) {
         "app: not one of the allowed values at mode"
     );
 
-    // Removing the whole entry by what it holds lifts the schema.
+    // A removal of the whole entry by its contents removes the schema.
     let structs = Predicate::try_new(vec![Match::at(path("type"), "struct".into())]).unwrap();
     world.ok(amend(SCHEMA_KEY, None, AmendOp::DeleteMatching(structs)));
     world.ok(set("app", "flat".into()));
@@ -881,8 +888,8 @@ fn a_reserved_namespace_cannot_be_given_a_schema<S: Storage>(new: fn() -> S) {
     }
 }
 
-/// The schema set is one more reserved namespace; the others answer to
-/// the rules they always had, whatever it holds.
+/// The schema set is one more reserved namespace. The other reserved
+/// namespaces keep their usual rules, whatever the schema set contains.
 fn reserved_namespaces_keep_their_own_rules<S: Storage>(new: fn() -> S) {
     let mut world = World::governed(new());
 
@@ -923,8 +930,9 @@ fn deleting_the_schema_set_lifts_every_schema<S: Storage>(new: fn() -> S) {
     );
 }
 
-/// Absent satisfies any schema: the namespace can go, and what comes back
-/// under its name is held to the schema that waited for it.
+/// An absent namespace conforms to all schemas. The namespace can be
+/// deleted. A new namespace under its name must conform to the schema that
+/// stayed in the schema set.
 fn a_schema_can_precede_and_outlive_its_namespace<S: Storage>(new: fn() -> S) {
     let mut world = World::genesis(new(), []);
     world.ok(set(SCHEMA_KEY, map([("app", app_schema())])));
@@ -942,8 +950,9 @@ fn a_schema_can_precede_and_outlive_its_namespace<S: Storage>(new: fn() -> S) {
     world.ok(set("app", app()));
 }
 
-/// No one envelope can change both a value and its schema, so a change
-/// neither side survives goes through having no schema.
+/// One envelope cannot change both a value and its schema. If neither the
+/// old schema accepts the new value nor the new schema accepts the old
+/// value, the change must first remove the schema.
 fn an_incompatible_change_goes_through_removal<S: Storage>(new: fn() -> S) {
     let mut world = World::governed(new());
 
@@ -992,8 +1001,9 @@ fn the_schema_is_readable_from_the_ledger<S: Storage>(new: fn() -> S) {
     assert_eq!(schema(&world, "app"), None);
 }
 
-/// An envelope answers to the schema at its parent — fixed by its `prev`,
-/// so every node judges it alike wherever its own head stands.
+/// An envelope must conform to the schema at its parent, and its `prev`
+/// fixes that parent. Thus every node checks it in the same way, whatever
+/// the head of that node.
 fn the_schema_in_force_is_the_parents<S: Storage>(new: fn() -> S) {
     let mut world = World::genesis(new(), [("app", app())]);
     let mut before = world.ledger;
@@ -1008,14 +1018,14 @@ fn the_schema_in_force_is_the_parents<S: Storage>(new: fn() -> S) {
         "app: expected map, found string"
     );
 
-    // And the fork that never took the schema is still free of it.
+    // The fork that never got the schema still has no schema.
     before
         .apply(&mut world.store, &flat(before.head()))
         .unwrap();
 }
 
-/// A head installed without passing through validation: state a build
-/// from before schemas, or a foreign one, could have left behind.
+/// A head installed without validation. A build from before schemas, or a
+/// different implementation, could leave such state.
 fn unvalidated<S: Storage>(
     mut store: S,
     namespaces: impl IntoIterator<Item = (&'static str, Value)>,
@@ -1028,8 +1038,9 @@ fn unvalidated<S: Storage>(
     World { store, ledger }
 }
 
-/// A guard that disarms itself when its own value is corrupt is not a
-/// guard: an entry that cannot be read refuses, it does not wave through.
+/// A guard that disables itself when its own value is corrupt is not a
+/// guard. An entry that cannot be read causes refusals. It does not let
+/// writes pass.
 fn an_unreadable_entry_refuses_writes_to_its_namespace<S: Storage>(new: fn() -> S) {
     let mut world = unvalidated(
         new(),
@@ -1055,7 +1066,7 @@ fn an_unreadable_entry_refuses_writes_to_its_namespace<S: Storage>(new: fn() -> 
         })
     ));
 
-    // Its neighbours have nothing to do with it.
+    // Other namespaces are not affected by it.
     world.ok(set("other", "y".into()));
     world.ok(set("fresh", 1.into()));
 }
@@ -1063,7 +1074,7 @@ fn an_unreadable_entry_refuses_writes_to_its_namespace<S: Storage>(new: fn() -> 
 fn an_unreadable_entry_is_repaired_by_overwriting_it<S: Storage>(new: fn() -> S) {
     let junk = || [("app", app()), (SCHEMA_KEY, map([("app", of("float"))]))];
 
-    // What replaces it is judged as a new schema would be.
+    // Its replacement is checked as a new schema.
     let mut world = unvalidated(new(), junk());
     assert_eq!(
         world.violation(set_at(SCHEMA_KEY, "app", of("int"))),
@@ -1093,8 +1104,8 @@ fn a_schema_set_that_is_not_a_map_refuses_every_governable_write<S: Storage>(new
         assert_eq!(world.unreadable(set("fresh", 1.into())), not_a_map);
         assert_eq!(world.unreadable(add("app", "replicas", 1)), not_a_map);
 
-        // The ledger's own config is not the schema set's to hold up, and
-        // a delete leaves nothing to judge.
+        // The schema set does not block the config of the ledger, and a
+        // delete leaves no value to check.
         world.ok(set(MIN_KEEP_MINUTES_KEY, 5.into()));
         world.ok(delete("app"));
 
@@ -1136,7 +1147,7 @@ fn genesis_is_held_to_the_schemas_it_carries<S: Storage>(new: fn() -> S) {
         }))
     ));
 
-    // A schema may wait for a namespace genesis does not carry.
+    // A schema can exist for a namespace that genesis does not contain.
     let mut world = open(vec![(SCHEMA_KEY, map([("app", app_schema())]))]).unwrap();
     assert_eq!(
         world.violation(set("app", "flat".into())),
@@ -1174,7 +1185,7 @@ fn an_adopted_checkpoint_is_held_to_its_schemas<S: Storage>(new: fn() -> S) {
 }
 
 /// Three envelopes that govern `app`, chained from `root`, and a fourth
-/// that breaks the schema they leave in force.
+/// envelope that breaks the schema that the three envelopes set.
 fn governing_run(root: EnvelopeDigest) -> (Vec<Envelope>, Envelope) {
     let writes = [
         set("app", app()),
@@ -1211,8 +1222,8 @@ fn replay_enforces_schemas_along_the_way<S: Storage>(new: fn() -> S) {
     ));
 }
 
-/// A rewritten chain opens from a checkpoint of the old one's state, and
-/// the schemas are part of that state.
+/// A rewritten chain opens from a checkpoint of the state of the old chain,
+/// and the schemas are part of that state.
 fn a_checkpoint_carries_its_schemas<S: Storage>(new: fn() -> S) {
     let mut world = World::governed(new());
     let rewritten = Envelope::new(Msg::Init(InitMsg {
@@ -1227,8 +1238,8 @@ fn a_checkpoint_carries_its_schemas<S: Storage>(new: fn() -> S) {
     world.ok(set_at("app", "replicas", Value::Int(4)));
 }
 
-/// A chain on `store` holding [`governing_run`] above an empty genesis,
-/// with the envelope that would break it.
+/// A chain on `store` that contains [`governing_run`] above an empty
+/// genesis, and the envelope that would break it.
 fn governed_chain<S: Storage>(store: &mut S) -> (Chain, Vec<EnvelopeDigest>, Envelope) {
     let mut chain = Chain::init(store, init([])).unwrap();
     let (run, breaking) = governing_run(chain.root());
@@ -1256,10 +1267,10 @@ fn the_chain_refuses_a_violating_envelope_at_the_door<S: Storage>(new: fn() -> S
     assert_eq!(chain.head(), head, "head must not move");
 }
 
-/// A schema and a write that would break it, as siblings: each is valid
-/// where it stands, so both are stored — and whichever wins the fork, the
-/// canonical state conforms to whatever schema it holds, on every node,
-/// in whatever order the two arrived.
+/// A schema and a write that would break it, as siblings. Each is valid at
+/// its parent, so both are stored. Whichever sibling wins the fork, the
+/// canonical state conforms to its schema. This is true on every node, in
+/// every arrival order.
 fn a_fork_never_leaves_canonical_state_breaking_its_schema<S: Storage>(new: fn() -> S) {
     let genesis = || init([("app", app())]);
     let root = genesis().digest().unwrap();
@@ -1288,7 +1299,8 @@ fn a_fork_never_leaves_canonical_state_breaking_its_schema<S: Storage>(new: fn()
                 assert_eq!(value, Value::from("flat"));
             }
 
-            // Canonical or not, the schema's branch refuses what breaks it.
+            // Canonical or not, the branch with the schema refuses a write
+            // that breaks it.
             let err = chain.insert(&mut store, under_schema.clone()).unwrap_err();
             assert!(is_violation(&err, "app"), "{err:?}");
             chain.head()
@@ -1313,9 +1325,10 @@ fn a_batch_stops_at_the_envelope_that_breaks_a_schema<S: Storage>(new: fn() -> S
     assert_eq!(store.envelope(after.digest().unwrap()).unwrap(), None);
 }
 
-/// `insert` stores only what applies, but the walk stays defensive: a
-/// violating envelope that reached the log some other way — a node that
-/// ran without schemas — is dropped when it wins its fork, never adopted.
+/// `insert` stores only envelopes that apply, but the walk still checks. A
+/// violating envelope can get into the log by another route, for example
+/// from a node that ran without schemas. If it wins its fork, the walk
+/// removes it and never adopts it.
 fn the_walk_drops_a_stored_envelope_that_breaks_a_schema<S: Storage>(new: fn() -> S) {
     let mut store = new();
     let (mut chain, _, breaking) = governed_chain(&mut store);
@@ -1323,8 +1336,8 @@ fn the_walk_drops_a_stored_envelope_that_breaks_a_schema<S: Storage>(new: fn() -
     let bad = breaking.digest().unwrap();
     store.put_envelope(bad, breaking).unwrap();
 
-    // Grind until the valid sibling loses the digest race, so the walk
-    // must adjudicate the violation before reaching it.
+    // Try values until the valid sibling loses the digest tiebreak. Then the
+    // walk must judge the violation before it gets to the valid sibling.
     let good = (1..)
         .map(|n| Envelope::new(set("other", Value::Int(n))(head)))
         .find(|envelope| envelope.digest().unwrap() < bad)
@@ -1342,8 +1355,9 @@ fn the_walk_drops_a_stored_envelope_that_breaks_a_schema<S: Storage>(new: fn() -
     assert_eq!(chain.head(), good.digest().unwrap());
 }
 
-/// The envelope that set a schema can be pruned; the schema is state, and
-/// stands in the cut's version like everything else below it.
+/// The envelope that set a schema can be pruned. The schema is state, and
+/// the version of the cut contains it, as it contains all state from
+/// below the cut.
 fn a_schema_survives_compaction<S: Storage>(new: fn() -> S) {
     let mut store = new();
     let (mut chain, digests, breaking) = governed_chain(&mut store);
@@ -1379,7 +1393,7 @@ fn a_joiner_adopting_a_cut_inherits_its_schemas<S: Storage>(new: fn() -> S) {
     let err = joined.insert(&mut fresh, breaking).unwrap_err();
     assert!(is_violation(&err, "app"), "{err:?}");
 
-    // A sponsor cannot hand over state its own schemas refuse.
+    // A sponsor cannot send state that its own schemas refuse.
     let tampered = FullCheckpoint {
         namespaces: state
             .namespaces
@@ -1397,7 +1411,7 @@ fn a_joiner_adopting_a_cut_inherits_its_schemas<S: Storage>(new: fn() -> S) {
     assert!(is_violation(&err, "app"), "{err:?}");
 }
 
-/// A read of namespace state the ledger asked a store for.
+/// A read of namespace state that the ledger requested from a store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
     /// A whole namespace, materialized.
@@ -1406,12 +1420,13 @@ enum Asked {
     Everything,
     /// The value under a path, materialized.
     Value(String, Vec<Subkey>),
-    /// The shape or size of what a path addresses; nothing below it.
+    /// The shape or size of the value that a path addresses. Nothing below
+    /// it is read.
     Shape(String, Vec<Subkey>),
 }
 
-/// A store that notes what the ledger reads of namespace state, to hold
-/// the ledger to reading no more than a write touches.
+/// A store that records the namespace state that the ledger reads. The
+/// tests use it to check that the ledger reads no more than a write touches.
 struct Spy<S> {
     inner: S,
     asked: RefCell<Vec<Asked>>,
@@ -1526,8 +1541,8 @@ impl<S: Storage> Storage for Spy<S> {
 }
 
 impl<S: Storage> World<Spy<S>> {
-    /// Applies `write` — admitted or refused, the reads are the same
-    /// question — and yields what it had the store materialize.
+    /// Applies `write`, and returns the values that the store materialized.
+    /// The question about reads is the same if the write is admitted or refused.
     fn materialized_by(&mut self, write: Write) -> (bool, Vec<Asked>) {
         self.store.asked.borrow_mut().clear();
         let admitted = self.try_apply(&write).is_ok();
@@ -1536,8 +1551,8 @@ impl<S: Storage> World<Spy<S>> {
             admitted,
             asked
                 .into_iter()
-                // Shapes materialize nothing, and the signature thresholds
-                // every envelope answers to are no part of this question.
+                // Shapes materialize nothing. The signature thresholds that
+                // apply to every envelope are not part of this check.
                 .filter(|asked| match asked {
                     Asked::Shape(..) => false,
                     Asked::Namespace(k) => !k.starts_with("_lotus_min_envelope_"),
@@ -1552,10 +1567,11 @@ fn value_read(k: &str, at: &str) -> Asked {
     Asked::Value(k.to_string(), path(at).as_ref().to_vec())
 }
 
-/// A governed namespace may be far larger than any one write to it, so a
-/// write under a path is judged by that path: the namespace is never
-/// materialized, and the only values read are the schema's own entry and
-/// — for an amend whose outcome depends on it — the thing amended.
+/// A governed namespace can be much larger than any one write to it. Thus
+/// a write under a path is checked by that path, and the namespace is never
+/// materialized. The only values read are:
+///  - the entry of the schema.
+///  - the amended value, for an amend whose result depends on it.
 fn a_nested_write_never_materializes_its_namespace<S: Storage>(new: fn() -> S) {
     let mut world = World::governed(Spy::new(new()));
     let schema_read = value_read(SCHEMA_KEY, "app");
@@ -1565,7 +1581,7 @@ fn a_nested_write_never_materializes_its_namespace<S: Storage>(new: fn() -> S) {
             .collect()
     };
 
-    // Sets and clears, admitted and refused: nothing standing is read.
+    // Sets and clears, admitted and refused: no stored value is read.
     for (write, admitted) in [
         (set_at("app", "replicas", Value::Int(4)), true),
         (set_at("app", "replicas", Value::Int(9)), false),
@@ -1585,7 +1601,7 @@ fn a_nested_write_never_materializes_its_namespace<S: Storage>(new: fn() -> S) {
         assert_eq!(world.materialized_by(write), (admitted, just(&[])));
     }
 
-    // An append reads nothing either: its entry is in the envelope.
+    // An append also reads nothing: its entry is in the envelope.
     for (write, admitted) in [
         (append("app", "tags", "c"), true),
         (append("app", "tags", 7), false),
@@ -1594,8 +1610,8 @@ fn a_nested_write_never_materializes_its_namespace<S: Storage>(new: fn() -> S) {
         assert_eq!(world.materialized_by(write), (admitted, just(&[])));
     }
 
-    // An increment reads the integer it adds to — once to add, once to
-    // judge the sum.
+    // An increment reads the integer that it adds to: one time to add, and
+    // one time to check the sum.
     let replicas = value_read("app", "replicas");
     assert_eq!(
         world.materialized_by(add("app", "replicas", 1)),
@@ -1609,9 +1625,9 @@ fn a_nested_write_never_materializes_its_namespace<S: Storage>(new: fn() -> S) {
         (false, vec![replicas.clone(), schema_read.clone(), replicas])
     );
 
-    // A delete-matching reads the container it removes from only where
-    // the schema sets a floor under it: `tags` has a minimum length,
-    // `limits` has none.
+    // A delete-matching reads the container that it removes from only if
+    // the schema sets a minimum length for it. `tags` has a minimum length,
+    // and `limits` has none.
     assert_eq!(
         world.materialized_by(remove("app", Some("tags"), "c")),
         (true, just(&[value_read("app", "tags")]))
@@ -1622,7 +1638,7 @@ fn a_nested_write_never_materializes_its_namespace<S: Storage>(new: fn() -> S) {
     );
 }
 
-/// A whole set carries its value: there is nothing standing to read.
+/// A whole set contains its value, so no stored value is read.
 fn a_whole_write_reads_nothing_of_what_it_replaces<S: Storage>(new: fn() -> S) {
     let mut world = World::governed(Spy::new(new()));
     let schema_read = value_read(SCHEMA_KEY, "app");
@@ -1635,7 +1651,7 @@ fn a_whole_write_reads_nothing_of_what_it_replaces<S: Storage>(new: fn() -> S) {
         world.materialized_by(set("app", "flat".into())),
         (false, vec![schema_read])
     );
-    // And a namespace with no schema is not read at all.
+    // A namespace with no schema is not read.
     world.ok(set("other", map([("n", 1.into())])));
     assert_eq!(
         world.materialized_by(set_at("other", "m", Value::Int(2))),
@@ -1643,8 +1659,9 @@ fn a_whole_write_reads_nothing_of_what_it_replaces<S: Storage>(new: fn() -> S) {
     );
 }
 
-/// A change to the schema set must judge whole namespaces — there is no
-/// path to judge them by — but only the ones whose entries it changes.
+/// A change to the schema set must check whole namespaces, because there
+/// is no path to check them by. It checks only the namespaces whose entries
+/// it changes.
 fn a_schema_change_reads_only_the_namespaces_it_changes<S: Storage>(new: fn() -> S) {
     let mut world = World::governed(Spy::new(new()));
     world.ok(set("big", "left alone".into()));
@@ -1664,7 +1681,7 @@ fn a_schema_change_reads_only_the_namespaces_it_changes<S: Storage>(new: fn() ->
     assert!(!asked.contains(&Asked::Everything));
 }
 
-// The macro names every case; these keep the backends it runs them on
-// from drifting out of the imports unnoticed.
+// The macro names every case. These lines make sure that the backends the
+// macro runs the cases on stay in the imports.
 const _: fn() -> MemStorage = MemStorage::default;
 const _: fn() -> Result<SqliteStorage, storage::sqlite::Error> = SqliteStorage::open_in_memory;

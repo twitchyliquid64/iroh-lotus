@@ -1,8 +1,9 @@
-//! The `lotusfs` command: its arguments, and what each subcommand does.
+//! The `lotusfs` command: its arguments, and the actions of each subcommand.
 //!
-//! Here rather than in the binary so a test can run the command as a user
-//! would, in its own process: [`execute`] is everything `main` does but
-//! read the arguments, set up logging and listen for signals.
+//! This code is in the library and not in the binary, so a test can run the
+//! command as a user does, in the test process. [`execute`] does all that
+//! `main` does, except to read the arguments, set up logging and listen for
+//! signals.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -39,11 +40,10 @@ use crate::report::{
     Pushed, Removed, Report, Step, TicketFor,
 };
 
-/// The directory under the user's state directory the client keeps its key
-/// in by default.
+/// The default directory for the client key, in the state directory of the user.
 const STATE_DIR_NAME: &str = "iroh-lotus-fs";
 
-/// The file the client's endpoint key is kept in, under its state directory.
+/// The file that contains the endpoint key of the client, in its state directory.
 const SECRET_FILENAME: &str = "client-secret";
 
 #[derive(Debug, Parser)]
@@ -53,32 +53,32 @@ pub struct Cli {
     #[command(subcommand)]
     command: Command,
 
-    /// Where the client keeps its endpoint key (default: iroh-lotus-fs
-    /// under the user's state directory, or their local data directory
-    /// where the platform has none)
+    /// The directory for the endpoint key of the client (default:
+    /// iroh-lotus-fs in the state directory of the user, or in the local data
+    /// directory if the platform has no state directory)
     #[arg(long, env = "LOTUS_FS_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
 
-    /// Which relays the iroh endpoint uses: `none` (direct connections
-    /// only), `n0` (the n0 public relay network), or the http(s) URL of a
-    /// relay server of your own
+    /// The relays that the iroh endpoint uses: `none` (direct connections
+    /// only), `n0` (the n0 public relay network), or the http(s) URL of your
+    /// own relay server
     #[arg(long, env = "LOTUS_FS_RELAY", default_value_t = Relay::N0, global = true)]
     relay: Relay,
 
-    /// The lotus daemon's state directory, where its control socket is,
-    /// for a volume given by name (default: $XDG_STATE_DIR/iroh-lotus, or
-    /// /var/lib/lotus when only that exists)
+    /// The state directory of the lotus daemon, which contains its control
+    /// socket. Used for a volume given by name (default:
+    /// $XDG_STATE_DIR/iroh-lotus, or /var/lib/lotus if only that exists)
     #[arg(long, env = "LOTUS_STATE_DIR", global = true)]
     lotus_state_dir: Option<PathBuf>,
 
-    /// Print what the command reports as one line of JSON, and a failure
+    /// Print the report of the command as one line of JSON, and a failure
     /// as a JSON object on standard error
     #[arg(long, global = true)]
     json: bool,
 }
 
 impl Cli {
-    /// How the command prints what it reports.
+    /// The format in which the command prints its reports.
     pub fn format(&self) -> Format {
         match self.json {
             true => Format::Json,
@@ -89,7 +89,7 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Prints this client's endpoint id, creating its key if need be
+    /// Prints the endpoint id of this client. Creates its key if necessary
     #[command(
         long_about = "Prints this client's endpoint id, creating its key if need be.\n\n\
         The id is all a filer knows a client by: an operator lists it under \
@@ -97,7 +97,7 @@ enum Command {
         have."
     )]
     Id,
-    /// Allows this client on a volume, in the ledger of the lotusd beside it
+    /// Gives this client access to a volume, in the ledger of the local lotusd
     #[command(
         long_about = "Allows this client on a volume, in the ledger of the lotusd beside it.\n\n\
         Lists this client's endpoint id under the volume's `allowed_clients`, \
@@ -106,7 +106,7 @@ enum Command {
         the ledger reaches its node, which may take a moment."
     )]
     Enroll(EnrollArgs),
-    /// Prints a ticket for a volume, for a client with no lotusd beside it
+    /// Prints a ticket for a volume, for a client that has no local lotusd
     #[command(
         long_about = "Prints a ticket for a volume, for a client with no lotusd beside it.\n\n\
         Read from the ledger of the lotusd beside this one. A client given the \
@@ -119,7 +119,7 @@ enum Command {
     Op(Op),
 }
 
-/// The commands that reach a volume, and so its filer.
+/// The commands that connect to a volume, and thus to its filer.
 #[derive(Debug, Subcommand)]
 enum Op {
     /// Mounts a volume at a directory, in the foreground
@@ -185,13 +185,13 @@ enum Op {
 
 #[derive(Debug, Args)]
 struct EnrollArgs {
-    /// The volume to be allowed on
+    /// The volume to give this client access to
     volume: VolumeName,
-    /// What this client may do: ro to read, rw to read and write
+    /// The access of this client: ro to read, rw to read and write
     #[arg(long, value_parser = filer_ledger::parse_mode, default_value = "ro")]
     mode: Mode,
-    /// The name to list this client under (default: this machine's
-    /// hostname)
+    /// The name under which to list this client (default: the hostname of
+    /// this machine)
     #[arg(long)]
     name: Option<ClientName>,
 }
@@ -204,17 +204,17 @@ struct TicketArgs {
 
 #[derive(Debug, Args)]
 struct MountArgs {
-    /// The volume: its name, for the filer the local lotusd's ledger
-    /// lists, or a ticket from `lotusfs ticket`
+    /// The volume: its name, to find the filer in the ledger of the local
+    /// lotusd, or a ticket from `lotusfs ticket`
     volume: Volume,
-    /// The directory to mount it at
+    /// The directory at which to mount the volume
     mountpoint: PathBuf,
 }
 
 #[derive(Debug, Args)]
 struct PathArgs {
-    /// The volume: its name, for the filer the local lotusd's ledger
-    /// lists, or a ticket from `lotusfs ticket`
+    /// The volume: its name, to find the filer in the ledger of the local
+    /// lotusd, or a ticket from `lotusfs ticket`
     volume: Volume,
     /// The path inside the volume
     #[arg(default_value = "/")]
@@ -223,14 +223,14 @@ struct PathArgs {
 
 #[derive(Debug, Args)]
 struct PutArgs {
-    /// The volume: its name, for the filer the local lotusd's ledger
-    /// lists, or a ticket from `lotusfs ticket`
+    /// The volume: its name, to find the filer in the ledger of the local
+    /// lotusd, or a ticket from `lotusfs ticket`
     volume: Volume,
     /// The path inside the volume to write to
     path: String,
-    /// The local files to copy; standard input when there are none, or
-    /// the one is `-`. With --from, the one local directory the listed
-    /// paths are relative to
+    /// The local files to copy. If there are none, or the only one is `-`,
+    /// copies standard input. With --from, the one local directory that the
+    /// listed paths are relative to
     files: Vec<PathBuf>,
     /// Copy the local files listed in LIST (`-` for standard input) into
     /// the directory PATH
@@ -239,35 +239,36 @@ struct PutArgs {
     /// The list separates its paths with NUL, as `find -print0` writes them
     #[arg(short = '0', long, requires = "from")]
     null: bool,
-    /// How many local files are hashed, and written, at once
+    /// The number of local files to hash and write at the same time
     #[arg(short, long, default_value = "32")]
     jobs: NonZeroUsize,
 }
 
 #[derive(Debug, Args)]
 struct MkdirArgs {
-    /// The volume: its name, for the filer the local lotusd's ledger
-    /// lists, or a ticket from `lotusfs ticket`
+    /// The volume: its name, to find the filer in the ledger of the local
+    /// lotusd, or a ticket from `lotusfs ticket`
     volume: Volume,
     /// The path inside the volume of the directory to make
     path: String,
-    /// Make missing parent directories too, and accept one already there
+    /// Also make missing parent directories, and accept a directory that
+    /// exists
     #[arg(short, long)]
     parents: bool,
 }
 
 #[derive(Debug, Args)]
 struct ChmodArgs {
-    /// The volume: its name, for the filer the local lotusd's ledger
-    /// lists, or a ticket from `lotusfs ticket`
+    /// The volume: its name, to find the filer in the ledger of the local
+    /// lotusd, or a ticket from `lotusfs ticket`
     volume: Volume,
-    /// The permissions to give it, in octal: 644, 0755
+    /// The permissions to set, in octal, for example 644 or 0755
     mode: Perms,
     /// The path inside the volume
     path: String,
 }
 
-/// Where `put` reads what it writes.
+/// The source from which `put` reads the data that it writes.
 #[derive(Debug, Clone)]
 pub enum Origin {
     Stdin,
@@ -292,7 +293,7 @@ impl fmt::Display for Origin {
     }
 }
 
-/// Why the command failed.
+/// The reason that the command failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("no state directory found; pass --state-dir to set one")]
@@ -360,7 +361,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// What the filer answered, where it refused the operation.
+    /// The error that the filer sent if it refused the operation.
     pub fn errno(&self) -> Option<Errno> {
         match self {
             Error::Filer(e) => e.errno(),
@@ -370,7 +371,7 @@ impl Error {
         }
     }
 
-    /// The failure, as one of putting `path` in a batch.
+    /// Returns the failure as a failure to put `path` in a batch.
     fn at(self, path: String) -> Self {
         Error::Listed {
             path,
@@ -378,8 +379,8 @@ impl Error {
         }
     }
 
-    /// Writes the failure to `out` as `format` says: in text, the error and
-    /// each cause on a line of its own.
+    /// Writes the failure to `out` in `format`. The text format writes the
+    /// error and each cause on a separate line.
     pub fn report(&self, format: Format, out: &mut impl Write) -> io::Result<()> {
         match format {
             Format::Text => {
@@ -392,7 +393,7 @@ impl Error {
     }
 }
 
-/// The key in `cli`'s state directory, created there on first use.
+/// The key in the state directory of `cli`. It is created there on first use.
 async fn secret_key(cli: &Cli) -> Result<SecretKey, Error> {
     let state_dir = cli
         .state_dir
@@ -403,8 +404,8 @@ async fn secret_key(cli: &Cli) -> Result<SecretKey, Error> {
     Ok(key::load_or_create(&state_dir.join(SECRET_FILENAME)).await?)
 }
 
-/// The endpoint the command dials from, identified by the key in `cli`'s
-/// state directory — created there on first use.
+/// The endpoint from which the command dials. The key in the state directory
+/// of `cli` identifies it. The key is created there on first use.
 pub async fn endpoint(cli: &Cli) -> Result<Endpoint, Error> {
     bind(&cli.relay, secret_key(cli).await?).await
 }
@@ -419,17 +420,17 @@ async fn bind(relay: &Relay, secret: SecretKey) -> Result<Endpoint, Error> {
         .map_err(Error::Bind)
 }
 
-/// Carries out the command `cli` asks for, reading what it reads from
-/// standard input from `stdin` and printing what it prints to `out`. A
-/// mount stays until `shutdown` resolves.
+/// Runs the command in `cli`. It reads standard input from `stdin` and
+/// prints to `out`. A mount stays until `shutdown` resolves.
 pub async fn execute(
     cli: Cli,
     stdin: impl AsyncRead + Unpin,
     out: &mut impl Write,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
-    // Only an op binds an endpoint: one bound under the key of a client
-    // already running takes its traffic.
+    // Only an op binds an endpoint. If this command binds an endpoint with
+    // the key of a running client, the new endpoint takes the traffic of
+    // that client.
     let secret = secret_key(&cli).await?;
     let format = cli.format();
     let lotus_state_dir = cli.lotus_state_dir;
@@ -527,7 +528,7 @@ pub async fn execute(
     done
 }
 
-/// Prints `report` to `out` as `format` says.
+/// Prints `report` to `out` in `format`.
 fn show(out: &mut impl Write, format: Format, report: &impl Report) -> Result<(), Error> {
     report::emit(out, format, report).map_err(Error::Output)
 }
@@ -548,7 +549,7 @@ async fn enroll(
     })
 }
 
-/// `path` spelled from the volume's root: `/`, then its segments.
+/// Returns `path` from the root of the volume: `/`, then its segments.
 fn absolute(path: &str) -> String {
     let segments: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
     format!("/{}", segments.join("/"))
@@ -601,7 +602,7 @@ async fn cat(
     }
 }
 
-/// Copies the file `node` to `out`, to its end.
+/// Copies the file `node` to `out`, until the end of the file.
 async fn copy_out(session: &Session, node: NodeId, out: &mut impl Write) -> Result<(), Error> {
     let mut offset = 0;
     loop {
@@ -620,21 +621,21 @@ async fn copy_out(session: &Session, node: NodeId, out: &mut impl Write) -> Resu
     }
 }
 
-/// The file to write to: an entry of a directory, or a directory to take
-/// a local file under its own name.
+/// The file to write to. It is an entry of a directory, or a directory into
+/// which a local file goes under its own name.
 enum Target {
     Entry { parent: Attr, name: Name },
     Dir,
 }
 
-/// `path` as the directory it is in and its last segment, which is empty
-/// for the root.
+/// Splits `path` into its directory and its last segment. The last segment
+/// is empty for the root.
 fn split_last(path: &str) -> (&str, &str) {
     let trimmed = path.trim_end_matches('/');
     trimmed.rsplit_once('/').unwrap_or(("", trimmed))
 }
 
-/// Resolves `path` to where `put` writes.
+/// Resolves `path` to the location where `put` writes.
 async fn target(session: &Session, path: &str) -> Result<Target, Error> {
     let (parent, last) = split_last(path);
     let parent = session.walk(parent).await?;
@@ -674,9 +675,9 @@ async fn put_stdin(
     })
 }
 
-/// Writes `input`, read from `origin`, to `name` in `parent`: created with
-/// `mode` where missing, truncated where not. Gives the file as it was
-/// left.
+/// Writes `input`, read from `origin`, to `name` in `parent`. If the file
+/// does not exist, it is created with `mode`. If it exists, it is truncated.
+/// Returns the attributes of the file after the write.
 async fn write_file(
     session: &Session,
     parent: NodeId,
@@ -714,15 +715,15 @@ async fn write_file(
     Ok(session.attr(Request::GetAttr(GetAttr { node })).await?)
 }
 
-/// Where `put --from` reads its list, and what it lists.
+/// The source of the list for `put --from`, and the format of its entries.
 struct Listed {
     origin: Origin,
     separator: u8,
-    /// The local directory the listed paths are relative to.
+    /// The local directory that the listed paths are relative to.
     base: PathBuf,
 }
 
-/// A path inside the volume, as the names leading to it from the root.
+/// A path inside the volume, as the names from the root to it.
 type Segments = Vec<Name>;
 
 fn spelled(segments: &[Name]) -> String {
@@ -735,26 +736,26 @@ fn spelled(segments: &[Name]) -> String {
     )
 }
 
-/// One local file `put` writes, and where.
+/// One local file that `put` writes, and its destination.
 struct Upload {
     local: PathBuf,
     to: Segments,
     mode: u32,
 }
 
-/// What `put` makes of the local files it is given: the directories to
-/// have, and the files to write into them.
+/// The plan that `put` makes from its local files: the directories that
+/// must exist, and the files to write into them.
 struct Plan {
-    /// Every directory a file goes into, and every one listed, with the
-    /// ones leading to it; a parent sorts before what it holds. The root's
-    /// excluded: it is always there.
+    /// Each directory that a file goes into, and each listed directory, with
+    /// all their parent directories. A parent sorts before its contents. The
+    /// root is not included, because it always exists.
     dirs: BTreeSet<Segments>,
-    /// By destination, so a file listed twice is written once.
+    /// Keyed by destination, so a file that is listed two times is written once.
     files: BTreeMap<Segments, Upload>,
 }
 
 impl Plan {
-    /// A plan putting files into the directory `dir`.
+    /// A plan that puts files into the directory `dir`.
     fn new(dir: &[Name]) -> Self {
         Self {
             dirs: leading(dir)
@@ -764,8 +765,8 @@ impl Plan {
         }
     }
 
-    /// Plans the local file `local`, whose metadata is `meta`, to be put
-    /// at `to`.
+    /// Adds the local file `local`, with the metadata `meta`, to the plan, to
+    /// put at `to`.
     fn file(&mut self, local: PathBuf, to: Segments, meta: &std::fs::Metadata) {
         self.dirs.extend(leading(&to));
         let mode = meta.permissions().mode() & 0o7777;
@@ -773,7 +774,7 @@ impl Plan {
     }
 }
 
-/// `path`, a path inside the volume, as the names it is made of.
+/// Splits `path`, a path inside the volume, into its names.
 fn segments(path: &str) -> Result<Segments, Error> {
     path.split('/')
         .filter(|segment| !segment.is_empty())
@@ -783,7 +784,7 @@ fn segments(path: &str) -> Result<Segments, Error> {
 }
 
 /// Reads the list and checks each path in it against the local
-/// filesystem, touching nothing on the volume.
+/// filesystem. It does not change the volume.
 async fn plan_listed(
     listed: &Listed,
     dest: &str,
@@ -832,10 +833,13 @@ async fn plan_listed(
     Ok(plan)
 }
 
-/// Checks each of `files` against the local filesystem, then says where
-/// it goes: into the directory `path` under its own name, or for a file
-/// given alone where `path` is no directory, at `path`. Asks the volume
-/// only which `path` is.
+/// Checks each of `files` against the local filesystem, then sets the
+/// destination of each file:
+///  - If there is one file and `path` is not a directory, the file goes to
+///    `path`.
+///  - Otherwise, each file goes into the directory `path` under its own name.
+///
+/// The only query to the volume is the type of `path`.
 async fn plan_files(session: &Session, path: &str, files: &[PathBuf]) -> Result<Plan, Error> {
     let mut found = Vec::new();
     for file in files {
@@ -881,12 +885,12 @@ async fn plan_files(session: &Session, path: &str, files: &[PathBuf]) -> Result<
     Ok(plan)
 }
 
-/// The directories leading to `segments`, the root's excluded.
+/// The parent directories of `segments`, without the root.
 fn leading(segments: &[Name]) -> impl Iterator<Item = Segments> + '_ {
     (1..segments.len()).map(|len| segments[..len].to_vec())
 }
 
-/// A listed path as the names it is made of, `.` dropped.
+/// Splits a listed path into its names, without `.`.
 fn relative(entry: &Path) -> Result<Segments, Error> {
     let unlistable = || Error::Unlistable(entry.to_owned());
     entry
@@ -902,12 +906,15 @@ fn relative(entry: &Path) -> Result<Segments, Error> {
         .collect()
 }
 
-/// How many batches of offers are out at once.
+/// The maximum number of batches of offers that are sent and not yet answered.
 const OFFERS_IN_FLIGHT: usize = 4;
 
-/// Carries out `plan`: makes the directories it needs, then offers its
-/// files to the filer by digest and writes those it does not hold,
-/// printing each step as it is done.
+/// Does `plan`:
+///  1. Makes the directories that the plan needs.
+///  2. Offers the files to the filer by digest.
+///  3. Writes the files that the filer does not have.
+///
+/// It prints each step when the step is done.
 async fn push(
     session: Session,
     Plan { dirs, files }: Plan,
@@ -915,8 +922,8 @@ async fn push(
     format: Format,
     out: &mut impl Write,
 ) -> Result<(), Error> {
-    // Before anything is made, so a filer that cannot take offers is
-    // left as it was.
+    // Check before any change, so a filer that does not support offers is not
+    // changed.
     session.require(1).await?;
     let nodes = make_dirs(&session, dirs, jobs, format, out).await?;
 
@@ -931,8 +938,8 @@ async fn push(
         .try_flatten()
         .map_ok(|(hashed, verdict)| settle(session, nodes, hashed, verdict))
         .try_buffer_unordered(jobs.get());
-    // The first failure ends the rest, those under way included: a put
-    // cut off leaves what was there.
+    // The first failure stops all other steps, also the steps in progress.
+    // A put that is stopped leaves the old file as it was.
     let mut steps = pin!(steps);
     while let Some(step) = steps.try_next().await? {
         show(out, format, &Step::File(step))?;
@@ -940,8 +947,9 @@ async fn push(
     Ok(())
 }
 
-/// Makes every directory in `dirs` that is missing, a level at a time and
-/// `jobs` at once within one, and gives each one's node.
+/// Makes each missing directory in `dirs`, one level at a time, with `jobs`
+/// directories at the same time in each level. Returns the node of each
+/// directory.
 async fn make_dirs(
     session: &Session,
     dirs: BTreeSet<Segments>,
@@ -985,7 +993,7 @@ async fn make_dirs(
     Ok(nodes)
 }
 
-/// A file of the list, read and hashed.
+/// A file of the list, after it was read and hashed.
 struct Hashed {
     upload: Upload,
     size: u64,
@@ -993,7 +1001,7 @@ struct Hashed {
     digest: Digest,
 }
 
-/// Reads the file `upload` names through, for its digest.
+/// Reads all of the file that `upload` names, to get its digest.
 async fn hash(upload: Upload) -> Result<Hashed, Error> {
     let local = upload.local.clone();
     let read_err = |source| Error::Input {
@@ -1023,8 +1031,8 @@ async fn hash(upload: Upload) -> Result<Hashed, Error> {
     })
 }
 
-/// Offers a batch of hashed files, pairing each with what the filer
-/// holds where it goes.
+/// Offers a batch of hashed files. Pairs each file with the verdict of the
+/// filer about the file at its destination.
 async fn offer(
     session: &Session,
     nodes: &BTreeMap<Segments, NodeId>,
@@ -1047,14 +1055,14 @@ async fn offer(
     Ok(batch.into_iter().zip(verdicts).collect())
 }
 
-/// The directory a file of the list goes in, and its name there.
+/// The directory into which a file of the list goes, and its name there.
 fn destination(nodes: &BTreeMap<Segments, NodeId>, upload: &Upload) -> (NodeId, Name) {
     let (name, leading) = upload.to.split_last().expect("a file is never the root");
     (nodes[leading], name.clone())
 }
 
-/// Leaves the file `hashed` is on the volume as it is locally, as little
-/// as `verdict` says it takes.
+/// Makes the file of `hashed` on the volume the same as the local file. It
+/// does only the work that `verdict` makes necessary.
 async fn settle(
     session: &Session,
     nodes: &BTreeMap<Segments, NodeId>,
@@ -1112,8 +1120,8 @@ async fn settle(
     })
 }
 
-/// The permissions a directory `mkdir` makes is given, as `mkdir` gives
-/// one under the usual umask.
+/// The permissions of a directory that `mkdir` makes. These are the
+/// permissions that `mkdir` gives with the usual umask.
 const DIR_MODE: u32 = 0o755;
 
 async fn mkdir(session: Session, path: &str, parents: bool) -> Result<Made, Error> {
@@ -1129,7 +1137,7 @@ async fn mkdir(session: Session, path: &str, parents: bool) -> Result<Made, Erro
     };
     let root = session.walk("").await?;
     let Some((last, leading)) = names.split_last() else {
-        // The root is always there.
+        // The root always exists.
         return match parents {
             true => Ok(made((root, false))),
             false => Err(filer_client::Error::Op(Errno::Exists).into()),
@@ -1168,13 +1176,13 @@ async fn lookup(session: &Session, parent: NodeId, name: &Name) -> Result<Attr, 
         .map_err(Error::Filer)
 }
 
-/// The directory `name` in `parent`, made if it is missing, and whether
-/// this made it.
+/// Returns the directory `name` in `parent`, and whether this call made it.
+/// Makes the directory if it is missing.
 async fn ensure_dir(session: &Session, parent: NodeId, name: &Name) -> Result<(Attr, bool), Error> {
     let (found, created) = match lookup(session, parent, name).await {
         Err(Error::Filer(e)) if e.errno() == Some(Errno::NotFound) => {
             match session.attr(make_dir(parent, name.clone())).await {
-                // Made by someone else since the lookup.
+                // Another client made the directory after the lookup.
                 Err(e) if e.errno() == Some(Errno::Exists) => {
                     (lookup(session, parent, name).await?, false)
                 }
@@ -1189,8 +1197,8 @@ async fn ensure_dir(session: &Session, parent: NodeId, name: &Name) -> Result<(A
     }
 }
 
-/// `path`'s last segment as a name, and the directory it is in; `None`
-/// for the root.
+/// Returns the last segment of `path` as a name, and the directory that
+/// contains it. Returns `None` for the root.
 async fn entry(session: &Session, path: &str) -> Result<Option<(Attr, Name)>, Error> {
     let (parent, last) = split_last(path);
     if last.is_empty() {
@@ -1258,7 +1266,7 @@ async fn mount(
     out: &mut impl Write,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
-    // Dialled before mounting, so a volume that leads nowhere, or a filer
+    // Dial before the mount. Then a volume that cannot be found, or a filer
     // that does not permit this client, fails here and not on first use.
     let mode = session.connect().await?;
     let volume = session.volume().clone();

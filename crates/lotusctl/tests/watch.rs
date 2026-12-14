@@ -1,5 +1,5 @@
-//! `lotusctl watch`, driven end to end: the real CLI binary, over a real
-//! control socket, against a real daemon advancing a real chain.
+//! End-to-end tests of `lotusctl watch`. They run the real CLI binary over a
+//! real control socket, against a real daemon that advances a real chain.
 
 use std::{process::Stdio, time::Duration};
 
@@ -18,14 +18,14 @@ use wire::{
     subkey::SubkeyPath,
 };
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The time limit for a step, after which the step is hung. The limit is
+/// large because it only bounds a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(20);
 
-/// Starts a daemon in `dir`, on the socket `lotusctl --state-dir dir` looks
-/// for. Its keys come back too: the cluster takes no envelope this node
-/// has not signed. The join handle is returned so the mainloop outlives
-/// the test.
+/// Starts a daemon in `dir`, on the socket that `lotusctl --state-dir dir`
+/// uses. It also returns the keys, because the cluster accepts only envelopes
+/// that this node signed. It returns the join handle so that the mainloop runs
+/// until the test ends.
 async fn serve(dir: &TempDir) -> (EnvelopeDigest, NodeKeys, ServerHandle, JoinHandle<()>) {
     let core = Core::create_in_state_dir(dir.path().to_path_buf(), IfInitialized::Fail)
         .await
@@ -40,7 +40,7 @@ async fn serve(dir: &TempDir) -> (EnvelopeDigest, NodeKeys, ServerHandle, JoinHa
 }
 
 /// Runs `lotusctl --state-dir dir --format json watch <args>`, with its
-/// output piped back.
+/// output piped to the test.
 fn watch(dir: &TempDir, args: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_lotusctl"))
         .arg("--state-dir")
@@ -53,8 +53,8 @@ fn watch(dir: &TempDir, args: &[&str]) -> Child {
         .expect("the CLI binary is built alongside this test")
 }
 
-/// Waits until the CLI's watch has reached the daemon, so an insert after
-/// this is one the CLI is registered for.
+/// Waits until the watch of the CLI has reached the daemon. Thus the CLI is
+/// registered for each insert after this.
 async fn watching(handle: &ServerHandle) {
     timeout(GRACE, async {
         while handle.watchers().await.unwrap() == 0 {
@@ -65,7 +65,7 @@ async fn watching(handle: &ServerHandle) {
     .expect("the CLI never registered a watch");
 }
 
-/// The next line the CLI printed, parsed.
+/// The next line that the CLI printed, parsed.
 async fn line(child: &mut Child) -> serde_json::Value {
     let stdout = child.stdout.take().expect("stdout is piped");
     let mut lines = BufReader::new(stdout).lines();
@@ -78,7 +78,7 @@ async fn line(child: &mut Child) -> serde_json::Value {
     serde_json::from_str(&line).expect("each event is one JSON object")
 }
 
-/// The same, in the default text format a person reads.
+/// The same, in the default text format for a person.
 fn watch_text(dir: &TempDir, args: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_lotusctl"))
         .arg("--state-dir")
@@ -91,7 +91,7 @@ fn watch_text(dir: &TempDir, args: &[&str]) -> Child {
         .expect("the CLI binary is built alongside this test")
 }
 
-/// Every line the CLI printed before exiting.
+/// Every line that the CLI printed before it exited.
 async fn output(child: Child) -> String {
     let out = timeout(GRACE, child.wait_with_output())
         .await
@@ -101,7 +101,7 @@ async fn output(child: Child) -> String {
     String::from_utf8(out.stdout).expect("the CLI writes text")
 }
 
-/// Waits for the CLI to exit, failing on a non-zero status.
+/// Waits for the CLI to exit. The test fails on a non-zero status.
 async fn finish(mut child: Child) {
     let status = timeout(GRACE, child.wait())
         .await
@@ -118,7 +118,8 @@ fn path(text: &str) -> SubkeyPath {
     text.parse().unwrap()
 }
 
-/// A namespace with two leaves, so writes inside it can miss each other.
+/// A namespace with two leaves, so that a write to one leaf does not touch
+/// the other.
 fn pair(signer: &NodeKeys, prev: EnvelopeDigest, k: &str) -> Envelope {
     signed(
         signer,
@@ -138,8 +139,8 @@ fn pair(signer: &NodeKeys, prev: EnvelopeDigest, k: &str) -> Envelope {
     )
 }
 
-/// The node's signature over `envelope`: the chain takes no envelope
-/// without one.
+/// The node's signature over `envelope`. The chain accepts no envelope
+/// without a signature.
 fn signed(signer: &NodeKeys, envelope: Envelope) -> Envelope {
     signer.sign(envelope).unwrap()
 }
@@ -169,8 +170,8 @@ fn set_key(signer: &NodeKeys, prev: EnvelopeDigest, k: &str, p: &str, v: &str) -
     )
 }
 
-/// Splits two siblings into (winner, loser) by the fork rule: both carry
-/// the same single signature, so the higher digest wins.
+/// Splits two siblings into (winner, loser) by the fork rule. Both have the
+/// same single signature, so the higher digest wins.
 fn ranked(a: Envelope, b: Envelope) -> (Envelope, Envelope) {
     if a.digest().unwrap() > b.digest().unwrap() {
         (a, b)
@@ -179,8 +180,8 @@ fn ranked(a: Envelope, b: Envelope) -> (Envelope, Envelope) {
     }
 }
 
-/// How a digest is written in the CLI's JSON: the same `ed:`-prefixed hex
-/// the rest of the protocol uses.
+/// The format of a digest in the JSON of the CLI. It is the same
+/// `ed:`-prefixed hex that the rest of the protocol uses.
 fn wire_hex(digest: EnvelopeDigest) -> String {
     format!("ed:{}", digest.to_hex().as_ref())
 }
@@ -204,8 +205,8 @@ async fn watch_head_reports_the_movement_it_saw() {
     finish(child).await;
 }
 
-/// A namespace watch stays quiet for a write elsewhere and reports the one
-/// it was asked about — what makes it a filter rather than a feed.
+/// A namespace watch ignores a write to a different namespace and reports
+/// the write to the watched namespace. Thus it is a filter, not a feed.
 #[tokio::test]
 async fn watch_namespace_skips_the_namespaces_it_was_not_asked_about() {
     let dir = TempDir::new().unwrap();
@@ -223,13 +224,13 @@ async fn watch_namespace_skips_the_namespaces_it_was_not_asked_about() {
 
     let event = line(&mut child).await;
     assert_eq!(event["event"], "changed");
-    // Woken by the second insert, so the first is behind it.
+    // The second insert caused the event, so the first insert is older.
     assert_eq!(event["head"], wire_hex(watched.digest().unwrap()));
     assert!(event["changes"]["b"].is_array());
     finish(child).await;
 }
 
-/// The path form the CLI takes is the one the daemon reports back.
+/// The daemon reports a path in the same form that the CLI accepts.
 #[tokio::test]
 async fn watch_path_reports_the_path_that_changed() {
     let dir = TempDir::new().unwrap();
@@ -239,7 +240,7 @@ async fn watch_path_reports_the_path_that_changed() {
     let mut child = watch(&dir, &["a", "host", "-n", "1"]);
     watching(&handle).await;
 
-    // A sibling first: the watch must sleep through it.
+    // First a write to a sibling. The watch must ignore it.
     let sibling = set_key(&signer, handle.head().await.unwrap(), "a", "port", "9");
     handle.insert([sibling]).await.unwrap();
     let watched = set_key(&signer, handle.head().await.unwrap(), "a", "host", "two");
@@ -251,8 +252,8 @@ async fn watch_path_reports_the_path_that_changed() {
     finish(child).await;
 }
 
-/// A namespace written whole reports no paths, which is how the two shapes
-/// of a change are told apart.
+/// A write to a whole namespace reports no paths. This is how the two kinds
+/// of change are distinguished.
 #[tokio::test]
 async fn a_whole_namespace_write_reports_no_paths() {
     let dir = TempDir::new().unwrap();
@@ -271,8 +272,8 @@ async fn a_whole_namespace_write_reports_no_paths() {
     finish(child).await;
 }
 
-/// The headline case: an envelope rewritten out of history reaches whoever
-/// was watching it.
+/// The main case: when a reorg removes an envelope from history, the
+/// watcher of that envelope gets an event.
 #[tokio::test]
 async fn watch_orphaned_reports_the_envelope_leaving_the_chain() {
     let dir = TempDir::new().unwrap();
@@ -298,9 +299,9 @@ async fn watch_orphaned_reports_the_envelope_leaving_the_chain() {
     finish(child).await;
 }
 
-/// Watching an envelope already off the chain is answered at once and the
-/// stream closed, rather than left open on an event that can never come.
-/// No `-n` needed: the daemon ends it.
+/// A watch of an envelope that is already off the chain gets an immediate
+/// reply, and the stream closes. It does not stay open for an event that
+/// cannot occur. No `-n` is necessary, because the daemon ends the stream.
 #[tokio::test]
 async fn watch_orphaned_answers_at_once_for_an_envelope_already_gone() {
     let dir = TempDir::new().unwrap();
@@ -310,7 +311,7 @@ async fn watch_orphaned_answers_at_once_for_an_envelope_already_gone() {
         set_ns(&signer, head, "b", "2"),
     );
     handle.insert([winner]).await.unwrap();
-    // The loser never became canonical.
+    // The loser was never canonical.
     handle.insert([loser.clone()]).await.unwrap();
     let orphan = loser.digest().unwrap();
 
@@ -322,7 +323,7 @@ async fn watch_orphaned_answers_at_once_for_an_envelope_already_gone() {
     finish(child).await;
 }
 
-/// The daemon going away ends the watch rather than hanging the CLI.
+/// When the daemon stops, the watch ends. The CLI does not hang.
 #[tokio::test]
 async fn a_watch_ends_when_the_daemon_shuts_down() {
     let dir = TempDir::new().unwrap();
@@ -337,7 +338,7 @@ async fn a_watch_ends_when_the_daemon_shuts_down() {
     finish(child).await;
 }
 
-/// The default format is the one a person reads, so it gets a look too.
+/// The default format is for a person, so this test checks it too.
 #[tokio::test]
 async fn watch_renders_a_readable_block_by_default() {
     let dir = TempDir::new().unwrap();
@@ -362,7 +363,7 @@ async fn watch_renders_a_readable_block_by_default() {
     );
 }
 
-/// A namespace written whole says so rather than listing nothing.
+/// A write to a whole namespace is reported as such, not as an empty list.
 #[tokio::test]
 async fn a_whole_namespace_write_reads_as_such() {
     let dir = TempDir::new().unwrap();

@@ -1,12 +1,12 @@
 //! A running lotusd, as a Rust API.
 //!
-//! A [`Client`] names the daemon's control socket — [`Client::discover`]
-//! finds it where `lotusd` keeps it by default, falling back to the
-//! machine's daemon when the user runs none — and opens one connection
-//! per request, which is how the protocol works: there is nothing to hold
-//! open, share, or reconnect. Every method of the protocol has a typed
-//! method on the client; [`Client::call`] and [`Client::stream`] take any
-//! [`rpc::Method`] for what those do not cover.
+//! A [`Client`] identifies the control socket of the daemon.
+//! [`Client::discover`] finds the socket at the default location of `lotusd`.
+//! If the user runs no daemon, it uses the daemon of the machine. The client
+//! opens one connection for each request, as the protocol requires. Thus
+//! there is no connection to keep open, share, or reconnect. Each method of
+//! the protocol has a typed method on the client. For other cases,
+//! [`Client::call`] and [`Client::stream`] accept any [`rpc::Method`].
 //!
 //! ```no_run
 //! use lotus_sdk::{Client, NamespaceKey, Value};
@@ -23,11 +23,12 @@
 //! # }
 //! ```
 //!
-//! A watch streams every movement of the chain its selector picks out
-//! until the [`Streaming`] is dropped. Open it *before* reading the value
-//! it guards: a change between the read and the watch then arrives as the
-//! first event instead of going unseen. An event says what changed, not
-//! what it became, so a watcher reads the value back at the event's head.
+//! A watch streams each movement of the chain that its selector selects,
+//! until the [`Streaming`] is dropped. Open the watch *before* you read the
+//! value that it monitors. Then a change between the read and the watch
+//! arrives as the first event, and is not lost. An event tells which values
+//! changed, not their new values. Thus a watcher reads the value again at
+//! the head of the event.
 //!
 //! ```no_run
 //! use lotus_sdk::{Client, NamespaceKey, WatchEvent, WatchSelector};
@@ -50,10 +51,10 @@
 //! [`Streaming`] also implements [`tokio_stream::Stream`], for `select!`
 //! and the combinators.
 //!
-//! The request and response types are [`lotusd-rpc`](lotusd_rpc)'s, reached
-//! here as [`rpc`], and the values a program builds are [`wire`]'s; the
-//! ones every program touches are re-exported at the root, so most need no
-//! other crate.
+//! The request and response types come from [`lotusd-rpc`](lotusd_rpc), which
+//! is available here as [`rpc`]. The values that a program builds come from
+//! [`wire`]. The crate root re-exports the types that all programs use, so
+//! most programs need no other crate.
 
 mod discover;
 pub use discover::{

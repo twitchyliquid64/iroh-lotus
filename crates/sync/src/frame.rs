@@ -1,12 +1,12 @@
 //! Length-prefixed canonical CBOR framing, as a [`tokio_util::codec`]
 //! pair.
 //!
-//! A frame is a four-byte big-endian length followed by that many bytes
-//! of canonical CBOR. The prefix bounds what a peer can make us allocate:
-//! a frame claiming more than [`MAX_FRAME_LEN`] is a protocol error, not
-//! a large read. The codec traits are pure `BytesMut` transforms — no
-//! runtime, no socket — which is what keeps this layer sans-io; pairing
-//! the codec with a stream via `Framed` is the driver's business.
+//! A frame is a four-byte big-endian length, then that number of bytes of
+//! canonical CBOR. The prefix limits the memory that a peer can make us
+//! allocate. A frame with a length more than [`MAX_FRAME_LEN`] is a protocol
+//! error, not a large read. The codec traits only transform `BytesMut`. They
+//! use no runtime and no socket, so this layer is sans-io. The driver
+//! connects the codec to a stream with `Framed`.
 
 use tokio_util::{
     bytes::{Buf, BufMut, BytesMut},
@@ -15,14 +15,14 @@ use tokio_util::{
 
 use crate::{Error, proto::Message};
 
-/// The largest frame body either side will read or write.
+/// The largest frame body that each side reads or writes.
 ///
-/// Comfortably above any sane envelope: an envelope bigger than a frame
-/// cannot be synced at all, so until the ledger bounds envelope size
-/// itself, this is the bound.
+/// This is much larger than a normal envelope. An envelope larger than a
+/// frame cannot be synced. The ledger does not limit envelope size, so this
+/// value is the limit until it does.
 pub const MAX_FRAME_LEN: u32 = 1 << 24;
 
-/// Frames [`Message`]s on and off a byte stream.
+/// Writes [`Message`]s to a byte stream and reads them from it, as frames.
 #[derive(Debug, Default)]
 pub struct Codec;
 
@@ -98,8 +98,8 @@ mod tests {
         assert!(buffer.is_empty(), "the frame is consumed exactly");
     }
 
-    /// The decoder is incremental: it answers `None` on a partial prefix
-    /// and a partial body, then yields once the frame completes.
+    /// The decoder is incremental. It returns `None` for a partial prefix
+    /// and a partial body. It returns the message when the frame is complete.
     #[test]
     fn decoding_waits_for_a_full_frame() {
         let sent = Message::Split(Split { at: d(0x11) });
@@ -114,8 +114,8 @@ mod tests {
         assert_eq!(Codec.decode(&mut buffer).unwrap(), Some(sent));
     }
 
-    /// Back-to-back frames in one buffer decode one call at a time — the
-    /// remainder stays for the next call, as `Framed` expects.
+    /// Consecutive frames in one buffer decode one frame per call. The
+    /// remainder stays in the buffer for the next call, as `Framed` expects.
     #[test]
     fn frames_decode_back_to_back() {
         let first = Message::NoSplit(NoSplit {});
@@ -129,8 +129,8 @@ mod tests {
         assert_eq!(Codec.decode(&mut buffer).unwrap(), None);
     }
 
-    /// The length prefix is judged before any body is read, so an
-    /// oversized claim costs nothing to refuse.
+    /// The decoder checks the length prefix before it reads the body. Thus
+    /// it refuses an oversized length without cost.
     #[test]
     fn an_oversized_length_prefix_is_refused() {
         let mut buffer = BytesMut::new();
@@ -149,8 +149,8 @@ mod tests {
         assert!(matches!(Codec.decode(&mut buffer), Err(Error::Wire(_))));
     }
 
-    /// A message too large to frame is refused at encode time rather than
-    /// written truncated or oversize.
+    /// The encoder refuses a message that is too large for a frame. It does
+    /// not write it truncated or oversized.
     #[test]
     fn an_oversized_message_is_refused_at_encode() {
         let huge = "x".repeat(MAX_FRAME_LEN as usize + 1);

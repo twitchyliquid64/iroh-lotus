@@ -1,28 +1,28 @@
-//! Whether a rendering carries colour, and which colour each part of it is.
+//! Whether a rendering uses colour, and the colour of each part.
 
 use core::fmt;
 use std::io::IsTerminal;
 
-/// When a rendering should carry colour.
+/// When a rendering uses colour.
 ///
 /// The `clap` feature makes this a `--color` argument's value type.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum ColorChoice {
-    /// Colour a terminal, and nothing else.
+    /// Colour the output only if it is a terminal.
     #[default]
     Auto,
-    /// Colour whatever the output is — a pipe, a file, a test.
+    /// Colour all output, also a pipe, a file or a test.
     Always,
     /// Never colour.
     Never,
 }
 
 impl ColorChoice {
-    /// What this choice comes to for `out`.
+    /// Returns the palette that this choice gives for `out`.
     ///
-    /// `Auto` also honours [`NO_COLOR`](https://no-color.org), so a caller
-    /// that has set it is not coloured merely for having a terminal.
+    /// `Auto` also obeys [`NO_COLOR`](https://no-color.org). If the caller
+    /// sets it, the output has no colour, also on a terminal.
     pub fn palette(self, out: &impl IsTerminal) -> Palette {
         match self {
             ColorChoice::Always => Palette::Ansi,
@@ -38,7 +38,7 @@ impl ColorChoice {
     }
 }
 
-/// The colours a rendering is written in, or none at all.
+/// The colours that a rendering uses, or no colours.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub enum Palette {
     /// Text with no escape sequences in it.
@@ -49,7 +49,7 @@ pub enum Palette {
 }
 
 impl Palette {
-    /// Wraps `value` in `style`, or in nothing at all when plain.
+    /// Wraps `value` in `style`. When the palette is plain, it does not wrap `value`.
     pub(crate) fn paint<T: fmt::Display>(self, style: Style, value: T) -> Painted<T> {
         Painted {
             value,
@@ -61,11 +61,11 @@ impl Palette {
     }
 }
 
-/// What a piece of a rendering means. The colour follows from the meaning,
-/// so a caller never names one.
+/// The meaning of a part of a rendering. The meaning sets the colour, so a
+/// caller never names a colour.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Style {
-    /// The line above a chain, saying what is being shown.
+    /// The line above a chain that tells what the chain is.
     Header,
     /// An envelope digest.
     Digest,
@@ -73,17 +73,17 @@ pub(crate) enum Style {
     Label,
     /// The name of a namespace.
     Namespace,
-    /// A path into the value a namespace holds.
+    /// A path into the value of a namespace.
     Path,
-    /// What an envelope is — `root`, `head`.
+    /// The role of an envelope: `root` or `head`.
     Mark,
     /// Signatures that all verified.
     Good,
-    /// Signatures nobody has checked yet.
+    /// Signatures that are not checked yet.
     Unknown,
     /// Signatures that failed to verify.
     Bad,
-    /// A field with nothing in it.
+    /// An empty field.
     Absent,
 }
 
@@ -105,16 +105,16 @@ impl Style {
     }
 }
 
-/// A value with a style around it, applied as it is written.
+/// A value with a style. The style is applied when the value is written.
 pub(crate) struct Painted<T> {
     value: T,
-    /// The SGR parameters to set, or `None` to write the value bare.
+    /// The SGR parameters to set, or `None` to write the value without a style.
     sgr: Option<&'static str>,
 }
 
 impl<T: fmt::Display> fmt::Display for Painted<T> {
-    /// Resets rather than restores: nothing here nests, so there is no
-    /// outer style for a reset to lose.
+    /// Resets the style and does not restore a previous style. Styles do not
+    /// nest here, so a reset cannot remove an outer style.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.sgr {
             Some(sgr) => write!(f, "\x1b[{sgr}m{}\x1b[0m", self.value),

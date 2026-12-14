@@ -1,13 +1,14 @@
-//! The JSON representation of wire types, for pushing values over APIs.
+//! The JSON representation of wire types, for sending values over APIs.
 //!
-//! JSON never reaches the ledger — digests and signatures are taken over
-//! the canonical CBOR, which the in-crate wire tests pin. The serde impls
-//! dispatch on `is_human_readable()`: enums that carry short tags on the
-//! wire become adjacently tagged objects (`{"type": "int", "value": 7}`),
-//! `#[cbor(key = ...)]` fields fall back to their Rust names, and byte
-//! fields — keys, signatures, digests — become lowercase hex strings,
-//! type-prefixed (`ed:`) for the digests that could be mistaken for one
-//! another.
+//! JSON never goes into the ledger. Digests and signatures are calculated
+//! over the canonical CBOR, and the wire tests in the crate pin it. The serde
+//! impls select the format with `is_human_readable()`:
+//!  - Enums with short tags on the wire become adjacently tagged objects
+//!    (`{"type": "int", "value": 7}`).
+//!  - `#[cbor(key = ...)]` fields use their Rust names.
+//!  - Byte fields (keys, signatures, digests) become lowercase hex strings.
+//!    Digests that can be confused with other digests get a type prefix
+//!    (`ed:`).
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -24,8 +25,8 @@ use wire::{
 };
 
 /// Asserts the exact JSON of a value, in both directions. The expected
-/// string is hand-written, not captured, so an encoding change fails the
-/// test rather than silently redefining the representation.
+/// string is written by hand, not copied from output. Thus an encoding
+/// change fails the test, and does not silently change the representation.
 #[track_caller]
 fn assert_json<T>(value: &T, expected: &str)
 where
@@ -49,8 +50,8 @@ fn public_key() -> PublicKey {
     PublicKey::Ed25519(Ed25519PublicKey::from_bytes([0xab; 32]))
 }
 
-/// Each variant is an adjacently tagged object under its full name — not
-/// the single-letter tags the wire encoding keys by.
+/// Each variant is an adjacently tagged object with its full name, not the
+/// single-letter tags of the wire encoding.
 #[test]
 fn value_variants() {
     assert_json(&val("hi"), r#"{"type":"string","value":"hi"}"#);
@@ -71,8 +72,8 @@ fn value_variants() {
     assert_json(&Value::Map(BTreeMap::new()), r#"{"type":"map","value":{}}"#);
 }
 
-/// The wire tags don't leak into JSON: neither the single-letter
-/// externally tagged shape nor an unknown type name decodes.
+/// The wire tags are not used in JSON. The single-letter externally tagged
+/// shape does not decode, and an unknown type name does not decode.
 #[test]
 fn value_rejects_the_wire_shape_and_unknown_types() {
     for bad in [
@@ -102,8 +103,8 @@ fn value_arrays_and_maps_nest() {
     );
 }
 
-/// The `#[cbor(key = ...)]` integer keys are a CBOR affair: JSON sees the
-/// Rust field names, and the public key as hex under its scheme.
+/// The `#[cbor(key = ...)]` integer keys are only for CBOR. JSON uses the
+/// Rust field names, and shows the public key as hex with its scheme.
 #[test]
 fn value_holds_a_key() {
     let key = Key::new(public_key(), 7).with_metadata(BTreeMap::from([(
@@ -120,9 +121,8 @@ fn value_holds_a_key() {
     );
 }
 
-/// A whole message: the `Msg` and `AmendOp` tags spell out their variant
-/// names, subkey paths are arrays of tagged segments, unset bounds are
-/// null.
+/// A whole message. The `Msg` and `AmendOp` tags are the full variant
+/// names. Subkey paths are arrays of tagged segments. Unset bounds are null.
 #[test]
 fn msg_round_trips() {
     let msg = Msg::AmendNamespaceKey(AmendNamespaceKey {
@@ -144,8 +144,8 @@ fn msg_round_trips() {
     );
 }
 
-/// A predicate is a list of conditions; a condition's path is null for
-/// the entry itself.
+/// A predicate is a list of conditions. The path of a condition is null
+/// for the entry itself.
 #[test]
 fn delete_matching_round_trips() {
     let predicate = Predicate::try_new(vec![
@@ -162,8 +162,8 @@ fn delete_matching_round_trips() {
     );
 }
 
-/// Key ids serialize as hex strings, so a signature map keyed by them is
-/// representable in JSON at all — JSON object keys must be strings.
+/// Key ids serialize as hex strings. JSON object keys must be strings, so
+/// this is necessary to show a signature map with key ids as keys in JSON.
 #[test]
 fn envelope_round_trips() {
     let envelope = Envelope::new(Msg::Init(InitMsg {
@@ -184,9 +184,9 @@ fn envelope_round_trips() {
     );
 }
 
-/// The digest carries an `ed:` type prefix, so a digest of one kind
-/// pasted where another belongs fails to parse instead of resolving to
-/// the wrong thing.
+/// The digest has an `ed:` type prefix. Thus a digest of one type in the
+/// place of a different type fails to parse. It does not resolve to the
+/// wrong item.
 #[test]
 fn digests_encode_as_prefixed_lowercase_hex() {
     assert_json(
@@ -195,8 +195,8 @@ fn digests_encode_as_prefixed_lowercase_hex() {
     );
 }
 
-/// Hex decodes in either case — only encoding is pinned to lowercase.
-/// The prefix itself is verbatim.
+/// Hex decodes in upper or lower case. Only the encoding is always
+/// lowercase. The prefix must be exact.
 #[test]
 fn json_hex_decodes_either_case() {
     let upper = format!("\"ed:{}\"", "AB".repeat(32));

@@ -1,4 +1,4 @@
-//! What a namespace's schema says of a location, and how that reads.
+//! What the schema of a namespace declares for a location, and how to show it as text.
 
 use core::fmt;
 
@@ -9,27 +9,28 @@ use lotus_sdk::{
 
 use crate::Location;
 
-/// A location the namespace's schema speaks of.
+/// A location that the schema of the namespace describes.
 #[derive(Debug, Clone, Copy)]
 pub struct Known<'a> {
-    /// What the value there is held to.
+    /// The schema that the value at the location must conform to.
     pub schema: &'a Schema,
-    /// How the location sits in what holds it.
+    /// The position of the location in its container.
     pub place: Place,
 }
 
-/// How a location sits in the container it is an entry of.
+/// The position of a location in the container that it is an entry of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
-    /// Under a key or index the schema leaves free, or at the root.
+    /// At the root, or under a key or index that the schema does not fix.
     Free,
     /// A declared field of a struct: its name is fixed.
     Field { required: bool },
 }
 
 impl<'a> Known<'a> {
-    /// What `namespace`, the schema of the namespace `location` is in,
-    /// says of it; `None` where no conforming value reaches.
+    /// Returns what `namespace` declares for `location`. `namespace` is the
+    /// schema of the namespace that contains `location`. Returns `None` if no
+    /// conforming value can reach `location`.
     pub fn locate(namespace: &'a Schema, location: &Location) -> Option<Self> {
         let segments = location.segments();
         let schema = namespace.at(segments)?;
@@ -45,7 +46,7 @@ impl<'a> Known<'a> {
         Some(Self { schema, place })
     }
 
-    /// Whether the schema refuses the value's removal.
+    /// Whether the schema refuses the removal of the value.
     pub fn required(&self) -> bool {
         self.place == Place::Field { required: true }
     }
@@ -56,8 +57,8 @@ impl<'a> Known<'a> {
     }
 }
 
-/// What each entry of the container `schema` describes is held to, when
-/// its keys or indices are free.
+/// Returns the schema that each entry of the container `schema` must conform
+/// to, if `schema` does not fix the keys or indices.
 pub fn entry(schema: &Schema) -> Option<&Schema> {
     match schema.kind() {
         Kind::Map { values, .. } => Some(values),
@@ -113,7 +114,7 @@ fn one_of<T: fmt::Display>(allowed: impl IntoIterator<Item = T>) -> String {
     format!("one of {}", listed.join(", "))
 }
 
-/// The range in words; `None` when it admits everything.
+/// The range in words. `None` if the range admits all values.
 fn span<T: fmt::Display + PartialEq + Copy>(bounds: &Bounds<T>) -> Option<String> {
     match (bounds.min(), bounds.max()) {
         (None, None) => None,
@@ -124,7 +125,7 @@ fn span<T: fmt::Display + PartialEq + Copy>(bounds: &Bounds<T>) -> Option<String
     }
 }
 
-/// A length's range in words; `None` when any length does.
+/// The range of a length in words. `None` if the range admits all lengths.
 fn length(bounds: &Bounds<u64>) -> Option<String> {
     match (bounds.min(), bounds.max()) {
         (None | Some(0), None) => None,
@@ -199,7 +200,7 @@ mod tests {
         assert_eq!(place("sites.blog"), Some(Place::Free));
         assert_eq!(place("colour"), None);
         assert_eq!(place("port.deeper"), None);
-        // A value that is not there yet is still spoken of.
+        // The schema also describes a value that is not set yet.
         assert!(Known::locate(&namespace, &at("sites.new")).is_some());
     }
 }

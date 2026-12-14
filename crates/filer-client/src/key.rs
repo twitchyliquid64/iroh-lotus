@@ -1,8 +1,8 @@
-//! The secret key an iroh endpoint is identified by, kept in a file.
+//! The secret key that identifies an iroh endpoint, kept in a file.
 //!
-//! A filer and each of its clients has one of its own: the endpoint id it
-//! gives is what the ledger lists a volume under, and what it permits a
-//! client by.
+//! A filer and each of its clients have their own keys. The ledger lists a
+//! volume under the endpoint id of the filer key. The filer permits a client
+//! by the endpoint id of the client key.
 
 use std::{
     io,
@@ -13,7 +13,7 @@ use iroh::SecretKey;
 use rand::{TryRng, rngs::SysRng};
 use tokio::{fs, io::AsyncWriteExt};
 
-/// Why the key could not be loaded or created.
+/// The reason why the key could not be loaded or created.
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
     #[error("{what} {}", path.display())]
@@ -29,8 +29,8 @@ pub enum KeyError {
     Entropy(#[source] rand::rngs::SysError),
 }
 
-/// Loads the key in the file at `path`, drawing and saving one where there
-/// is none yet.
+/// Loads the key from the file at `path`. If the file does not exist, it
+/// makes a new random key and saves it.
 pub async fn load_or_create(path: &Path) -> Result<SecretKey, KeyError> {
     let path = path.to_path_buf();
     let io = |what| {
@@ -54,16 +54,17 @@ pub async fn load_or_create(path: &Path) -> Result<SecretKey, KeyError> {
                 .map_err(KeyError::Entropy)?;
 
             let mut options = fs::OpenOptions::new();
-            // `create_new`: a key that appeared since the read is another
-            // filer's, and must not be written over.
+            // `create_new`: if a key file appeared after the read, it belongs
+            // to a different filer. Do not overwrite it.
             options.write(true).create_new(true);
-            // Created 0600 rather than relaxed-then-tightened: a secret key
-            // must never exist group- or world-readable.
+            // Create the file as 0600. Do not create it with wider permissions
+            // and then restrict them: the group or other users must never be
+            // able to read a secret key.
             #[cfg(unix)]
             options.mode(0o600);
             let mut file = options.open(&path).await.map_err(io("creating"))?;
             file.write_all(&secret).await.map_err(io("saving"))?;
-            // A dropped `File` does not wait for its queued write.
+            // A dropped `File` does not wait for its queued write to complete.
             file.sync_all().await.map_err(io("saving"))?;
             Ok(SecretKey::from_bytes(&secret))
         }

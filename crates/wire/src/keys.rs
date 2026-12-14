@@ -1,8 +1,8 @@
-//! The signing primitives an envelope carries.
+//! The signing primitives in an envelope.
 //!
-//! Verification follows ZIP 215 through `ed25519-zebra`; the "Signature
-//! verification" section of AGENTS.md covers why that rule set and not
-//! another.
+//! Verification uses the ZIP 215 rules, through `ed25519-zebra`. The
+//! "Signature verification" section of AGENTS.md tells why this crate uses
+//! that rule set.
 
 use core::{fmt, str::FromStr};
 use std::collections::BTreeMap;
@@ -16,25 +16,25 @@ use crate::{
     envelope::EnvelopeSignatureDigest,
 };
 
-/// An entry in the ledger's trusted key set: the key material, what its
-/// signatures are worth, and whatever the operator wants to record
-/// alongside it.
+/// An entry in the trusted key set of the ledger. It contains the key
+/// material, the weight of its signatures, and the data that the operator
+/// records with it.
 #[derive(Debug, Clone, Cbor, Hash, PartialEq, Eq)]
 pub struct Key {
-    /// The key material signatures are checked against.
+    /// The key material that signatures are checked against.
     #[cbor(key = 1)]
     public_key: PublicKey,
-    /// What a signature by this key contributes to an envelope's weight.
+    /// The weight that a signature by this key adds to the weight of an envelope.
     #[cbor(key = 2)]
     weight: u32,
-    /// Free-form annotations — an operator name, a rotation date, a
-    /// hardware token serial. Never interpreted here.
+    /// Free-form annotations, for example an operator name, a rotation date,
+    /// or a hardware token serial. This crate does not interpret them.
     #[cbor(key = 3)]
     metadata: BTreeMap<String, String>,
 }
 
 impl Key {
-    /// A key of `weight`, carrying no metadata.
+    /// A key with weight `weight` and no metadata.
     pub fn new(public_key: PublicKey, weight: u32) -> Self {
         Self {
             public_key,
@@ -43,33 +43,33 @@ impl Key {
         }
     }
 
-    /// This key with `metadata` recorded against it.
+    /// Returns this key with `metadata`.
     pub fn with_metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
         self.metadata = metadata;
         self
     }
 
-    /// The key material signatures are checked against.
+    /// The key material that signatures are checked against.
     pub fn public_key(&self) -> &PublicKey {
         &self.public_key
     }
 
-    /// What a signature by this key contributes to an envelope's weight.
+    /// The weight that a signature by this key adds to the weight of an envelope.
     pub fn weight(&self) -> u32 {
         self.weight
     }
 
-    /// The annotations recorded against this key.
+    /// The annotations recorded for this key.
     pub fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
     }
 
-    /// The id this key is referred to by — see [`PublicKey::id`].
+    /// The id that refers to this key. See [`PublicKey::id`].
     pub fn id(&self) -> KeyId {
         self.public_key.id()
     }
 
-    /// Verifies `signature` over `digest` against this key's material.
+    /// Verifies `signature` over `digest` against the material of this key.
     pub fn verify(
         &self,
         signature: &Signature,
@@ -85,10 +85,10 @@ impl fmt::Display for Key {
     }
 }
 
-/// The key material itself, in whichever scheme produced it.
+/// The key material, in the scheme that made it.
 ///
-/// `dual_repr!` below defines the serde representations: integer wire
-/// tags, adjacently tagged full names in JSON.
+/// `dual_repr!` below defines the serde representations: integer tags on
+/// the wire, and adjacently tagged full names in JSON.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum PublicKey {
     Ed25519(Ed25519PublicKey),
@@ -101,15 +101,15 @@ dual_repr! {
 }
 
 impl PublicKey {
-    /// The id a key is referred to by: blake3 over the *public key's*
-    /// canonical encoding, which covers the scheme tag, so two schemes can
-    /// never share an id however their bytes line up.
+    /// The id that refers to a key: blake3 over the canonical encoding of
+    /// the *public key*. The encoding includes the scheme tag, so two
+    /// schemes can never have the same id, also if their bytes are equal.
     ///
-    /// Deliberately not over the whole [`Key`]: re-weighting a key or
-    /// editing its metadata would otherwise change its id and orphan every
-    /// signature already naming it.
+    /// The id is not over the whole [`Key`], on purpose. If it were, a new
+    /// weight or new metadata would change the id. Then all signatures that
+    /// already name the key would refer to no key.
     ///
-    /// Consensus-critical — nodes that derive different ids resolve
+    /// This is consensus-critical. Nodes that derive different ids resolve
     /// different keys for the same signature.
     pub fn id(&self) -> KeyId {
         let mut hasher = blake3::Hasher::new();
@@ -121,9 +121,9 @@ impl PublicKey {
 
     /// Verifies `signature` over `digest`.
     ///
-    /// A key and a signature of differing schemes cannot be paired while
-    /// each has one variant; a second scheme makes this match
-    /// non-exhaustive, which is where that decision belongs.
+    /// Currently each type has one variant, so a key and a signature of
+    /// different schemes cannot occur together. A second scheme makes this
+    /// match non-exhaustive. The decision for that case belongs here.
     pub fn verify(
         &self,
         signature: &Signature,
@@ -143,8 +143,8 @@ impl fmt::Display for PublicKey {
     }
 }
 
-/// Reads back what `Display` writes: `ed25519:` then the key's 64 hex
-/// digits, of either case.
+/// Parses the output of `Display`: `ed25519:` then the 64 hex digits of the
+/// key, in upper or lower case.
 impl FromStr for PublicKey {
     type Err = PublicKeyParseError;
 
@@ -159,15 +159,15 @@ impl FromStr for PublicKey {
     }
 }
 
-/// Why text did not read as a [`PublicKey`].
+/// The reason that text did not parse as a [`PublicKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PublicKeyParseError {
-    /// No `scheme:` before the key material.
+    /// There is no `scheme:` before the key material.
     NoScheme,
-    /// A scheme this build does not know.
+    /// A scheme that this build does not know.
     UnknownScheme(String),
-    /// Key material that is not the scheme's width of hex.
+    /// Key material that is not hex of the width of the scheme.
     BadKey { scheme: &'static str },
 }
 
@@ -193,12 +193,12 @@ impl core::error::Error for PublicKeyParseError {}
 
 /// A short, stable reference to a [`Key`].
 ///
-/// Envelopes name the key that signed them by id rather than carrying it.
-/// For Ed25519 that saves nothing — key and id are both 32 bytes — but a
-/// post-quantum public key runs to kilobytes and would otherwise be
-/// repeated in every envelope it signs. Resolving an id back to a key is
-/// the ledger's business: the trusted key set is ordinary ledger state,
-/// which a verifier must already consult to learn the key's weight.
+/// An envelope names the key that signed it by id. It does not contain the
+/// key. For Ed25519 this saves nothing, because the key and the id are both
+/// 32 bytes. But a post-quantum public key can be kilobytes, and without ids
+/// each envelope that it signs contains a copy. The ledger resolves an id
+/// to a key. The trusted key set is ordinary ledger state, and a verifier
+/// must already read it to get the weight of the key.
 ///
 /// Serialized as a CBOR byte string (major type 2), *not* a sequence of
 /// integers.
@@ -216,19 +216,19 @@ impl KeyId {
         self.0.to_hex()
     }
 
-    /// Decodes a key id from a hex representation, of either case.
+    /// Decodes a key id from a hex representation, in upper or lower case.
     pub fn from_hex(hex: impl AsRef<[u8]>) -> Result<Self, blake3::HexError> {
         Ok(Self(blake3::Hash::from_hex(hex)?))
     }
 
-    /// Decodes a key id from a bytes representation. Real ones come from
-    /// [`Key::id`]; this is for tooling and decoding.
+    /// Decodes a key id from a bytes representation. Real key ids come from
+    /// [`Key::id`]. This function is for tooling and decoding.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(blake3::Hash::from_bytes(bytes))
     }
 }
 
-/// Ordered bytewise, so a key set can be a `BTreeMap` keyed by id.
+/// Ordered bytewise, so a key set can be a `BTreeMap` with the id as key.
 impl Ord for KeyId {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.as_bytes().cmp(other.as_bytes())
@@ -261,8 +261,8 @@ impl<'de> Deserialize<'de> for KeyId {
 
 /// A signature over an [`EnvelopeSignatureDigest`].
 ///
-/// `dual_repr!` below defines the serde representations: integer wire
-/// tags, adjacently tagged full names in JSON.
+/// `dual_repr!` below defines the serde representations: integer tags on
+/// the wire, and adjacently tagged full names in JSON.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum Signature {
     Ed25519(Ed25519Signature),
@@ -282,16 +282,16 @@ impl fmt::Display for Signature {
     }
 }
 
-/// An Ed25519 public key, held as the 32 bytes it arrived as.
+/// An Ed25519 public key, stored as the 32 bytes that arrived.
 ///
 /// Serialized as a CBOR byte string (major type 2), *not* a sequence of
 /// integers.
 ///
-/// Decoding does not check the bytes against the curve. Under ZIP 215 a
-/// key that fails to decompress makes the *signature* invalid, so
-/// rejecting it here would turn an envelope every node scores at zero
-/// into one some nodes cannot decode at all — the same disagreement the
-/// rule set exists to prevent.
+/// Decoding does not check the bytes against the curve. Under ZIP 215, a
+/// key that does not decompress makes the *signature* invalid. All nodes
+/// give such an envelope a weight of zero. If decoding refused the key, some
+/// nodes could not decode the envelope. ZIP 215 exists to prevent this type
+/// of disagreement.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ed25519PublicKey([u8; 32]);
 
@@ -340,7 +340,7 @@ impl<'de> Deserialize<'de> for Ed25519PublicKey {
     }
 }
 
-/// An Ed25519 signature, held as the 64 bytes it arrived as.
+/// An Ed25519 signature, stored as the 64 bytes that arrived.
 ///
 /// Serialized as a CBOR byte string (major type 2), *not* a sequence of
 /// integers.
@@ -359,7 +359,7 @@ impl Ed25519Signature {
     }
 }
 
-/// Hand-written because `[u8; 64]` would print as 64 separate integers.
+/// Written by hand, because `[u8; 64]` prints as 64 separate integers.
 impl fmt::Debug for Ed25519Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Ed25519Signature({self})")
@@ -384,12 +384,12 @@ impl<'de> Deserialize<'de> for Ed25519Signature {
     }
 }
 
-/// Why a signature did not verify.
+/// The reason that a signature did not verify.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SignatureError {
-    /// Ed25519 verification failed under the ZIP 215 rules — a malformed
-    /// key and a signature that simply doesn't match are both this.
+    /// Ed25519 verification failed under the ZIP 215 rules. This error
+    /// covers a malformed key and also a signature that does not match.
     Ed25519(ed25519_zebra::Error),
 }
 
@@ -434,8 +434,8 @@ mod tests {
         PublicKey::Ed25519(Ed25519PublicKey::from_bytes(key.verification_key().into()))
     }
 
-    /// `a1 01` is the one-pair map tagging the Ed25519 variant; `5820`
-    /// and `5840` are the byte strings, not arrays of integers.
+    /// `a1 01` is the one-pair map with the tag of the Ed25519 variant.
+    /// `5820` and `5840` are the byte strings, not arrays of integers.
     #[test]
     fn keys_and_signatures_encode_as_byte_strings() {
         assert_wire(
@@ -500,8 +500,8 @@ mod tests {
         assert_eq!(round.as_bytes(), &[0xab; 32]);
     }
 
-    /// Ids reach this from anything a person can type — an argument, a
-    /// config file — so uppercase decodes, and only the shape is refused.
+    /// Ids come from text that a person types, for example an argument or a
+    /// config file. Thus uppercase decodes, and only a wrong shape is refused.
     #[test]
     fn key_id_hex_takes_either_case_and_refuses_the_rest() {
         assert_eq!(
@@ -514,8 +514,8 @@ mod tests {
         assert!(KeyId::from_hex("").is_err());
     }
 
-    /// Ids are derived, never assigned: the same key always yields the
-    /// same id, and different keys never share one.
+    /// Ids are derived, never assigned. The same key always gives the same
+    /// id, and different keys never have the same id.
     #[test]
     fn key_ids_are_derived_from_the_public_key() {
         let public_key = PublicKey::Ed25519(Ed25519PublicKey::from_bytes([0xab; 32]));
@@ -526,16 +526,17 @@ mod tests {
             PublicKey::Ed25519(Ed25519PublicKey::from_bytes([0xac; 32])).id()
         );
 
-        // Pinned against the rule itself — blake3 over the canonical
-        // encoding — rather than a captured constant.
+        // Pinned against the rule (blake3 over the canonical encoding), not
+        // against a constant copied from output.
         assert_eq!(
             public_key.id().as_bytes(),
             blake3::hash(&crate::encode(&public_key).unwrap()).as_bytes(),
         );
     }
 
-    /// Weight and metadata sit outside the id, so a key can be re-weighted
-    /// or annotated without orphaning signatures that already name it.
+    /// Weight and metadata are not in the id. Thus a key can get a new
+    /// weight or new annotations, and signatures that already name it stay
+    /// valid references.
     #[test]
     fn re_weighting_a_key_does_not_change_its_id() {
         let public_key = PublicKey::Ed25519(Ed25519PublicKey::from_bytes([0xab; 32]));
@@ -551,8 +552,8 @@ mod tests {
         assert_eq!(key.id(), public_key.id());
     }
 
-    /// The key material under `01`, the weight under `02`, the metadata
-    /// map under `03`.
+    /// The key material is at key `01`, the weight at `02`, and the metadata
+    /// map at `03`.
     #[test]
     fn a_key_encodes_its_weight_and_metadata() {
         assert_wire(
@@ -586,10 +587,10 @@ mod tests {
         assert!(public_key(&key).verify(&signature, &digest()).is_err());
     }
 
-    /// A key that isn't a curve point decodes fine and fails verification;
-    /// it must never be a decode error. See [`Ed25519PublicKey`].
-    /// `[0xab; 32]` does not decompress, which is also what the wire test
-    /// above encodes.
+    /// A key that is not a curve point decodes correctly and fails
+    /// verification. It must never be a decode error. See
+    /// [`Ed25519PublicKey`]. `[0xab; 32]` does not decompress. The wire test
+    /// above encodes the same key.
     #[test]
     fn a_malformed_key_decodes_and_fails_verification() {
         let encoded = format!("a1015820{}", "ab".repeat(32));

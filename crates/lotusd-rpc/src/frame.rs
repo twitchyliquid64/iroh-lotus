@@ -1,9 +1,9 @@
 //! Length-prefixed canonical CBOR framing.
 //!
-//! A frame is a four-byte big-endian length followed by that many bytes of
-//! canonical CBOR. The prefix bounds what a peer can make us allocate: a
-//! frame claiming more than [`MAX_FRAME_LEN`] is a protocol error, not a
-//! large read.
+//! A frame is a four-byte big-endian length, followed by that number of bytes
+//! of canonical CBOR. The prefix limits the memory that a peer can make us
+//! allocate. A frame that declares more than [`MAX_FRAME_LEN`] is a protocol
+//! error, not a large read.
 
 use core::{
     pin::Pin,
@@ -16,12 +16,12 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::Error;
 
-/// The largest frame body either side will read or write.
+/// The largest frame body that each side reads or writes.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
 
-/// Reads frames off a stream one poll at a time, keeping what has arrived
-/// of the frame in progress between polls — so a `Stream` of frames needs
-/// no boxed future.
+/// Reads frames from a stream one poll at a time. Between polls, it keeps the
+/// bytes of the current frame that have arrived. Thus a `Stream` of frames
+/// needs no boxed future.
 #[derive(Debug)]
 pub(crate) struct Reader {
     progress: Progress,
@@ -29,11 +29,11 @@ pub(crate) struct Reader {
 
 #[derive(Debug)]
 enum Progress {
-    /// Reading the length prefix, `filled` bytes of it so far.
+    /// Reads the length prefix. `filled` bytes of it have arrived.
     Prefix { buf: [u8; 4], filled: usize },
-    /// Reading a body of `buf.len()` bytes, `filled` so far.
+    /// Reads a body of `buf.len()` bytes. `filled` bytes of it have arrived.
     Body { buf: Vec<u8>, filled: usize },
-    /// The peer closed, or the stream broke: nothing more comes.
+    /// The peer closed the stream, or the stream failed. No more frames arrive.
     Done,
 }
 
@@ -47,9 +47,9 @@ impl Reader {
         }
     }
 
-    /// Polls for the next frame, or `None` where the peer closed between
-    /// frames. Once it has returned `None` or an error it returns `None`
-    /// for good.
+    /// Polls for the next frame. Returns `None` if the peer closed the stream
+    /// between frames. After it returns `None` or an error, it always returns
+    /// `None`.
     pub(crate) fn poll_read<T, R>(
         &mut self,
         cx: &mut Context<'_>,
@@ -107,7 +107,8 @@ impl Reader {
     }
 }
 
-/// One read into `dst`: how many bytes landed, zero at end of stream.
+/// Does one read into `dst`. Returns the number of bytes read, or zero at the
+/// end of the stream.
 fn fill<R>(cx: &mut Context<'_>, reader: Pin<&mut R>, dst: &mut [u8]) -> Poll<io::Result<usize>>
 where
     R: AsyncRead + ?Sized,
@@ -117,7 +118,7 @@ where
     Poll::Ready(Ok(buf.filled().len()))
 }
 
-/// Reads one frame, or `None` where the peer closed between frames.
+/// Reads one frame. Returns `None` if the peer closed the stream between frames.
 pub(crate) async fn read<T, R>(reader: &mut R) -> Result<Option<T>, Error>
 where
     T: DeserializeOwned,
@@ -127,8 +128,8 @@ where
     core::future::poll_fn(|cx| frames.poll_read(cx, Pin::new(&mut *reader))).await
 }
 
-/// Writes one frame and flushes it, so a response is on the wire before the
-/// handler goes back to waiting.
+/// Writes one frame and flushes it. Thus the response is sent before the
+/// handler waits again.
 pub(crate) async fn write<T, W>(writer: &mut W, value: &T) -> Result<(), Error>
 where
     T: ?Sized + Serialize,

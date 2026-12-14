@@ -1,10 +1,14 @@
-//! The server: its routes, and what each does on a volume.
+//! The server: its routes, and the action of each route on a volume.
 //!
-//! Every place on a volume has one URL, `/v/<volume>[/<path>]`, and the
-//! HTTP method says what happens there: `GET` shows it, `POST` adds an
-//! entry to the directory it is — the files of a multipart form, or the
-//! directory an ordinary form names — `PATCH` gives it another name, and
-//! `DELETE` removes it. `/raw/<volume>/<path>` is a file's contents.
+//! Each place on a volume has one URL, `/v/<volume>[/<path>]`. The HTTP
+//! method sets the action at that place:
+//!  - `GET` shows the place.
+//!  - `POST` adds an entry to the directory at the place: the files of a
+//!    multipart form, or the directory that an ordinary form names.
+//!  - `PATCH` gives the place a different name.
+//!  - `DELETE` removes the place.
+//!
+//! `/raw/<volume>/<path>` gives the contents of a file.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -40,39 +44,41 @@ use crate::{
 const HTMX: &str = include_str!("../static/htmx.min.js");
 const STYLE: &str = include_str!("../static/style.css");
 
-/// The response header that moves the browser's URL after a write.
+/// The response header that changes the URL of the browser after a write.
 const HX_PUSH_URL: HeaderName = HeaderName::from_static("hx-push-url");
 
-/// Where a browser says how the page that sent a request relates to here.
+/// The request header in which a browser tells the relation between this
+/// server and the page that sent the request.
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
-/// Where every volume is reached from.
+/// The URL from which all volumes are reached.
 const HOME_URL: &str = "/";
 
-/// The most a form that is not an upload may weigh: a name is 255 bytes.
+/// The maximum size of a form that is not an upload. A name is at most 255
+/// bytes.
 const FORM_MAX: usize = 16 * 1024;
 
-/// The longest file a page shows the contents of.
+/// The maximum size of a file for which a page shows the contents.
 const PREVIEW_MAX: u64 = 64 * 1024;
 
-/// The permissions a new directory is given, as `mkdir` gives one under
-/// the usual umask.
+/// The permissions of a new directory. These are the permissions that
+/// `mkdir` gives with the usual umask.
 const DIR_MODE: u32 = 0o755;
 
-/// Two sessions handed to one server are for the same volume.
+/// Two sessions given to one server are for the same volume.
 #[derive(Debug, thiserror::Error)]
 #[error("the volume `{0}` is given twice; a volume is served from one filer")]
 pub struct DuplicateVolume(VolumeName);
 
 #[derive(Debug, Clone)]
 struct App {
-    /// The endpoint id the filers know this server by.
+    /// The endpoint id by which the filers identify this server.
     id: Arc<str>,
     volumes: Arc<BTreeMap<VolumeName, Arc<Session>>>,
 }
 
-/// The whole server: a volume per session, each reached from `endpoint`.
-/// Nothing is dialled until a volume is first browsed.
+/// The full server: one volume for each session, each reached from
+/// `endpoint`. The server dials a volume only when a user first browses it.
 pub fn router(
     endpoint: &Endpoint,
     sessions: impl IntoIterator<Item = Session>,
@@ -88,7 +94,7 @@ pub fn router(
             }
         })?;
 
-    // An upload is as large as the file is: the volume says when to stop.
+    // An upload has the size of the file. The volume sets the limit.
     let place = get(browse)
         .post(add)
         .patch(rename)
@@ -119,10 +125,11 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, content_type)], body)
 }
 
-/// Refuses a write another site's page had the browser send. A form on
-/// any page can post files here without asking, and the filer would take
-/// them as this server's own; a browser says where a request came from
-/// (to an address it trusts to hear it: HTTPS, or the machine itself).
+/// Refuses a write that the browser sent from a page of a different site.
+/// A form on any page can post files here without permission, and the
+/// filer accepts them as writes from this server. A browser tells the
+/// origin of a request to an address that it trusts: HTTPS, or the local
+/// machine.
 async fn same_site(request: Request, next: Next) -> Response {
     let reads = [Method::GET, Method::HEAD, Method::OPTIONS].contains(request.method());
     let from = request.headers().get(SEC_FETCH_SITE);
@@ -133,14 +140,14 @@ async fn same_site(request: Request, next: Next) -> Response {
     }
 }
 
-/// What the new-directory and rename forms submit.
+/// The data that the new-directory and rename forms submit.
 #[derive(Debug, Deserialize)]
 struct NameForm {
     name: String,
 }
 
 impl NameForm {
-    /// The name typed, as a file can have it.
+    /// The typed name, as a valid file name.
     fn name(&self) -> Result<Name, Error> {
         Name::try_new(self.name.as_str())
             .map_err(|_| Error::Invalid(format!("`{}` is not a name a file can have", self.name)))
@@ -223,8 +230,8 @@ async fn rename(State(app): State<App>, frame: Frame, place: Place, request: Req
             return Err(Error::Invalid(format!("{place} is already named `{to}`")));
         }
         let dir = walk(session, parent.names()).await?;
-        // A rename replaces what is there; from a page that would be a
-        // file lost to a slip of the keyboard.
+        // A rename replaces the entry at the destination. From a page, a
+        // typing error could thus delete a file.
         if upload::find(session, dir.node, &to).await?.is_some() {
             return Err(Error::Filer(filer_client::Error::Op(Errno::Exists)));
         }
@@ -277,8 +284,9 @@ async fn remove(State(app): State<App>, frame: Frame, place: Place) -> Response 
     }
 }
 
-/// Reads the form a new-directory or rename request carries. Read by
-/// hand, to a bound of its own: the route takes uploads, so it has none.
+/// Reads the form of a new-directory or rename request. This function reads
+/// the body itself, with its own size limit, because the route accepts
+/// uploads and thus has no limit.
 async fn small_form(request: Request) -> Result<NameForm, Error> {
     let (parts, body) = request.into_parts();
     let body = to_bytes(body, FORM_MAX)
@@ -290,7 +298,7 @@ async fn small_form(request: Request) -> Result<NameForm, Error> {
         .map_err(|e| Error::BadRequest(e.body_text()))
 }
 
-/// The node at the end of `names`, walked down from the volume's root.
+/// The node at the end of `names`, found from the root of the volume.
 async fn walk(session: &Session, names: &[Name]) -> Result<Attr, Error> {
     let mut at = session
         .attr(Op::GetAttr(GetAttr { node: NodeId::ROOT }))
@@ -301,7 +309,8 @@ async fn walk(session: &Session, names: &[Name]) -> Result<Attr, Error> {
     Ok(at)
 }
 
-/// `response` with the browser's URL moved to `url`.
+/// Returns `response` with a header that changes the URL of the browser to
+/// `url`.
 fn pushed(mut response: Response, url: &str) -> Response {
     let url = HeaderValue::from_str(url).expect("a percent-encoded URL is ASCII");
     response.headers_mut().insert(HX_PUSH_URL, url);
@@ -309,7 +318,7 @@ fn pushed(mut response: Response, url: &str) -> Response {
 }
 
 impl App {
-    /// The session for the volume `place` is on.
+    /// The session for the volume of `place`.
     fn session(&self, place: &Place) -> Result<&Arc<Session>, Error> {
         self.volumes
             .get(place.volume())
@@ -330,7 +339,7 @@ impl App {
         }
     }
 
-    /// What `place` holds and what the filer lets this client do there.
+    /// The contents of `place`, and the mode that the filer gives this client.
     async fn read(&self, place: &Place) -> Result<(Attr, Held, Mode), Error> {
         let session = self.session(place)?;
         let attr = walk(session, place.names()).await?;
@@ -345,12 +354,12 @@ impl App {
                     .await?,
             },
         };
-        // Already connected by the walk: the mode it was welcomed at.
+        // The walk already connected. This gets the mode from the welcome.
         let mode = session.connect().await?;
         Ok((attr, held, mode))
     }
 
-    /// What `place` holds, read now, with `notice` above it.
+    /// The current contents of `place`, with `notice` above them.
     async fn show(&self, frame: &Frame, place: &Place, notice: Option<&str>) -> Response {
         match self.read(place).await {
             Ok((attr, held, mode)) => frame.render(
@@ -365,9 +374,9 @@ impl App {
         }
     }
 
-    /// Where a write on `from` leaves the browser: at `destination`,
-    /// reading `notice`. A plain form submission is redirected there, so
-    /// a reload never repeats the write.
+    /// The page that the browser shows after a write on `from`: `destination`,
+    /// with `notice`. A plain form submission is redirected there, so a
+    /// reload does not repeat the write.
     async fn landed(
         &self,
         frame: Frame,
@@ -380,7 +389,7 @@ impl App {
         match frame {
             Frame::Document => Redirect::to(&url).into_response(),
             Frame::Pane { .. } => {
-                // Pushing the URL the browser already shows would leave a
+                // A push of the URL that the browser already shows makes a
                 // duplicate history entry.
                 let already_there = frame.shows(&url) || destination == from;
                 let response = self.show(&frame, destination, Some(notice)).await;
@@ -393,12 +402,13 @@ impl App {
         }
     }
 
-    /// `error`, in the pane, at `place` when the request had one.
+    /// Shows `error` in the pane, at `place` if the request had a place.
     fn fail(&self, frame: &Frame, place: Option<&Place>, error: &Error) -> Response {
         let status = error.status();
         let described = error.describe();
         tracing::warn!(place = place.map(ToString::to_string), error = %described, "refused");
-        // The one failure an operator fixes elsewhere, with this to hand.
+        // An operator fixes this failure outside this page, with this
+        // endpoint id. It is the only such failure.
         let message = if error.is_not_permitted() {
             format!(
                 "{described}. To admit this page, list its endpoint id under the volume's \
@@ -419,8 +429,8 @@ impl App {
     }
 }
 
-/// The contents of the file `attr` describes, where they are short and
-/// text.
+/// The contents of the file that `attr` describes, if they are short and
+/// are text.
 async fn preview(session: &Session, attr: &Attr) -> Result<Option<String>, Error> {
     if attr.size == 0 || attr.size > PREVIEW_MAX {
         return Ok(None);

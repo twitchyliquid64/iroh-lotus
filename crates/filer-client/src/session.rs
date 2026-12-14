@@ -1,12 +1,13 @@
-//! A session: one volume on one filer, over a connection that is remade
-//! as often as it has to be.
+//! A session is a connection to one volume on one filer. The session
+//! reconnects each time the connection is lost.
 //!
-//! The filer keeps nothing per connection, so a session that loses its
-//! connection loses nothing with it: the next operation dials again and
-//! carries on with the node ids it had. What cannot be papered over is an
-//! operation cut off after it was sent — the filer may or may not have
-//! carried it out. One that changes nothing is sent again; one that does
-//! is reported as failed, for the caller to decide about.
+//! The filer keeps no state per connection. When a session loses its
+//! connection, the next operation dials again and continues with the same
+//! node ids. If the connection is lost after an operation was sent, the
+//! filer may or may not have done the operation:
+//!  - An operation that changes nothing is sent again.
+//!  - An operation that changes something is reported as failed. The
+//!    caller decides what to do.
 
 use std::{io, time::Duration};
 
@@ -33,38 +34,38 @@ use tokio::{
 
 use crate::{Locate, LocateError};
 
-/// How long the filer gets to say why it hung up, once it has.
+/// The time the filer has to send its close reason after it closes the connection.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
-/// Why an operation did not come back with what was asked for.
+/// The reason why an operation did not return the requested result.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("finding the filer")]
     Locate(#[source] LocateError),
     #[error("connecting to the filer")]
     Connect(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The filer hung up on the connection, for the reason it gave.
+    /// The filer closed the connection, with this reason.
     #[error("the filer refused: {}", String::from_utf8_lossy(.0.reason()))]
     Refused(Close),
-    /// The connection went away for no reason of the protocol's.
+    /// The connection was lost for a reason outside the protocol.
     #[error("the connection to the filer was lost")]
     Lost(#[source] ConnectionError),
     #[error("talking to the filer")]
     Frame(#[source] FrameError),
-    /// The filer carried the operation out and it failed.
+    /// The filer did the operation and the operation failed.
     #[error("the filer answered {0:?}")]
     Op(Errno),
-    /// The filer answered with something the operation does not end in.
+    /// The filer sent a reply that is not valid for the operation.
     #[error("the filer answered out of turn")]
     Unexpected,
-    /// The filer predates the operation.
+    /// The filer is older than the operation and does not support it.
     #[error("the filer speaks protocol revision {has}; this needs {needs}: upgrade filerd")]
     Outdated { has: u32, needs: u32 },
 }
 
 impl Error {
-    /// The failure the filer reported for the operation, when that is
-    /// what this is.
+    /// The failure that the filer reported for the operation. Returns `None`
+    /// for other errors.
     pub fn errno(&self) -> Option<Errno> {
         match self {
             Error::Op(errno) => Some(*errno),
@@ -73,26 +74,27 @@ impl Error {
     }
 }
 
-/// Why copying into a file of a volume stopped.
+/// The reason why a copy into a file of a volume stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum CopyError {
-    /// What was being copied could not be read.
+    /// The source of the copy could not be read.
     #[error("reading what to write")]
     Read(#[source] io::Error),
     #[error(transparent)]
     Filer(#[from] Error),
 }
 
-/// How an attempt at a put failed short of an answer.
+/// The way an attempt at a put failed before it got a reply.
 enum PutCut {
-    /// What was being put could not be read.
+    /// The source of the put could not be read.
     Read(io::Error),
     Cut(Error),
 }
 
-/// Sends `put`'s header, `put.size` bytes of `input` and their digest,
-/// and ends the stream. Failing, `send` is dropped unsealed, so reset: the
-/// filer never puts in place what it got.
+/// Sends the header of `put`, `put.size` bytes of `input` and their digest,
+/// and then ends the stream. If this fails, `send` is dropped without a
+/// digest, and thus reset. The filer then never moves the received bytes
+/// into place.
 async fn send_put(
     mut send: Outbound,
     put: &Put,
@@ -131,10 +133,10 @@ async fn send_put(
         .map_err(|e| PutCut::Cut(Error::Frame(FrameError::Io(e))))
 }
 
-/// How an attempt at an operation failed short of an answer.
+/// The way an attempt at an operation failed before it got a reply.
 struct Cut {
     error: Error,
-    /// Whether the request may have reached the filer.
+    /// True if the request possibly got to the filer.
     sent: bool,
 }
 
@@ -144,15 +146,15 @@ pub struct Session {
     endpoint: Endpoint,
     volume: VolumeName,
     locate: Box<dyn Locate>,
-    /// The connection in use and how it was welcomed; `None` until first
-    /// needed and after it is lost.
+    /// The current connection and its welcome. It is `None` before the first
+    /// use and after the connection is lost.
     link: Mutex<Option<(Link, Welcome)>>,
 }
 
 impl Session {
-    /// A session for `volume`, dialling from `endpoint` wherever `locate`
-    /// says its filer is. Nothing is dialled until it is needed; see
-    /// [`connect`](Self::connect).
+    /// A session for `volume`. It dials from `endpoint` to the filer address
+    /// that `locate` gives. It does not dial until a connection is necessary.
+    /// See [`connect`](Self::connect).
     pub fn new(endpoint: Endpoint, volume: VolumeName, locate: impl Locate + 'static) -> Self {
         Self {
             endpoint,
@@ -162,30 +164,30 @@ impl Session {
         }
     }
 
-    /// The volume the session is for.
+    /// The volume of the session.
     pub fn volume(&self) -> &VolumeName {
         &self.volume
     }
 
-    /// Makes sure there is a connection, and says what the filer permits
-    /// on it.
+    /// Makes sure that there is a connection, and returns the permissions
+    /// that the filer gives on it.
     pub async fn connect(&self) -> Result<Mode, Error> {
         self.welcome().await.map(|welcome| welcome.mode)
     }
 
-    /// Makes sure there is a connection, and gives the filer's welcome on
-    /// it: what it permits, and what it speaks.
+    /// Makes sure that there is a connection, and returns the welcome from
+    /// the filer: its permissions and its protocol revision.
     pub async fn welcome(&self) -> Result<Welcome, Error> {
         self.link().await.map(|(_, welcome)| welcome)
     }
 
-    /// Makes sure there is a connection, and says what its streams carry
-    /// the protocol in.
+    /// Makes sure that there is a connection, and returns the framing of
+    /// its streams.
     pub async fn framing(&self) -> Result<Framing, Error> {
         self.link().await.map(|(link, _)| link.framing())
     }
 
-    /// Fails unless the filer speaks protocol revision `needs`.
+    /// Fails if the filer does not support protocol revision `needs`.
     pub async fn require(&self, needs: u32) -> Result<(), Error> {
         match self.welcome().await?.revision() {
             has if has < needs => Err(Error::Outdated { has, needs }),
@@ -193,8 +195,8 @@ impl Session {
         }
     }
 
-    /// The connection in use, dialled and welcomed first where there is
-    /// none.
+    /// The current connection. If there is no connection, it dials and gets
+    /// a welcome first.
     async fn link(&self) -> Result<(Link, Welcome), Error> {
         let mut held = self.link.lock().await;
         if let Some((link, welcome)) = held.as_ref()
@@ -207,7 +209,7 @@ impl Session {
             .locate(&self.volume)
             .await
             .map_err(Error::Locate)?;
-        // The filer picks the first it speaks: an older one, plain.
+        // The filer selects the first ALPN that it supports. An older filer selects plain.
         let [preferred, fallbacks @ ..] = Framing::ALL;
         let options = ConnectOptions::new()
             .with_additional_alpns(fallbacks.map(|f| f.alpn().to_vec()).to_vec());
@@ -231,7 +233,7 @@ impl Session {
         Ok((link, welcome))
     }
 
-    /// Names the volume and reads the filer's welcome.
+    /// Sends the volume name and reads the welcome from the filer.
     async fn greet(link: &Link, volume: &VolumeName) -> Result<Welcome, Error> {
         let conn = link.connection();
         let greeted = async {
@@ -253,8 +255,8 @@ impl Session {
         };
         match greeted.await {
             Ok(welcome) => Ok(welcome),
-            // A filer that refuses says so by closing, which reads here as
-            // a broken stream; the close itself has the reason.
+            // A filer refuses by closing the connection. Here, that shows as
+            // a broken stream. The close contains the reason.
             Err(error) => Err(match timeout(CLOSE_GRACE, conn.closed()).await {
                 Ok(closed) => lost(closed),
                 Err(_) => error,
@@ -262,8 +264,8 @@ impl Session {
         }
     }
 
-    /// Forgets `conn` as the connection in use, unless another already
-    /// took its place.
+    /// Forgets `conn` as the current connection, unless a different
+    /// connection already replaced it.
     async fn drop_link(&self, conn: &Connection) {
         let mut held = self.link.lock().await;
         if held
@@ -274,7 +276,7 @@ impl Session {
         }
     }
 
-    /// One attempt at `request` over the connection in use.
+    /// Makes one attempt at `request` over the current connection.
     async fn attempt(&self, request: &Request) -> Result<Reply, Cut> {
         let unsent = |error| Cut { error, sent: false };
         let (link, _) = self.link().await.map_err(unsent)?;
@@ -294,9 +296,8 @@ impl Session {
         match answered.await {
             Ok(reply) => Ok(reply),
             Err(error) => {
-                // A stream that broke on its own leaves the connection
-                // standing; one that broke because the connection did
-                // has the reason there.
+                // If only the stream broke, the connection stays open. If
+                // the connection broke, the connection has the reason.
                 let error = match conn.close_reason() {
                     Some(closed) => {
                         self.drop_link(conn).await;
@@ -309,8 +310,8 @@ impl Session {
         }
     }
 
-    /// Carries out `request`, whatever the filer answers — an
-    /// [`Reply::Error`] included.
+    /// Does `request` and returns the reply from the filer, which can be a
+    /// [`Reply::Error`].
     pub async fn call(&self, request: Request) -> Result<Reply, Error> {
         match self.attempt(&request).await {
             Ok(reply) => Ok(reply),
@@ -322,7 +323,7 @@ impl Session {
         }
     }
 
-    /// Carries out a request that ends in a node's attributes.
+    /// Does a request whose reply is the attributes of a node.
     pub async fn attr(&self, request: Request) -> Result<Attr, Error> {
         match self.call(request).await? {
             Reply::Attr(attr) => Ok(attr),
@@ -330,7 +331,7 @@ impl Session {
         }
     }
 
-    /// Carries out a request that ends in nothing.
+    /// Does a request whose reply has no data.
     pub async fn done(&self, request: Request) -> Result<(), Error> {
         match self.call(request).await? {
             Reply::Done(_) => Ok(()),
@@ -338,7 +339,7 @@ impl Session {
         }
     }
 
-    /// Carries out a request that ends in file contents.
+    /// Does a request whose reply is file contents.
     pub async fn data(&self, request: Request) -> Result<ByteBuf, Error> {
         match self.call(request).await? {
             Reply::Data(data) => Ok(data),
@@ -346,7 +347,7 @@ impl Session {
         }
     }
 
-    /// Carries out a request that ends in a symlink's target.
+    /// Does a request whose reply is the target of a symlink.
     pub async fn link_target(&self, request: Request) -> Result<String, Error> {
         match self.call(request).await? {
             Reply::Link(target) => Ok(target),
@@ -354,7 +355,7 @@ impl Session {
         }
     }
 
-    /// Carries out a request that ends in a page of a listing.
+    /// Does a request whose reply is a page of a listing.
     pub async fn dir_page(&self, request: Request) -> Result<DirPage, Error> {
         match self.call(request).await? {
             Reply::Dir(page) => Ok(page),
@@ -362,7 +363,7 @@ impl Session {
         }
     }
 
-    /// Every entry of the directory `node`, in name order.
+    /// All entries of the directory `node`, in name order.
     pub async fn list(&self, node: NodeId) -> Result<Vec<DirEntry>, Error> {
         let mut entries: Vec<DirEntry> = Vec::new();
         loop {
@@ -373,7 +374,7 @@ impl Session {
                     limit: MAX_DIR_PAGE,
                 }))
                 .await?;
-            // A page that says more follow and brings none would never end.
+            // A page that has no entries but says that more follow would cause an endless loop.
             let more = page.more && !page.entries.is_empty();
             entries.extend(page.entries);
             if !more {
@@ -382,8 +383,8 @@ impl Session {
         }
     }
 
-    /// What the filer holds where each of `offers` would go, in their
-    /// order. [`MAX_OFFERS`](filer_proto::push::MAX_OFFERS) at most.
+    /// What the filer has at the destination of each of `offers`, in the
+    /// same order. A maximum of [`MAX_OFFERS`](filer_proto::push::MAX_OFFERS).
     pub async fn offers(&self, offers: Vec<Offer>) -> Result<Vec<Verdict>, Error> {
         self.require(1).await?;
         let count = offers.len();
@@ -393,11 +394,12 @@ impl Session {
         }
     }
 
-    /// Writes the file `put` names whole, from what `open` gives: exactly
-    /// `put.size` bytes of it, which the filer puts in place only once
-    /// they are all in. A put cut off with its connection is made again
-    /// once, from a fresh `open`: it replaces the file whole or not at
-    /// all, so making it twice is making it once.
+    /// Writes all of the file that `put` names, from the reader that `open`
+    /// returns. It sends exactly `put.size` bytes. The filer moves the file
+    /// into place only after it gets all the bytes. If the connection is
+    /// lost during the put, the put is sent again one time, from a new
+    /// `open`. A put replaces all of the file or nothing, so two puts have
+    /// the same result as one.
     pub async fn put<R: AsyncRead + Unpin>(
         &self,
         put: Put,
@@ -419,7 +421,7 @@ impl Session {
         }
     }
 
-    /// One attempt at `put` over the connection in use.
+    /// Makes one attempt at `put` over the current connection.
     async fn attempt_put<R: AsyncRead + Unpin>(
         &self,
         put: &Put,
@@ -440,8 +442,8 @@ impl Session {
             Err(PutCut::Cut(e)) => Some(e),
             Err(read @ PutCut::Read(_)) => return Err(read),
         };
-        // A filer that refuses part way stops the stream and answers at
-        // once, so its answer is read whether or not the bytes all went.
+        // A filer that refuses during the put stops the stream and replies
+        // immediately. Thus read the reply, also if not all bytes were sent.
         match read_frame::<Reply, _>(&mut recv).await {
             Ok(reply) => Ok(reply),
             Err(error) => Err(PutCut::Cut(match conn.close_reason() {
@@ -454,9 +456,9 @@ impl Session {
         }
     }
 
-    /// Writes everything `input` holds into the file `node` from its
-    /// start, a request at a time, and says how many bytes that was.
-    /// What the file held past them stays.
+    /// Writes all of `input` into the file `node` from the start of the
+    /// file, one request at a time. Returns the number of bytes written.
+    /// The bytes of the file after that point do not change.
     pub async fn write_all(
         &self,
         node: NodeId,
@@ -484,9 +486,9 @@ impl Session {
         }
     }
 
-    /// Finds the node at `path`, a `/`-separated walk down from the root.
-    /// Empty segments are skipped, so `/a//b/` is `a/b`; a segment that is
-    /// no name — `..` — is [`Errno::Invalid`].
+    /// Finds the node at `path`, which is a `/`-separated path from the root.
+    /// It skips empty segments, so `/a//b/` is `a/b`. A segment that is not
+    /// a name, such as `..`, gives [`Errno::Invalid`].
     pub async fn walk(&self, path: &str) -> Result<Attr, Error> {
         let mut at = self
             .attr(Request::GetAttr(filer_proto::fs::GetAttr {
@@ -506,8 +508,8 @@ impl Session {
     }
 }
 
-/// What a connection ending is called: the filer's reason where it gave
-/// one of the protocol's, the loss itself otherwise.
+/// The error for a closed connection. If the filer gave a protocol close
+/// code, the error is that reason. Otherwise, the error is the loss itself.
 fn lost(closed: ConnectionError) -> Error {
     match &closed {
         ConnectionError::ApplicationClosed(close) => {

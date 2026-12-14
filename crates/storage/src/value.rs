@@ -1,10 +1,10 @@
 //! Walks over an in-memory [`Value`] tree.
 //!
-//! Shared by backends that hold a namespace as one tree — [`MemStorage`]
-//! and the default [`Storage::resolve`] — so their semantics can't drift.
-//! A backend that stores the tree decomposed implements the same walk
-//! against its own layout and proves agreement with the
-//! [`conformance`](crate::conformance) suite.
+//! Backends that hold a namespace as one tree use these functions:
+//! [`MemStorage`] and the default [`Storage::resolve`]. Thus their semantics
+//! cannot become different. A backend that stores the tree decomposed
+//! implements the same walk on its own layout. The
+//! [`conformance`](crate::conformance) suite proves that it agrees.
 //!
 //! [`MemStorage`]: crate::MemStorage
 //! [`Storage::resolve`]: crate::Storage::resolve
@@ -25,7 +25,7 @@ pub fn kind(value: &Value) -> NodeKind {
     }
 }
 
-/// What `value` holds: nothing, a count, or the keys of a map.
+/// Returns the contents of `value`: nothing, a count, or the keys of a map.
 pub fn meta(value: &Value) -> ValueMeta {
     match value {
         Value::Map(entries) => ValueMeta::Map {
@@ -38,7 +38,7 @@ pub fn meta(value: &Value) -> ValueMeta {
     }
 }
 
-/// Walks `path` from `root`, reporting how far it got.
+/// Walks `path` from `root` and reports how far the walk got.
 pub fn resolve(root: &Value, path: &[Subkey]) -> Resolution {
     path.iter()
         .enumerate()
@@ -63,7 +63,7 @@ pub fn resolve(root: &Value, path: &[Subkey]) -> Resolution {
 /// # Panics
 ///
 /// The op's contract is that the caller [`resolve`]d the path and found it
-/// legal; a path that isn't is a broken invariant, not an error.
+/// legal. A path that is not legal is a broken invariant, not an error.
 pub fn set_at(root: &mut Value, path: &SubkeyPath, value: Option<Value>) {
     let (last, parents) = path
         .as_ref()
@@ -86,7 +86,7 @@ pub fn set_at(root: &mut Value, path: &SubkeyPath, value: Option<Value>) {
                 .expect("SetAt is pre-validated: the index is in bounds") = value;
         }
         (Value::Array(array), Subkey::Index(index), None) => {
-            // Vec::remove panics out of bounds, which is the contract here.
+            // Vec::remove panics out of bounds. The contract requires this.
             array.remove(*index as usize);
         }
         _ => unreachable!("SetAt is pre-validated: the parent's shape matches the segment"),
@@ -99,13 +99,13 @@ pub fn set_at(root: &mut Value, path: &SubkeyPath, value: Option<Value>) {
 /// # Panics
 ///
 /// The op's contract is that the caller [`resolve`]d the path and found it
-/// legal; a path that isn't is a broken invariant, not an error.
+/// legal. A path that is not legal is a broken invariant, not an error.
 pub fn amend_at(root: &mut Value, path: Option<&SubkeyPath>, op: AmendOp) {
     let segments = path.map_or(&[][..], |path| path.as_ref());
     match op {
         AmendOp::AppendEntry(entry) => {
             let target = match segments.split_last() {
-                // No path: the namespace's whole value is the array.
+                // No path: the array is the whole value of the namespace.
                 None => root,
                 Some((last, parents)) => {
                     let parent = walk_mut(root, parents)
@@ -148,7 +148,7 @@ pub fn amend_at(root: &mut Value, path: Option<&SubkeyPath>, op: AmendOp) {
     }
 }
 
-/// Walks `path` from `root`, yielding the value it addresses.
+/// Walks `path` from `root` and returns the value it addresses.
 pub fn walk<'a>(root: &'a Value, path: &[Subkey]) -> Option<&'a Value> {
     path.iter()
         .try_fold(root, |value, segment| match (value, segment) {
@@ -158,7 +158,7 @@ pub fn walk<'a>(root: &'a Value, path: &[Subkey]) -> Option<&'a Value> {
         })
 }
 
-/// Walks `path` from `root`, yielding the value it addresses.
+/// Walks `path` from `root` and returns the value it addresses.
 fn walk_mut<'a>(root: &'a mut Value, path: &[Subkey]) -> Option<&'a mut Value> {
     path.iter()
         .try_fold(root, |value, segment| match (value, segment) {
@@ -184,9 +184,9 @@ mod tests {
         ))
     }
 
-    /// A key is an atom to the walk: it has fields, but no subkey reaches
-    /// them, so descending into one is a mismatch like stepping through
-    /// any other leaf.
+    /// The walk treats a key as an atom. A key has fields, but no subkey
+    /// addresses them. Thus a step into a key is a mismatch, as a step
+    /// through any other leaf is.
     #[test]
     fn a_path_cannot_descend_into_a_key() {
         assert_eq!(kind(&key_value()), NodeKind::Leaf);

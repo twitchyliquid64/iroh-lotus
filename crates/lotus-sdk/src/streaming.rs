@@ -1,4 +1,4 @@
-//! The answers to a request that answers more than once.
+//! The responses to a request that gets more than one response.
 
 use core::{
     pin::Pin,
@@ -13,9 +13,9 @@ use crate::Error;
 
 /// The responses to one request, as the daemon sends them.
 ///
-/// Dropping it hangs up the connection, which is how the daemon learns a
-/// client has stopped listening: a watch ends the moment its `Streaming`
-/// goes away.
+/// A drop of this value closes the connection. Thus the daemon knows that the
+/// client stopped listening. A watch ends immediately when its `Streaming` is
+/// dropped.
 #[derive(Debug)]
 pub struct Streaming<M: Method> {
     call: Call<UnixStream, M>,
@@ -26,12 +26,13 @@ impl<M: Method> Streaming<M> {
         Self { call }
     }
 
-    /// The next response, or `None` once the daemon has finished answering.
+    /// Returns the next response, or `None` after the daemon sends its last
+    /// response.
     pub async fn next(&mut self) -> Result<Option<M::Response>, Error> {
         self.call.next().await.map_err(Error::Rpc)
     }
 
-    /// Every response still to come, or the first error.
+    /// Returns all remaining responses, or the first error.
     pub async fn collect(self) -> Result<Vec<M::Response>, Error> {
         StreamExt::collect(self).await
     }

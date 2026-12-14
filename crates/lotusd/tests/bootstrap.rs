@@ -1,6 +1,7 @@
-//! Joining a cluster from a blank state directory, end to end over real
-//! iroh endpoints on an in-memory network: the invite issued on a running
-//! node, the pull, the admission, and the node serving afterwards.
+//! End-to-end tests of a join to a cluster from a blank state directory, over
+//! real iroh endpoints on an in-memory network. The tests cover the invite
+//! that a running node issues, the pull, the admission, and the new node as
+//! it serves.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,12 +27,12 @@ use wire::{
     msg::{Namespace, NamespaceKey, SetNamespace, Value},
 };
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The maximum time for a step before the test fails as hung. The value is
+/// large because it only limits a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(10);
 
-/// An endpoint on `network` under `secret`, bound as the daemon binds
-/// its own: no sockets, no relay, the network's own address lookup.
+/// An endpoint on `network` with `secret`, bound as the daemon binds its own
+/// endpoint: no sockets, no relay, and the address lookup of the network.
 async fn endpoint(network: &TestNetwork, secret: iroh::SecretKey) -> Endpoint {
     let transport = network.create_transport(secret.public()).unwrap();
     Endpoint::builder(presets::Minimal)
@@ -45,22 +46,23 @@ async fn endpoint(network: &TestNetwork, secret: iroh::SecretKey) -> Endpoint {
         .unwrap()
 }
 
-/// A running node: its server, and the endpoint peers reach it on.
+/// A running node: its server, and the endpoint on which peers connect to it.
 struct Node {
     handle: ServerHandle,
     _join: JoinHandle<()>,
     id: KeyId,
-    /// The key it signs the envelopes these tests write with.
+    /// The key with which the node signs the envelopes that these tests write.
     keys: NodeKeys,
     _dir: TempDir,
 }
 
 impl Node {
-    /// Starts a server over `core`, serving peers on `endpoint` if given.
+    /// Starts a server over `core`. If `endpoint` is given, the server serves
+    /// peers on it.
     async fn start(dir: TempDir, core: Core, endpoint: Option<Endpoint>) -> Self {
         let id = core.key_id();
         let keys = core.keys().clone();
-        // Short name on purpose: a unix socket path has to fit in SUN_LEN.
+        // The name is short because a unix socket path must fit in SUN_LEN.
         let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
         let server = Server::new(core, listener).unwrap();
         let server = match &endpoint {
@@ -77,7 +79,7 @@ impl Node {
         }
     }
 
-    /// A fresh single-node cluster on `network`.
+    /// A new single-node cluster on `network`.
     async fn founder(network: &TestNetwork) -> Self {
         let dir = TempDir::new().unwrap();
         let core = Core::create_in_state_dir(dir.path().to_path_buf(), IfInitialized::Fail)
@@ -87,7 +89,7 @@ impl Node {
         Self::start(dir, core, Some(endpoint)).await
     }
 
-    /// Extends this node's chain by one envelope, returning the new head.
+    /// Extends the chain of this node by one envelope, and returns the new head.
     async fn extend(&self, label: &str) -> EnvelopeDigest {
         let prev = self.handle.head().await.unwrap();
         let envelope = self.sign(Envelope::new(Msg::SetNamespace(SetNamespace {
@@ -102,13 +104,13 @@ impl Node {
         head
     }
 
-    /// The node's signature over `envelope`: the chain takes no envelope
-    /// without one.
+    /// Adds the signature of the node to `envelope`. The chain accepts no
+    /// envelope without a signature.
     fn sign(&self, envelope: Envelope) -> Envelope {
         self.keys.sign(envelope).unwrap()
     }
 
-    /// Writes `label` signed by this node's own key.
+    /// Writes `label`, signed by the key of this node.
     async fn write(&self, label: &str) -> EnvelopeDigest {
         self.handle
             .weak_write(WeakWrite::Set(WeakSet {
@@ -121,7 +123,7 @@ impl Node {
             .digest
     }
 
-    /// Waits until this node stands at `head`.
+    /// Waits until the head of this node is `head`.
     async fn wait_for_head(&self, head: EnvelopeDigest) {
         timeout(GRACE, async {
             while self.handle.head().await.unwrap() != head {
@@ -141,7 +143,7 @@ impl Node {
     }
 }
 
-/// A blank node with its keys laid down and its endpoint on `network`,
+/// A blank node with its keys written and its endpoint on `network`. It is
 /// ready to join.
 struct Blank {
     dir: TempDir,
@@ -177,9 +179,9 @@ impl Blank {
     }
 }
 
-/// A sponsor that compacted its `Init` away still takes a joiner: the
-/// invite pins the cut, and the welcome carries the checkpoint the pruned
-/// history folded down to.
+/// A sponsor that compacted away its `Init` still accepts a joining node. The
+/// invite pins the cut. The welcome contains the checkpoint of the state of
+/// the pruned history.
 #[tokio::test]
 async fn a_blank_node_joins_a_compacted_sponsor() {
     let network = TestNetwork::new();
@@ -199,8 +201,8 @@ async fn a_blank_node_joins_a_compacted_sponsor() {
         })
         .unwrap();
     }
-    // Compact the `Init` away: only the two newest envelopes stay. The
-    // cutoff is far future so the test needn't wait out the real floor.
+    // Compact away the `Init`. Only the two newest envelopes stay. The
+    // cutoff is far in the future, so the test does not wait for the real floor.
     let compacted = core
         .compact_before(
             StoredAt::from_timestamp_millis(4_102_444_800_000),
@@ -239,7 +241,7 @@ async fn a_blank_node_joins_and_is_admitted() {
     let b = Blank::new(&network).await;
     let joined = b.join(&invite).await.unwrap();
 
-    // The admission moved the sponsor's head past `head`; b stands there.
+    // The admission moved the head of the sponsor after `head`. b has that head.
     let admitted_head = a.handle.head().await.unwrap();
     assert_ne!(admitted_head, head);
     assert_eq!(joined.core.head(), admitted_head);
@@ -253,8 +255,9 @@ async fn a_blank_node_joins_and_is_admitted() {
     assert_eq!(nodes[&b.keys.key_id()].id, b.endpoint.id());
 }
 
-/// Once joined, the node is an ordinary member: the sponsor dials it off
-/// the listing, changes flow both ways, and what it signs is trusted.
+/// After the join, the node is an ordinary member. The sponsor dials it from
+/// the listing, changes go in the two directions, and the cluster trusts the
+/// envelopes that it signs.
 #[tokio::test]
 async fn a_joined_node_serves_as_a_member() {
     let network = TestNetwork::new();
@@ -341,8 +344,8 @@ async fn an_expired_invite_is_refused() {
     );
 }
 
-/// The invite pins the root; a sponsor handing over any other chain is
-/// caught before a byte of it is stored.
+/// The invite pins the root. If a sponsor sends a different chain, the joining
+/// node finds the error before it stores a byte of the chain.
 #[tokio::test]
 async fn a_root_other_than_the_pinned_one_is_refused_by_the_joiner() {
     let network = TestNetwork::new();
@@ -379,8 +382,9 @@ async fn a_node_serving_no_peers_cannot_invite() {
     );
 }
 
-/// An admission is one node's signature; a ledger that demands more than
-/// this node's key carries refuses the invite before anyone pulls.
+/// An admission has the signature of one node. If the ledger requires more
+/// weight than the key of this node has, the node refuses the invite before
+/// a pull starts.
 #[tokio::test]
 async fn a_node_that_cannot_sign_alone_cannot_invite() {
     let network = TestNetwork::new();
@@ -391,7 +395,7 @@ async fn a_node_that_cannot_sign_alone_cannot_invite() {
             prev,
             key: NamespaceKey::try_new(MIN_ENVELOPE_WEIGHT_KEY).unwrap(),
             namespace: Namespace {
-                // The founding key weighs 2.
+                // The founding key has weight 2.
                 value: Value::Int(5),
             },
         })))])
@@ -406,8 +410,9 @@ async fn a_node_that_cannot_sign_alone_cannot_invite() {
     );
 }
 
-/// The invite survives its text form: what the sponsor issues is what
-/// `lotusd bootstrap` reads back off the command line.
+/// The invite is unchanged after a conversion to text and back. `lotusd
+/// bootstrap` reads from the command line the same invite that the sponsor
+/// issues.
 #[tokio::test]
 async fn an_invite_joins_from_its_text_form() {
     let network = TestNetwork::new();
@@ -440,8 +445,8 @@ async fn a_prepared_join_can_be_retried_after_a_failure() {
             .is_err()
     );
 
-    // Fresh keys, same directory: nothing from the failed attempt is in
-    // the way.
+    // New keys, same directory: no data from the failed attempt prevents the
+    // new attempt.
     let keys = Core::prepare_join(dir.path().to_path_buf(), IfInitialized::Fail)
         .await
         .unwrap();

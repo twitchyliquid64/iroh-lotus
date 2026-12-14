@@ -1,36 +1,37 @@
-//! Sampling and matching canonical paths.
+//! Samples and matches canonical paths.
 //!
-//! A locator is the puller's canonical path sampled newest-first at
-//! exponentially widening offsets, dense near the head where the split is
-//! likely and sparse toward the root. The server answers with the newest
-//! entry on its own canonical path; the spacing can overshoot the true
-//! divergence point, which only costs re-streamed duplicates —
-//! `Chain::insert_batch` folds past them — so one round of negotiation is
-//! always enough.
+//! A locator is a sample of the canonical path of the puller, newest first.
+//! The offsets increase exponentially. Thus the samples are dense near the
+//! head, where the split is probable, and sparse near the root. The server
+//! replies with the newest entry that is on its own canonical path. Because
+//! of the spacing, this entry can be before the true divergence point. The
+//! only cost is duplicates that the server streams again, and
+//! `Chain::insert_batch` skips them. Thus one round of negotiation is
+//! always sufficient.
 //!
-//! Both helpers stream: they consume a walk of the canonical path in one
-//! pass and hold O([`MAX_LOCATOR_LEN`]) beyond it, so a caller never has
-//! to materialize the whole path. The walk itself still costs one parent
-//! lookup per envelope — bounding *that* is a storage index's job, not
-//! this module's.
+//! Both helpers stream. They consume a walk of the canonical path in one
+//! pass and keep only O([`MAX_LOCATOR_LEN`]) entries. Thus a caller never
+//! has to load the whole path. The walk still does one parent lookup for
+//! each envelope. A storage index must limit that cost, not this module.
 
 use std::collections::HashSet;
 
 use wire::EnvelopeDigest;
 
-/// The most entries a locator may carry: offsets 0, 1, 2, 4, … plus the
-/// root cover a path of 2^62 envelopes within it.
+/// The maximum number of entries in a locator. With this limit, offsets
+/// 0, 1, 2, 4, … plus the root cover a path of 2^62 envelopes.
 pub const MAX_LOCATOR_LEN: usize = 64;
 
-/// Whether a locator samples the entry this many envelopes behind the
-/// head.
+/// Whether a locator samples the entry at this number of envelopes behind
+/// the head.
 fn sampled(offset: usize) -> bool {
     offset == 0 || offset.is_power_of_two()
 }
 
-/// Samples `path` — a walk of the canonical chain, newest first — at
-/// offsets 0, 1, 2, 4, 8, …, always ending on the walk's last entry (the
-/// oldest this node holds). One pass; empty in, empty out.
+/// Samples `path`, a walk of the canonical chain with the newest first. It
+/// samples at offsets 0, 1, 2, 4, 8, …. The sample always ends with the last
+/// entry of the walk, which is the oldest entry that this node has. It uses
+/// one pass. An empty walk gives an empty sample.
 pub fn sample(path: impl IntoIterator<Item = EnvelopeDigest>) -> Vec<EnvelopeDigest> {
     let mut samples = Vec::new();
     let mut last = None;
@@ -48,13 +49,15 @@ pub fn sample(path: impl IntoIterator<Item = EnvelopeDigest>) -> Vec<EnvelopeDig
     samples
 }
 
-/// The newest locator entry on `path` — this node's canonical walk,
-/// newest first — which is the split point a server streams from; `None`
-/// when the chains share nothing. One pass, ending at the first hit.
+/// Returns the newest locator entry on `path`, the canonical walk of this
+/// node with the newest first. This is the split point that a server streams
+/// from. Returns `None` when the chains have no common entry. It uses one
+/// pass, and stops at the first match.
 ///
-/// The first hit *is* the newest: entries on both chains lie in their
-/// shared history, where a tree's root-ward paths coincide, so both sides
-/// order them identically — however the puller ordered its locator.
+/// The first match *is* the newest. Entries that are on both chains are in
+/// their shared history. There, the paths toward the root of a tree are the
+/// same, so both sides put the entries in the same order. The order of the
+/// locator from the puller has no effect.
 pub fn split(
     locator: &[EnvelopeDigest],
     path: impl IntoIterator<Item = EnvelopeDigest>,
@@ -67,7 +70,7 @@ pub fn split(
 mod tests {
     use super::*;
 
-    /// Distinct digests to stand in for a canonical path.
+    /// Distinct digests that the tests use as a canonical path.
     fn path(len: usize) -> Vec<EnvelopeDigest> {
         (0..len)
             .map(|n| {
@@ -83,7 +86,7 @@ mod tests {
         assert_eq!(sample([]), Vec::new());
     }
 
-    /// A one-entry path — a node at its root — is just that entry.
+    /// A path with one entry (a node at its root) gives a locator with that entry only.
     #[test]
     fn a_root_only_path_samples_itself() {
         let path = path(1);
@@ -93,7 +96,7 @@ mod tests {
     #[test]
     fn short_paths_sample_densely() {
         let path = path(4);
-        // Offsets 0, 1, 2 then the last entry 3.
+        // Offsets 0, 1, 2, then the last entry 3.
         assert_eq!(sample(path.clone()), path);
     }
 
@@ -108,8 +111,7 @@ mod tests {
         assert_eq!(sampled, want);
     }
 
-    /// When the root itself lands on a power-of-two offset it appears
-    /// once, not twice.
+    /// When the root is at a power-of-two offset, it occurs once, not twice.
     #[test]
     fn the_root_is_never_duplicated() {
         let path = path(5); // offsets 0, 1, 2 then last = 4, itself a power of two
@@ -126,8 +128,8 @@ mod tests {
         assert_eq!(sampled.last(), path.last(), "the root is always sampled");
     }
 
-    /// The walk stops at the first hit, which the shared-history argument
-    /// makes the newest common sample.
+    /// The walk stops at the first match. Because of the shared history,
+    /// this is the newest common sample.
     #[test]
     fn split_takes_the_newest_hit() {
         let path = path(10);
@@ -138,8 +140,8 @@ mod tests {
         assert_eq!(at, Some(path[4]), "offset 4 is the newest common sample");
     }
 
-    /// A shuffled locator changes nothing: the split is decided by the
-    /// path's own order, so a puller cannot steer it.
+    /// A shuffled locator gives the same result. The order of the path sets
+    /// the split, so a puller cannot change it.
     #[test]
     fn split_ignores_locator_order() {
         let path = path(10);

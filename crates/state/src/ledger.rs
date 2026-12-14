@@ -1,4 +1,4 @@
-//! The state a chain of envelopes folds down to.
+//! The state that a chain of envelopes folds down to.
 
 use std::{
     borrow::Cow,
@@ -19,108 +19,119 @@ use schema::{Local, Standing, parse_set};
 
 use crate::{ApplyError, Error, Schema, SchemaSetError, TrustedKeysError, ValueError};
 
-/// The reserved namespace holding the minimum number of minutes every
-/// node must keep a message before it is eligible for compaction. Writes
-/// are validated: the value must be a [`Value::Int`] that is positive
-/// and fits a `u32`. Absent, the [`DEFAULT_MIN_KEEP_MINUTES`] applies.
+/// The reserved namespace that contains the minimum number of minutes that
+/// every node must keep a message before compaction can remove it. Writes
+/// are validated: the value must be a [`Value::Int`] that is positive and
+/// fits a `u32`. If the namespace is absent, [`DEFAULT_MIN_KEEP_MINUTES`]
+/// applies.
 ///
-/// The determination that enough time has passed MUST be relative to a
-/// local time source, and/or using a signed timestamp.
+/// The check that enough time has passed MUST use a local time source,
+/// a signed timestamp, or both.
 pub const MIN_KEEP_MINUTES_KEY: &str = "_lotus_min_keep_minutes";
 
-/// The compaction floor in force when a chain never set
+/// The compaction floor that applies if a chain never set
 /// [`MIN_KEEP_MINUTES_KEY`]: five days.
 pub const DEFAULT_MIN_KEEP_MINUTES: u32 = 5 * 24 * 60;
 
-/// The reserved namespace holding the least verified signature weight an
-/// envelope must carry to apply. Writes are validated: the value must be
-/// a [`Value::Int`] that is non-negative and fits a `u32`. Absent — or
-/// zero — nothing is required.
+/// The reserved namespace that contains the minimum verified signature
+/// weight that an envelope must have to apply. Writes are validated: the
+/// value must be a [`Value::Int`] that is non-negative and fits a `u32`. If
+/// the namespace is absent or zero, no weight is required.
 ///
-/// The threshold in force is the one at an envelope's *parent*, so
-/// raising it only binds what comes after. Raise it beyond what the
-/// trusted key set can produce and the chain accepts nothing further:
-/// the ledger will not second-guess an operator here.
+/// The threshold that applies is the threshold at the *parent* of an
+/// envelope. Thus an increase applies only to the envelopes after it. If
+/// the threshold is more than the trusted key set can supply, the chain
+/// accepts no more envelopes. The ledger does not override the operator here.
 pub const MIN_ENVELOPE_WEIGHT_KEY: &str = "_lotus_min_envelope_weight";
 
-/// The reserved namespace holding the fewest distinct keys that must have
-/// verifiably signed an envelope for it to apply. Writes are validated:
-/// the value must be a [`Value::Int`] that is non-negative and fits a
-/// `u32`. Absent — or zero — nothing is required.
+/// The reserved namespace that contains the minimum number of distinct
+/// keys that must have verifiably signed an envelope for it to apply.
+/// Writes are validated: the value must be a [`Value::Int`] that is
+/// non-negative and fits a `u32`. If the namespace is absent or zero, no
+/// signatures are required.
 ///
-/// Distinct keys, not signatures: a key signing twice does not clear a
-/// threshold of two. Weight and count are separate knobs — one heavy
-/// signer can outweigh two light ones, but cannot stand in for them.
+/// The count is of distinct keys, not of signatures: a key that signs two
+/// times does not meet a threshold of two. Weight and count are separate
+/// settings. One heavy signer can have more weight than two light signers,
+/// but it does not replace them in the count.
 pub const MIN_ENVELOPE_SIGNATURES_KEY: &str = "_lotus_min_envelope_signatures";
 
-/// The reserved namespace holding the keys whose signatures the ledger
-/// verifies signatures against: a [`Value::Map`] from a key's id, in
-/// [`Value::Key`] it names. Writes are validated — every entry must be a
-/// key filed under its own id. Absent, nothing is trusted.
+/// The reserved namespace that contains the keys that the ledger verifies
+/// signatures against: a [`Value::Map`] from the id of a key to the
+/// [`Value::Key`] that the id names. Writes are validated: every entry must
+/// be a key filed under its own id. If the namespace is absent, no key is
+/// trusted.
 ///
-/// A map rather than an array so a signature's key is one O(path) lookup
-/// and a single key can be added or revoked without rewriting the set.
+/// The set is a map, not an array. Thus the key of a signature is one
+/// O(path) lookup, and one key can be added or revoked without a rewrite of
+/// the set.
 ///
-/// A signer's weight is read from the set standing at an envelope's
-/// *parent*, which is fixed by its `prev` — so an envelope's weight is
-/// the same on every node and can never go stale.
+/// The weight of a signer is read from the set at the *parent* of an
+/// envelope, and the `prev` of the envelope fixes that parent. Thus the
+/// weight of an envelope is the same on every node and never becomes stale.
 pub const TRUSTED_KEYS_KEY: &str = "_lotus_trusted_keys";
 
-/// The reserved namespace describing nodes known to the cluster: a
-/// [`Value::Map`] from a node's key id, in hex, to a map holding at least
-/// its iroh address under `iroh`. Writes are validated.
+/// The reserved namespace that describes the nodes that the cluster knows:
+/// a [`Value::Map`] from the key id of a node, in hex, to a map. That map
+/// contains at least the iroh address of the node under `iroh`. Writes are
+/// validated.
 pub const CLUSTER_NODES_KEY: &str = "_lotus_nodes";
 
-/// The reserved namespace holding the schemas other namespaces are held
-/// to: a [`Value::Map`] from a namespace's name to its [`Schema`], spelled
-/// as a value. Writes are validated twice over — every entry must be a
-/// schema, and the namespace an added or changed entry names must already
-/// satisfy it — so a namespace with a schema conforms to it at every
-/// head. Absent, or holding no entry for a namespace, nothing is
-/// required of it.
+/// The reserved namespace that contains the schemas for other namespaces:
+/// a [`Value::Map`] from the name of a namespace to its [`Schema`], written
+/// as a value. Writes are validated in two ways:
+///  - Every entry must be a schema.
+///  - The namespace that an added or changed entry names must already
+///    conform to the schema.
 ///
-/// The schema in force is the one at an envelope's *parent*. An absent
-/// namespace satisfies any schema, and the reserved `_lotus_` namespaces
-/// keep their baked-in rules: an entry naming one is refused.
+/// Thus a namespace with a schema conforms to it at every head. If this
+/// namespace is absent, or has no entry for a namespace, that namespace has
+/// no requirements.
+///
+/// The schema that applies is the schema at the *parent* of an envelope.
+/// An absent namespace conforms to all schemas. The reserved `_lotus_`
+/// namespaces keep their built-in rules: an entry that names one of them is
+/// refused.
 pub const SCHEMA_KEY: &str = schema::SCHEMA_KEY;
 
-/// The field of a node's [`CLUSTER_NODES_KEY`] entry naming it for people.
+/// The field in the [`CLUSTER_NODES_KEY`] entry of a node that contains the
+/// name of the node for people.
 ///
-/// Read leniently and never validated: anything but a non-empty string
-/// is no name. Validating it would refuse writes nodes from before the
-/// field already accept — a chain split.
+/// The field is read leniently and never validated: a value that is not a
+/// non-empty string is not a name. Validation would refuse writes that
+/// older nodes, which do not know the field, accept. That causes a chain
+/// split.
 pub const NODE_NAME_FIELD: &str = "name";
 
-/// One node as the cluster lists it.
+/// One node, as the cluster lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterNode {
-    /// How to reach it.
+    /// The address of the node.
     pub addr: iroh::EndpointAddr,
-    /// What people call it, when its entry says.
+    /// The name of the node for people, if its entry has one.
     pub name: Option<String>,
 }
 
-/// The ledger, as of some position in the chain.
+/// The ledger at a position in the chain.
 ///
-/// A ledger is a cursor: nothing but the head it stands at. State lives
-/// in the [`Storage`] each operation is handed, where it is addressed by
-/// head — so any number of ledgers can drive one store at once, and
-/// copying a ledger is how a chain forks in place. Applying an envelope
-/// touches only what the envelope addresses, never the whole state. Even
-/// the ledger's config is just state, stored under reserved `_lotus_`
-/// namespaces.
+/// A ledger is a cursor: it contains only its head. The state is in the
+/// [`Storage`] that each operation gets, and the storage addresses state by
+/// head. Thus many ledgers can use one store at the same time, and a copy
+/// of a ledger forks the chain in place. An apply touches only the state
+/// that the envelope addresses, never the whole state. The config of the
+/// ledger is also state, stored under reserved `_lotus_` namespaces.
 ///
-/// A ledger must only be used with the store it was opened from; a store
-/// treats an unknown head as a broken invariant, not an error.
+/// Use a ledger only with the store that it was opened from. A store
+/// treats an unknown head as a broken invariant, not as an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ledger {
     head: EnvelopeDigest,
 }
 
 impl Ledger {
-    /// Opens a ledger from the `Init` envelope that starts a chain,
-    /// installing its checkpoint's namespaces in `storage`. Chains
-    /// already in the store are left alone.
+    /// Opens a ledger from the `Init` envelope that starts a chain, and
+    /// installs the namespaces of its checkpoint in `storage`. Chains that
+    /// are already in the store do not change.
     pub fn init<S: Storage>(storage: &mut S, envelope: &Envelope) -> Result<Self, Error<S::Error>> {
         match envelope.payload() {
             Msg::Init(init) => {
@@ -136,9 +147,9 @@ impl Ledger {
         }
     }
 
-    /// Reopens a ledger standing at `head`. Any version the store still
-    /// holds works, so an old head opens a historical view — readable,
-    /// and appendable as a fork.
+    /// Reopens a ledger at `head`. Any version in the store works. Thus an
+    /// old head opens a historical view, which a caller can read and can
+    /// extend as a fork.
     pub fn open<S: Storage>(storage: &S, head: EnvelopeDigest) -> Result<Self, Error<S::Error>> {
         storage
             .contains_version(head)
@@ -147,8 +158,9 @@ impl Ledger {
             .ok_or(Error::UnknownHead(head))
     }
 
-    /// Opens a ledger at `envelope`'s digest, installing `state` into storage. This
-    /// bootstraps operation from this head & state without the rest of the chain.
+    /// Opens a ledger at the digest of `envelope`, and installs `state` into
+    /// storage. The ledger then starts from this head and state without the
+    /// rest of the chain.
     pub fn adopt<S: Storage>(
         storage: &mut S,
         envelope: &Envelope,
@@ -185,13 +197,13 @@ impl Ledger {
 
     /// Advances the ledger by one envelope.
     ///
-    /// The envelope must chain onto the current [`head`](Ledger::head).
-    /// Everything is validated before the one commit, so a rejected
-    /// envelope cannot half-apply. The version at the previous head is
-    /// kept — other ledgers may be standing on it.
+    /// The envelope must chain onto the current [`head`](Ledger::head). All
+    /// validation occurs before the single commit, so a rejected envelope
+    /// cannot apply partially. The version at the previous head stays,
+    /// because other ledgers can be at it.
     ///
-    /// The envelope must already have been validated and carry a validation
-    /// status, such as via an earlier call to verify_envelope.
+    /// The envelope must already be validated and have a validation status,
+    /// for example from an earlier call to verify_envelope.
     pub fn apply<S: Storage>(
         &mut self,
         storage: &mut S,
@@ -212,7 +224,7 @@ impl Ledger {
 
         let op = match msg {
             // Unreachable: Init is the only variant without a prev digest,
-            // so the check above has already rejected it.
+            // and the check above already rejected it.
             Msg::Init(_) => return Err(ApplyError::UnexpectedInit),
             Msg::SetNamespace(set) => NamespaceOp::Put(set.key.clone(), set.namespace.clone()),
             Msg::SetNamespaceKey(set) => self.validate_set_key(storage, set)?,
@@ -233,13 +245,13 @@ impl Ledger {
         Ok(())
     }
 
-    /// Checks a `SetNamespaceKey` against the store, yielding the op that
-    /// commits it. Nothing is written here.
+    /// Checks a `SetNamespaceKey` against the store, and returns the op that
+    /// commits it. This method writes nothing.
     ///
-    /// Every step of the path must already exist — nothing is created
-    /// along the way except a fresh leaf under an existing map, so a
-    /// typo'd path is refused rather than quietly building a second copy
-    /// of the data beside the real one.
+    /// Every step of the path must already exist. The only thing that a set
+    /// can create is a new leaf under an existing map. Thus a path with a typo
+    /// is refused, and it does not silently make a second copy of the data
+    /// beside the real data.
     fn validate_set_key<S: Storage>(
         &self,
         storage: &S,
@@ -253,11 +265,11 @@ impl Ledger {
             .ok_or_else(|| ApplyError::UnknownNamespace(set.key.clone()))?;
 
         match resolution {
-            // The path addresses an existing value: a set overwrites it,
+            // The path addresses an existing value: a set overwrites it, and
             // a clear removes it.
             Resolution::Node(_) => {}
-            // The only legal absence: a fresh key set into a map. The
-            // segment's shape matched the map, or this would be Mismatch.
+            // The only legal absence: a new key set into a map. The shape of
+            // the segment matched the map. If it did not, this would be Mismatch.
             Resolution::Missing {
                 depth,
                 at: NodeKind::Map,
@@ -273,25 +285,25 @@ impl Ledger {
         })
     }
 
-    /// Checks an `AmendNamespaceKey` against the store, yielding the op
-    /// that commits it. Nothing is written here.
+    /// Checks an `AmendNamespaceKey` against the store, and returns the op
+    /// that commits it. This method writes nothing.
     ///
-    /// An append lands on an existing array, or creates a one-entry array
-    /// as a fresh key under an existing map — nothing else is conjured,
-    /// same as [`validate_set_key`](Ledger::validate_set_key). An
-    /// increment lands on an existing integer only, its bounds must not
-    /// be inverted, and the sum must clamp or stay inside `i64`. A
-    /// delete-matching lands on an existing map or array, and may match
-    /// none of its entries — it is idempotent by design. No path at all
-    /// amends the namespace's value itself.
+    ///  - An append goes onto an existing array, or creates a one-entry array
+    ///    as a new key under an existing map. It creates nothing else, the
+    ///    same as [`validate_set_key`](Ledger::validate_set_key).
+    ///  - An increment goes only onto an existing integer. Its bounds must
+    ///    not be inverted, and the sum must clamp or stay inside `i64`.
+    ///  - A delete-matching goes onto an existing map or array. It can match
+    ///    none of the entries: it is idempotent by design.
+    ///  - An amend without a path amends the value of the namespace itself.
     fn validate_amend_key<S: Storage>(
         &self,
         storage: &S,
         amend: &AmendNamespaceKey,
     ) -> Result<NamespaceOp, ApplyError<S::Error>> {
         let segments = amend.path.as_ref().map_or(&[][..], |path| path.as_ref());
-        // A pathless amend resolves the root, which always exists — so a
-        // Missing or Mismatch walked at least one segment.
+        // An amend without a path resolves the root, which always exists.
+        // Thus a Missing or Mismatch walked at least one segment.
         let miss = |miss: Miss| {
             let path = amend
                 .path
@@ -311,8 +323,8 @@ impl Ledger {
 
         match (&amend.op, resolution) {
             (AmendOp::AppendEntry(_), Resolution::Node(NodeKind::Array)) => {}
-            // The only legal absence: an append creating its array as a
-            // fresh key under an existing map.
+            // The only legal absence: an append that creates its array as a
+            // new key under an existing map.
             (
                 AmendOp::AppendEntry(_),
                 Resolution::Missing {
@@ -330,7 +342,7 @@ impl Ledger {
                         path: amend.path.clone(),
                     });
                 }
-                // A leaf isn't enough — the resolution can't tell an
+                // A leaf is not sufficient. The resolution cannot tell an
                 // integer from a string, so read the value itself.
                 let value = storage
                     .value_at(self.head, &amend.key, segments)
@@ -341,9 +353,9 @@ impl Ledger {
                             key: amend.key.clone(),
                             path: amend.path.clone(),
                         })?;
-                        // Only a root increment can change the value a
-                        // namespace rule judges: today's rules all
-                        // constrain leaf-rooted namespaces.
+                        // Only a root increment can change a value that a
+                        // namespace rule judges. All current rules apply
+                        // to namespaces whose root is a leaf.
                         if segments.is_empty() {
                             Self::validate_value(&amend.key, &Value::Int(sum))?;
                         }
@@ -383,11 +395,12 @@ impl Ledger {
         self.head
     }
 
-    /// The compaction floor in force at the ledger's position, read from
-    /// the reserved [`MIN_KEEP_MINUTES_KEY`] namespace. Absent — or,
-    /// defensively, holding an invalid value validation never saw — the
-    /// [`DEFAULT_MIN_KEEP_MINUTES`] applies: a malformed floor must not
-    /// split nodes over an unreadable value.
+    /// The compaction floor that applies at the position of the ledger, read
+    /// from the reserved [`MIN_KEEP_MINUTES_KEY`] namespace.
+    /// [`DEFAULT_MIN_KEEP_MINUTES`] applies if the namespace is absent. It
+    /// also applies, as a precaution, if the namespace contains an invalid
+    /// value that validation did not see. Nodes must not split because of
+    /// a malformed floor.
     pub fn min_keep_minutes<S: Storage>(&self, storage: &S) -> Result<u32, S::Error> {
         let key = NamespaceKey::try_new(MIN_KEEP_MINUTES_KEY).expect("the reserved key is static");
         Ok(self
@@ -396,16 +409,17 @@ impl Ledger {
             .unwrap_or(DEFAULT_MIN_KEEP_MINUTES))
     }
 
-    /// Returns the set of trusted keys at this state, under the reserved
-    /// [`TRUSTED_KEYS_KEY`] namespace. Absent, the set is empty.
+    /// Returns the set of trusted keys at this state, from the reserved
+    /// [`TRUSTED_KEYS_KEY`] namespace. If the namespace is absent, the set
+    /// is empty.
     ///
-    /// A set that is present but unreadable is an error, not an empty
-    /// set — unlike [`min_keep_minutes`](Self::min_keep_minutes), whose
-    /// fallback is a safe default. Falling back here would leave every
-    /// envelope at zero weight, silently disarming verification just
-    /// where the config says to arm it. Validation refuses malformed sets
-    /// at the boundary, so this fires only on one written by something
-    /// that did not enforce those rules.
+    /// A set that is present but unreadable is an error, not an empty set.
+    /// This is different from [`min_keep_minutes`](Self::min_keep_minutes),
+    /// which has a safe default. A default here would give every envelope
+    /// zero weight. That would silently disable verification at the time
+    /// the config enables it. Validation refuses malformed sets at the
+    /// boundary. Thus this error occurs only for a set that a writer wrote
+    /// without these rules.
     pub fn trusted_keys<S: Storage>(
         &self,
         storage: &S,
@@ -426,9 +440,9 @@ impl Ledger {
             )
     }
 
-    /// The least verified signature weight an envelope must carry to
-    /// apply at this position — the reserved [`MIN_ENVELOPE_WEIGHT_KEY`]
-    /// namespace. Absent, nothing is required.
+    /// The minimum verified signature weight that an envelope must have to
+    /// apply at this position, from the reserved [`MIN_ENVELOPE_WEIGHT_KEY`]
+    /// namespace. If the namespace is absent, no weight is required.
     pub fn min_envelope_weight<S: Storage>(
         &self,
         storage: &S,
@@ -440,10 +454,10 @@ impl Ledger {
         )
     }
 
-    /// The fewest distinct keys that must have verifiably signed an
-    /// envelope for it to apply at this position — the reserved
-    /// [`MIN_ENVELOPE_SIGNATURES_KEY`] namespace. Absent, nothing is
-    /// required.
+    /// The minimum number of distinct keys that must have verifiably signed
+    /// an envelope for it to apply at this position, from the reserved
+    /// [`MIN_ENVELOPE_SIGNATURES_KEY`] namespace. If the namespace is absent,
+    /// no signatures are required.
     pub fn min_envelope_signatures<S: Storage>(
         &self,
         storage: &S,
@@ -455,10 +469,11 @@ impl Ledger {
         )
     }
 
-    /// Returns how to reach each node the cluster knows of, under the
-    /// reserved [`CLUSTER_NODES_KEY`] namespace. Absent, it knows of none.
+    /// Returns the address of each node that the cluster knows, from the
+    /// reserved [`CLUSTER_NODES_KEY`] namespace. If the namespace is absent,
+    /// the cluster knows no nodes.
     ///
-    /// See [`cluster_nodes`](Self::cluster_nodes) for when this errors.
+    /// See [`cluster_nodes`](Self::cluster_nodes) for the error conditions.
     pub fn peer_addresses<S: Storage>(
         &self,
         storage: &S,
@@ -470,13 +485,13 @@ impl Ledger {
             .collect())
     }
 
-    /// Returns each node the cluster knows of, under the reserved
-    /// [`CLUSTER_NODES_KEY`] namespace. Absent, it knows of none.
+    /// Returns each node that the cluster knows, from the reserved
+    /// [`CLUSTER_NODES_KEY`] namespace. If the namespace is absent, the
+    /// cluster knows no nodes.
     ///
-    /// A set that is present but unreadable is an error, not an empty
-    /// set. Validation refuses malformed sets at the boundary,
-    /// so this fires only on one written by something that did
-    /// not enforce those rules.
+    /// A set that is present but unreadable is an error, not an empty set.
+    /// Validation refuses malformed sets at the boundary. Thus this error
+    /// occurs only for a set that a writer wrote without these rules.
     pub fn cluster_nodes<S: Storage>(
         &self,
         storage: &S,
@@ -499,10 +514,10 @@ impl Ledger {
 
     /// Reads a `u32` threshold out of a reserved namespace.
     ///
-    /// Absent is no threshold; present but unreadable is an error, never
-    /// a silent zero. A guard that disarms itself when its own value is
-    /// corrupt is not a guard — the same reasoning as
-    /// [`trusted_keys`](Self::trusted_keys).
+    /// An absent namespace means no threshold. A namespace that is present
+    /// but unreadable is an error, never a silent zero. A guard that
+    /// disables itself when its own value is corrupt is not a guard. The
+    /// reason is the same as for [`trusted_keys`](Self::trusted_keys).
     fn threshold<S: Storage>(
         &self,
         storage: &S,
@@ -520,19 +535,19 @@ impl Ledger {
             })
     }
 
-    /// Refuses an envelope whose signatures did not verify, or that
-    /// clears neither threshold in force here.
+    /// Refuses an envelope if its signatures did not verify, or if it does
+    /// not meet the thresholds that apply here.
     ///
-    /// The thresholds are read from this ledger — the envelope's parent —
-    /// so they are the ones that were in force when it was written, not
-    /// whatever a node happens to hold now.
+    /// The thresholds are read from this ledger, which is the parent of the
+    /// envelope. Thus they are the thresholds that applied when the envelope
+    /// was written, not the current thresholds of a node.
     fn check_sig_thresholds<S: Storage>(
         &self,
         storage: &S,
         envelope: &Envelope,
     ) -> Result<(), ApplyError<S::Error>> {
         let status = envelope.verification_status();
-        // Refuse envelopes with invalid signatures
+        // Refuse envelopes that have invalid signatures.
         if let VerificationStatus::Failed { failing_key_ids } = status {
             return Err(ApplyError::InvalidSignatures {
                 failing_key_ids: failing_key_ids.clone(),
@@ -554,23 +569,23 @@ impl Ledger {
         Ok(())
     }
 
-    /// Verifies `envelope`'s signatures against the trusted key set,
-    /// yielding the verification result that can be used during fork
-    /// resolution.
+    /// Verifies the signatures of `envelope` against the trusted key set, and
+    /// returns the verification result for fork resolution.
     ///
     /// The set of valid keys is read from the state at the parent envelope.
     ///
-    /// One signature that does not verify, or names a key the set does
-    /// not hold, fails the envelope outright — [`VerificationStatus::AllMatched`]
-    /// claims all of them matched. An envelope carrying no signatures is
-    /// checked and worth nothing, which is not the same as unchecked.
+    /// If one signature does not verify, or names a key that is not in the
+    /// set, the envelope fails completely, because
+    /// [`VerificationStatus::AllMatched`] states that all signatures matched.
+    /// An envelope with no signatures is checked and has zero weight. This is
+    /// not the same as unchecked.
     pub fn verify_envelope<S: Storage>(
         &self,
         storage: &S,
         envelope: &Envelope,
     ) -> Result<VerificationStatus, ApplyError<S::Error>> {
-        // Genesis has no parent: its signatures are verified against the
-        // key set it installs itself, so the ledger stands at the
+        // Genesis has no parent. Its signatures are verified against the
+        // key set that genesis itself installs, so the ledger is at the
         // envelope itself.
         let parent = match envelope.payload().prev_digest() {
             Some(prev) => *prev,
@@ -604,26 +619,27 @@ impl Ledger {
             return Ok(VerificationStatus::Failed { failing_key_ids });
         }
 
-        // One signature per key by construction, so a key cannot pad the
-        // total by signing twice.
+        // The structure permits one signature per key, so a key cannot
+        // increase the total by signing two times.
         let total: u64 = signatures
             .keys()
             .filter_map(|key_id| keys.get(key_id))
             .map(|key| u64::from(key.weight()))
             .sum();
 
-        // Saturating: weights are set by the ledger's own config, but a
-        // wrapped total would decide forks differently in a release build
-        // than a debug one.
+        // Saturating: the config of the ledger sets the weights. But a
+        // wrapped total would resolve forks differently in a release build
+        // and in a debug build.
         Ok(VerificationStatus::AllMatched {
             total_weight: u32::try_from(total).unwrap_or(u32::MAX),
         })
     }
 
-    /// The rule judging what `key`'s namespace may hold, if it has one.
+    /// The rule for the values that the namespace `key` can contain, if the
+    /// namespace has a rule.
     ///
-    /// Only the reserved namespaces have one; the rest answer to the
-    /// [`Schema`] the ledger holds for them, if any.
+    /// Only the reserved namespaces have rules. The other namespaces must
+    /// conform to the [`Schema`] that the ledger has for them, if any.
     fn rule(key: &NamespaceKey) -> Option<Rule> {
         match key.as_ref() {
             MIN_KEEP_MINUTES_KEY => Some(|value| {
@@ -656,7 +672,7 @@ impl Ledger {
         }
     }
 
-    /// Validates the whole value `key` would hold after a write.
+    /// Validates the whole value that `key` would contain after a write.
     fn validate_value<E>(key: &NamespaceKey, value: &Value) -> Result<(), ApplyError<E>> {
         Self::rule(key)
             .map_or(Ok(()), |rule| rule(value))
@@ -666,10 +682,11 @@ impl Ledger {
             })
     }
 
-    /// Judges a whole checkpoint at the boundary — genesis, or a cut being
-    /// adopted — so it can't smuggle in state an update would be refused
-    /// for: every reserved namespace against its rule, every namespace
-    /// with a schema against it.
+    /// Validates a whole checkpoint at the boundary: genesis, or a cut that
+    /// is being adopted. Thus a checkpoint cannot add state that an update
+    /// would be refused for. The method checks:
+    ///  - every reserved namespace against its rule.
+    ///  - every namespace that has a schema against that schema.
     fn validate_checkpoint<E>(state: &FullCheckpoint) -> Result<(), ApplyError<E>> {
         state
             .namespaces
@@ -693,13 +710,15 @@ impl Ledger {
             })
     }
 
-    /// Judges the value a write would leave its namespace holding: a
-    /// reserved namespace against its rule, any other against its schema.
+    /// Validates the value that a write would give its namespace. A reserved
+    /// namespace is checked against its rule. Other namespaces are checked
+    /// against their schemas.
     ///
-    /// A reserved namespace's rule judges whole values, so its nested
-    /// writes materialize the result — O(namespace), and fine for the
-    /// ledger's own small config. A schema is judged along the write's
-    /// path instead, and a namespace with neither is not read at all.
+    /// The rule of a reserved namespace checks whole values, so a nested
+    /// write materializes the result. This is O(namespace), which is
+    /// acceptable for the small config of the ledger. A schema is checked
+    /// along the path of the write. A namespace with no rule and no schema
+    /// is not read.
     fn validate_result<S: Storage>(
         &self,
         storage: &S,
@@ -709,7 +728,7 @@ impl Ledger {
             NamespaceOp::Put(key, _)
             | NamespaceOp::SetAt { key, .. }
             | NamespaceOp::AmendAt { key, .. } => key,
-            // Absent, which every rule and every schema allows.
+            // The result is absent. Every rule and every schema allows this.
             NamespaceOp::Delete(_) => return Ok(()),
         };
 
@@ -728,9 +747,9 @@ impl Ledger {
         let Some(schema) = self.schema(storage, key)? else {
             return Ok(());
         };
-        // A nested write is judged from the path it lands on, never by
-        // materializing the namespace around it — which may be far larger
-        // than anything the write touches.
+        // A nested write is checked from its path. It never materializes the
+        // namespace around it, because the namespace can be much larger than
+        // the values that the write touches.
         let standing = StandingAt {
             storage,
             head: self.head,
@@ -759,18 +778,19 @@ impl Ledger {
         }
     }
 
-    /// Holds every namespace whose schema a write to [`SCHEMA_KEY`] adds
-    /// or changes to that schema, as it stands at this ledger.
+    /// Checks each namespace whose schema a write to [`SCHEMA_KEY`] adds or
+    /// changes. The method checks the namespace, as it is at this ledger,
+    /// against the new schema.
     ///
-    /// Entries left as they were are skipped: their namespaces conformed
-    /// when the entry was written and at every write since.
+    /// The method skips entries that did not change: their namespaces
+    /// conformed when the entry was written and at every write after that.
     fn validate_schema_change<S: Storage>(
         &self,
         storage: &S,
         schemas: &BTreeMap<NamespaceKey, Schema>,
     ) -> Result<(), ApplyError<S::Error>> {
-        // Read leniently: an entry that does not parse reads as absent,
-        // so whatever replaces it is judged as new.
+        // Read leniently: an entry that does not parse is read as absent.
+        // Thus its replacement is checked as a new entry.
         let standing: BTreeMap<NamespaceKey, Schema> = match storage
             .value_at(self.head, &schema_key(), &[])
             .map_err(ApplyError::Storage)?
@@ -797,11 +817,11 @@ impl Ledger {
             })
     }
 
-    /// The schema `key`'s namespace is held to, if the ledger has one.
+    /// The schema for the namespace `key`, if the ledger has one.
     ///
-    /// Absent is no schema; present but unreadable is an error, never a
-    /// silent pass — the same reasoning as
-    /// [`trusted_keys`](Self::trusted_keys).
+    /// An absent entry means no schema. An entry that is present but
+    /// unreadable is an error, never a silent pass. The reason is the same
+    /// as for [`trusted_keys`](Self::trusted_keys).
     pub fn schema<S: Storage>(
         &self,
         storage: &S,
@@ -813,9 +833,9 @@ impl Ledger {
         };
         let entry = [Subkey::Key(key.to_string())];
 
-        // Resolved before it is read: a schema set that is not a map has
-        // no entry for anyone, and reading it as "no schema" would let
-        // every write through.
+        // Resolve the entry before the read. A schema set that is not a map
+        // has no entries. If the read returned "no schema" for it, every
+        // write would pass.
         match self.resolve(storage, &schema_key(), &entry)? {
             None | Some(Resolution::Missing { .. }) => Ok(None),
             Some(Resolution::Mismatch { .. }) => Err(unreadable(SchemaSetError::NotAMap)),
@@ -833,8 +853,8 @@ impl Ledger {
         }
     }
 
-    /// The value `op` would leave its namespace holding. Not for a
-    /// delete, which leaves none.
+    /// The value that `op` would give its namespace. Do not use for a
+    /// delete, which leaves no value.
     fn result_of<'a, S: Storage>(
         &self,
         storage: &S,
@@ -856,7 +876,7 @@ impl Ledger {
         }
     }
 
-    /// The value a nested write is about to change. O(namespace).
+    /// The value that a nested write will change. O(namespace).
     fn standing_value<S: Storage>(
         &self,
         storage: &S,
@@ -869,7 +889,7 @@ impl Ledger {
             .value)
     }
 
-    /// The namespace stored under `key`, if the ledger holds one.
+    /// The namespace stored under `key`, if the ledger has one.
     ///
     /// Materializes the whole namespace.
     pub fn namespace<S: Storage>(
@@ -880,7 +900,7 @@ impl Ledger {
         storage.namespace(self.head, key)
     }
 
-    /// Every namespace the ledger holds, in key order.
+    /// Every namespace in the ledger, in key order.
     pub fn namespaces<S: Storage>(
         &self,
         storage: &S,
@@ -888,10 +908,10 @@ impl Ledger {
         storage.namespaces(self.head)
     }
 
-    /// The key of every namespace the ledger holds, in key order.
+    /// The key of every namespace in the ledger, in key order.
     ///
-    /// Where [`namespaces`](Self::namespaces) materializes each value,
-    /// this names them and reads none.
+    /// [`namespaces`](Self::namespaces) materializes each value. This method
+    /// returns only the keys and reads no values.
     pub fn namespace_keys<S: Storage>(
         &self,
         storage: &S,
@@ -899,9 +919,9 @@ impl Ledger {
         storage.namespace_keys(self.head)
     }
 
-    /// The ledger's state as a checkpoint, ready to open a rewritten
-    /// chain. The one read that is O(state): every namespace streams
-    /// through memory to build it.
+    /// The state of the ledger as a checkpoint, which can open a rewritten
+    /// chain. This is the only read that is O(state): to build the
+    /// checkpoint, every namespace streams through memory.
     pub fn checkpoint<S: Storage>(&self, storage: &S) -> Result<FullCheckpoint, S::Error> {
         Ok(FullCheckpoint {
             namespaces: storage.namespaces(self.head).collect::<Result<_, _>>()?,
@@ -910,7 +930,8 @@ impl Ledger {
 }
 
 /// A valid compaction floor: a positive integer that fits a `u32`.
-/// Shared by validation and the read, so what applies is what reads.
+/// Validation and the read use the same function, so the floor that applies
+/// is the floor that the read returns.
 fn parse_min_keep(value: &Value) -> Option<u32> {
     match value {
         Value::Int(minutes) => u32::try_from(*minutes).ok().filter(|&minutes| minutes > 0),
@@ -929,11 +950,14 @@ fn parse_threshold(value: &Value) -> Option<u32> {
 
 /// Reads the trusted key set: a map from a key's hex id to the key.
 ///
-/// `None` for anything else — a value that isn't a map, an entry that
-/// isn't a key, or a key filed under an id it doesn't derive to. That
-/// last check is what makes the map key trustworthy: a key filed under
-/// someone else's id would be unreachable by the signatures naming it,
-/// and reachable by ones that never signed under it.
+/// Returns an error for all other values:
+///  - a value that is not a map.
+///  - an entry that is not a key.
+///  - a key filed under an id that it does not derive to.
+///
+/// The last check makes the map key trustworthy. If a key were filed under
+/// the id of a different key, the signatures that name the key could not
+/// find it. Signatures that the key did not make could find it.
 fn parse_trusted_keys(value: &Value) -> Result<BTreeMap<KeyId, Key>, TrustedKeysError> {
     let Value::Map(entries) = value else {
         return Err(TrustedKeysError::NotAMap);
@@ -955,12 +979,12 @@ fn parse_trusted_keys(value: &Value) -> Result<BTreeMap<KeyId, Key>, TrustedKeys
         .collect()
 }
 
-/// Parses the set of cluster nodes: a map from a nodes keyID to metadata
-/// about it including how to reach it over the network.
+/// Parses the set of cluster nodes: a map from the key id of a node to
+/// metadata about the node, including its network address.
 ///
-/// Ids are spelled the one way `KeyId::to_hex` writes them. Two spellings
-/// of one id are two entries in the ledger but one key here, and the
-/// second would silently displace the first.
+/// Ids must have the one spelling that `KeyId::to_hex` writes. Two spellings
+/// of one id are two entries in the ledger, but one key here, and the
+/// second entry would silently replace the first.
 fn parse_cluster_nodes(value: &Value) -> Result<BTreeMap<KeyId, ClusterNode>, String> {
     let Value::Map(entries) = value else {
         return Err("not a map".to_string());
@@ -991,7 +1015,7 @@ fn parse_cluster_nodes(value: &Value) -> Result<BTreeMap<KeyId, ClusterNode>, St
         .collect()
 }
 
-/// One namespace as it stands at a head, read a path at a time.
+/// One namespace at a head, read one path at a time.
 struct StandingAt<'a, S> {
     storage: &'a S,
     head: EnvelopeDigest,
@@ -1026,7 +1050,7 @@ fn schema_key() -> NamespaceKey {
     NamespaceKey::try_new(SCHEMA_KEY).expect("the reserved key is static")
 }
 
-/// Holds `value`, the whole of `key`'s namespace, to `schema`.
+/// Checks `value`, the whole value of the namespace `key`, against `schema`.
 fn conforms<E>(key: &NamespaceKey, schema: &Schema, value: &Value) -> Result<(), ApplyError<E>> {
     schema
         .check(value)
@@ -1036,12 +1060,12 @@ fn conforms<E>(key: &NamespaceKey, schema: &Schema, value: &Value) -> Result<(),
         })
 }
 
-/// A reserved namespace's rule: what its value must satisfy, and why it
-/// doesn't when it doesn't.
+/// The rule of a reserved namespace: it checks the value, and gives the
+/// reason when the value fails.
 type Rule = fn(&Value) -> Result<(), ValueError>;
 
-/// Why a path stopped short. Carries no context of its own; the caller
-/// pins the namespace and path onto it.
+/// The reason that a path walk stopped early. It has no context. The caller
+/// adds the namespace and path.
 enum Miss {
     NotFound,
     TypeMismatch,
@@ -1072,7 +1096,8 @@ mod tests {
 
     use super::*;
 
-    /// Every namespace at the ledger's head, for whole-state asserts.
+    /// Every namespace at the head of the ledger, for asserts on the whole
+    /// state.
     fn state(store: &MemStorage, ledger: &Ledger) -> Vec<(NamespaceKey, Namespace)> {
         ledger.namespaces(store).collect::<Result<_, _>>().unwrap()
     }
@@ -1143,7 +1168,7 @@ mod tests {
         }
     }
 
-    /// A store and ledger holding [`nested`] under namespace `n`.
+    /// A store and a ledger that contain [`nested`] under namespace `n`.
     fn nested_ledger() -> (MemStorage, Ledger) {
         setup(&Envelope::new(Msg::Init(InitMsg {
             state: FullCheckpoint {
@@ -1161,7 +1186,7 @@ mod tests {
         }))
     }
 
-    /// Reads back what a path addresses, for asserting on.
+    /// Reads the value that a path addresses, for asserts.
     fn at(store: &MemStorage, ledger: &Ledger, p: &[Subkey]) -> Option<Value> {
         let namespace = ledger.namespace(store, &key("n")).unwrap()?;
         p.iter()
@@ -1182,8 +1207,8 @@ mod tests {
         assert_eq!(ledger.namespaces(&store).count(), 0);
     }
 
-    /// An `Init` carrying state opens the ledger already populated, which is
-    /// what makes a compacted or rewritten chain resumable.
+    /// An `Init` that contains state opens the ledger with that state. Thus
+    /// a compacted or rewritten chain can continue.
     #[test]
     fn init_carries_its_state_across() {
         let (store, ledger) = setup(&Envelope::new(Msg::Init(InitMsg {
@@ -1205,8 +1230,8 @@ mod tests {
         ));
     }
 
-    /// Opening a second chain in the same store must not disturb the
-    /// first — that's the point of the store not owning a head.
+    /// A second chain opened in the same store must not change the first
+    /// chain. This is the reason that the store does not own a head.
     #[test]
     fn init_leaves_other_chains_alone() {
         let (mut store, first) = setup(&Envelope::new(Msg::Init(InitMsg {
@@ -1247,8 +1272,8 @@ mod tests {
         ));
     }
 
-    /// Advancing a ledger doesn't consume the version it stood on: the
-    /// old head still opens, as a historical view of the chain.
+    /// When a ledger advances, the version at its old head stays. The old
+    /// head still opens, as a historical view of the chain.
     #[test]
     fn an_old_head_stays_readable() {
         let opening = init();
@@ -1262,8 +1287,8 @@ mod tests {
         assert_eq!(ledger.namespace(&store, &key("a")).unwrap(), Some(ns("1")));
     }
 
-    /// Copying a ledger forks the chain: both cursors advance from the
-    /// same head, in one store, without treading on each other.
+    /// A copy of a ledger forks the chain. The two cursors advance from the
+    /// same head, in one store, and do not interfere with each other.
     #[test]
     fn forked_ledgers_share_one_store() {
         let (mut store, mut left) = setup(&init());
@@ -1319,8 +1344,9 @@ mod tests {
         assert_eq!(ledger.head(), delete.digest().unwrap());
     }
 
-    /// The point of the chain: an envelope that doesn't point at the head is
-    /// refused, so a gap or a fork can't be folded in unnoticed.
+    /// This is the purpose of the chain: an envelope that does not point at
+    /// the head is refused. Thus a gap or a fork cannot be folded in without
+    /// detection.
     #[test]
     fn apply_rejects_an_envelope_that_skips_the_head() {
         let (mut store, mut ledger) = setup(&init());
@@ -1342,8 +1368,8 @@ mod tests {
         );
     }
 
-    /// Replaying the same envelope twice fails the second time: its `prev`
-    /// points at what is now the previous head, not the current one.
+    /// A replay of the same envelope fails the second time. Its `prev`
+    /// points at the previous head, not at the current head.
     #[test]
     fn apply_is_not_idempotent() {
         let (mut store, mut ledger) = setup(&init());
@@ -1368,8 +1394,8 @@ mod tests {
         assert_eq!(ledger.head(), opening.digest().unwrap());
     }
 
-    /// Deleting what isn't there is a malformed message rather than a no-op:
-    /// two nodes must never disagree about whether an envelope applied.
+    /// A delete of a value that does not exist is a malformed message, not
+    /// a no-op. Two nodes must always agree about whether an envelope applied.
     #[test]
     fn delete_rejects_an_unknown_namespace() {
         let (mut store, mut ledger) = setup(&init());
@@ -1400,7 +1426,7 @@ mod tests {
         );
         assert_eq!(replayed.head(), chain.last().unwrap().digest().unwrap());
 
-        // Same result as advancing one envelope at a time.
+        // The result is the same as one envelope at a time.
         let mut stepwise_store = MemStorage::default();
         let stepwise = chain
             .iter()
@@ -1431,8 +1457,8 @@ mod tests {
         assert_eq!(ledger.head(), envelope.digest().unwrap());
     }
 
-    /// Only the addressed value moves; its siblings are left alone. That's
-    /// the whole point of the message over republishing the namespace.
+    /// Only the addressed value changes. Its siblings do not change. This is
+    /// the purpose of the message, instead of a new copy of the namespace.
     #[test]
     fn set_key_leaves_the_rest_of_the_namespace_alone() {
         let (mut store, mut ledger) = nested_ledger();
@@ -1452,7 +1478,7 @@ mod tests {
         assert_eq!(at(&store, &ledger, &[sub("list")]), before);
     }
 
-    /// A key that isn't there yet is created, as long as its parent map is.
+    /// A key that does not exist yet is created, if its parent map exists.
     #[test]
     fn set_key_adds_a_new_leaf_to_an_existing_map() {
         let (mut store, mut ledger) = nested_ledger();
@@ -1510,7 +1536,8 @@ mod tests {
         );
     }
 
-    /// Clearing an element shortens the array — later indices shift down.
+    /// A clear of an element makes the array shorter. Later indices move
+    /// down.
     #[test]
     fn set_key_removes_an_array_element_when_given_none() {
         let (mut store, mut ledger) = nested_ledger();
@@ -1527,9 +1554,9 @@ mod tests {
         );
     }
 
-    /// Nothing is created along the way: an intermediate that doesn't exist
-    /// is refused rather than conjured, so a typo can't build a shadow copy
-    /// of the data next to the real one.
+    /// A set creates nothing along the path. An intermediate that does not
+    /// exist is refused, not created. Thus a typo cannot make a second copy
+    /// of the data next to the real data.
     #[test]
     fn set_key_refuses_to_create_intermediates() {
         let (mut store, mut ledger) = nested_ledger();
@@ -1630,8 +1657,9 @@ mod tests {
         ));
     }
 
-    /// A rejected envelope leaves the *store* untouched, not just the
-    /// ledger's caches — reopening at the same head must agree.
+    /// A rejected envelope does not change the *store*, and not only the
+    /// caches of the ledger. A reopen at the same head must give the same
+    /// result.
     #[test]
     fn a_rejected_envelope_leaves_the_store_untouched() {
         let (mut store, mut ledger) = nested_ledger();
@@ -1649,8 +1677,9 @@ mod tests {
         );
     }
 
-    /// `replay` speaks the crate error, but a mid-chain failure keeps the
-    /// specific `ApplyError` underneath rather than flattening it.
+    /// `replay` returns the crate error. A failure in the middle of the
+    /// chain keeps the specific `ApplyError` as its source, and does not
+    /// flatten it.
     #[test]
     fn replay_wraps_apply_errors() {
         let init = init();
@@ -1663,7 +1692,8 @@ mod tests {
             Error::Apply(ApplyError::ChainMismatch { .. })
         ));
 
-        // The chain is reachable through `source()`, not just the variant.
+        // The error chain is available through `source()`, not only the
+        // variant.
         let source = core::error::Error::source(&err).unwrap();
         assert!(source.downcast_ref::<ApplyError<Infallible>>().is_some());
     }
@@ -1686,7 +1716,7 @@ mod tests {
         }))
     }
 
-    /// An amend of namespace `k`'s whole value — no path.
+    /// An amend of the whole value of namespace `k`, with no path.
     fn amend_root(prev: EnvelopeDigest, k: &str, op: AmendOp) -> Envelope {
         Envelope::new(Msg::AmendNamespaceKey(AmendNamespaceKey {
             prev,
@@ -1708,7 +1738,7 @@ mod tests {
         AmendOp::DeleteMatching(Predicate::try_new(matches.into_iter().collect()).unwrap())
     }
 
-    /// A ledger whose `n` namespace holds `servers`, an array of
+    /// A ledger with an `n` namespace that contains `servers`, an array of
     /// `{id, up}` maps.
     fn servers_ledger() -> (MemStorage, Ledger) {
         setup(&Envelope::new(Msg::Init(InitMsg {
@@ -1745,8 +1775,8 @@ mod tests {
         Match::at(path([sub("id")]), Value::String(id.into()))
     }
 
-    /// An entry is found by what it holds, not where it sits: no index
-    /// to resolve, and later entries shift down.
+    /// An entry is found by its contents, not by its position. There is no
+    /// index to resolve, and later entries move down.
     #[test]
     fn amend_delete_matching_removes_array_entries_by_content() {
         let (mut store, mut ledger) = servers_ledger();
@@ -1764,7 +1794,7 @@ mod tests {
         assert_eq!(ledger.head(), envelope.digest().unwrap());
     }
 
-    /// Every condition must hold on one entry.
+    /// One entry must meet every condition.
     #[test]
     fn amend_delete_matching_requires_every_condition() {
         let (mut store, mut ledger) = servers_ledger();
@@ -1802,8 +1832,8 @@ mod tests {
         );
     }
 
-    /// Matching nothing is not an error: the envelope applies and the
-    /// head moves, the state unchanged.
+    /// If nothing matches, it is not an error. The envelope applies and the
+    /// head moves, and the state does not change.
     #[test]
     fn amend_delete_matching_is_idempotent() {
         let (mut store, mut ledger) = servers_ledger();
@@ -1820,8 +1850,8 @@ mod tests {
         assert_eq!(ledger.head(), envelope.digest().unwrap());
     }
 
-    /// A map's entries are judged by their values; with no path, the
-    /// container is the namespace's root.
+    /// The entries of a map are matched by their values. With no path, the
+    /// container is the root of the namespace.
     #[test]
     fn amend_delete_matching_removes_map_entries_and_root_entries() {
         let (mut store, mut ledger) = nested_ledger();
@@ -1854,8 +1884,8 @@ mod tests {
         assert!(at(&store, &ledger, &[sub("list")]).is_some());
     }
 
-    /// The simplest predicate: no path, the entry itself must equal a
-    /// leaf. On a namespace that is one bare array, with no path either.
+    /// The simplest predicate has no path: the entry itself must equal a
+    /// leaf. The namespace is one bare array, and the amend has no path.
     #[test]
     fn amend_delete_matching_removes_a_leaf_entry_from_a_root_array() {
         let (mut store, mut ledger) = setup(&Envelope::new(Msg::Init(InitMsg {
@@ -1890,8 +1920,8 @@ mod tests {
         );
     }
 
-    /// The container must be a map or array; a leaf has no entries to
-    /// judge.
+    /// The container must be a map or an array. A leaf has no entries to
+    /// match.
     #[test]
     fn amend_delete_matching_rejects_a_leaf_target() {
         let (mut store, mut ledger) = nested_ledger();
@@ -1925,8 +1955,8 @@ mod tests {
         );
     }
 
-    /// Idempotent over the entries, not over the container: a path that
-    /// addresses nothing is still refused.
+    /// The amend is idempotent for the entries, not for the container. A
+    /// path that addresses nothing is still refused.
     #[test]
     fn amend_delete_matching_rejects_a_missing_container() {
         let (mut store, mut ledger) = nested_ledger();
@@ -1945,8 +1975,8 @@ mod tests {
         assert_eq!(ledger.head(), head, "head must not move");
     }
 
-    /// A key is a leaf, so neither writing through one nor amending one is
-    /// legal — both are refused at validation, never stored.
+    /// A key is a leaf. Thus a write through a key and an amend of a key are
+    /// not legal. Validation refuses both, and they are never stored.
     #[test]
     fn a_key_cannot_be_descended_into_or_amended() {
         let (mut store, mut ledger) = nested_ledger();
@@ -1997,8 +2027,9 @@ mod tests {
         assert_eq!(ledger.head(), envelope.digest().unwrap());
     }
 
-    /// An append where nothing is creates the array — a fresh key under an
-    /// existing map, same as `SetNamespaceKey`'s one legal absence.
+    /// An append at a path with no value creates the array as a new key under
+    /// an existing map. This is the same as the one legal absence for
+    /// `SetNamespaceKey`.
     #[test]
     fn amend_append_creates_a_missing_array() {
         let (mut store, mut ledger) = nested_ledger();
@@ -2017,7 +2048,7 @@ mod tests {
 
     #[test]
     fn amend_append_rejects_a_non_array_target() {
-        // A leaf, and a map.
+        // A leaf and a map.
         for p in [path([sub("a"), sub("b")]), path([sub("a")])] {
             let (mut store, mut ledger) = nested_ledger();
             let head = ledger.head();
@@ -2034,8 +2065,8 @@ mod tests {
         }
     }
 
-    /// Only a fresh map key is created; a missing intermediate or a
-    /// missing array index is refused like any other absence.
+    /// Only a new map key is created. A missing intermediate or a missing
+    /// array index is refused, as all other absences are.
     #[test]
     fn amend_append_rejects_other_absences() {
         for p in [
@@ -2076,9 +2107,9 @@ mod tests {
         assert_eq!(at(&store, &ledger, &[sub("count")]), Some(Value::Int(-2)));
     }
 
-    /// A store and ledger holding a root-array namespace `tags` and a
-    /// root-integer namespace `total` — namespaces that are nothing but
-    /// their one value.
+    /// A store and a ledger that contain a root-array namespace `tags` and a
+    /// root-integer namespace `total`. Each of these namespaces contains
+    /// only its one value.
     fn root_ledger() -> (MemStorage, Ledger) {
         setup(&Envelope::new(Msg::Init(InitMsg {
             state: FullCheckpoint {
@@ -2102,7 +2133,8 @@ mod tests {
         })))
     }
 
-    /// No path: the namespace's whole value is the array appended to.
+    /// With no path, the append goes onto the whole value of the namespace,
+    /// which is an array.
     #[test]
     fn amend_append_extends_a_root_array() {
         let (mut store, mut ledger) = root_ledger();
@@ -2118,7 +2150,8 @@ mod tests {
         assert_eq!(ledger.head(), envelope.digest().unwrap());
     }
 
-    /// No path: the namespace's whole value is the integer incremented.
+    /// With no path, the increment changes the whole value of the namespace,
+    /// which is an integer.
     #[test]
     fn amend_increment_amends_a_root_integer() {
         let (mut store, mut ledger) = root_ledger();
@@ -2134,8 +2167,9 @@ mod tests {
         );
     }
 
-    /// The root always exists, so the only refusal left is its shape:
-    /// appends need the root array, increments the root integer.
+    /// The root always exists, so the only possible refusal is for its
+    /// shape. An append needs a root array, and an increment needs a root
+    /// integer.
     #[test]
     fn amend_root_rejects_the_wrong_shape() {
         let cases = [
@@ -2163,8 +2197,8 @@ mod tests {
         }
     }
 
-    /// A root increment reaches the reserved floor, so the namespace's
-    /// rules must judge the sum like they judge any other write.
+    /// A root increment can change the reserved floor. Thus the rules of
+    /// the namespace must check the sum, as they check all other writes.
     #[test]
     fn amend_increment_validates_the_reserved_floor() {
         let (mut store, mut ledger) = setup(&init());
@@ -2176,7 +2210,7 @@ mod tests {
         ledger.apply(&mut store, &bump).unwrap();
         assert_eq!(ledger.min_keep_minutes(&store).unwrap(), 52);
 
-        // A sum the rules refuse — zero or below — never applies.
+        // A sum that the rules refuse, zero or less, never applies.
         let head = ledger.head();
         let err = ledger
             .apply(
@@ -2191,7 +2225,7 @@ mod tests {
         assert_eq!(ledger.head(), head, "head must not move");
         assert_eq!(ledger.min_keep_minutes(&store).unwrap(), 52);
 
-        // Clamped back inside the rules, the same delta applies.
+        // If a bound clamps the sum inside the rules, the same delta applies.
         ledger
             .apply(
                 &mut store,
@@ -2205,7 +2239,7 @@ mod tests {
         assert_eq!(ledger.min_keep_minutes(&store).unwrap(), 1);
     }
 
-    /// A bound only binds when the sum crosses it; count starts at 5.
+    /// A bound applies only when the sum crosses it. `count` starts at 5.
     #[test]
     fn amend_increment_clamps_to_the_bounds() {
         let cases = [
@@ -2234,8 +2268,8 @@ mod tests {
         }
     }
 
-    /// A sum that leaves `i64` still applies when a bound on that side
-    /// clamps it back — only the unclamped overflow is refused.
+    /// A sum outside `i64` still applies if a bound on that side clamps it.
+    /// Only an overflow without a clamp is refused.
     #[test]
     fn amend_increment_clamps_an_overflowing_sum() {
         let cases = [
@@ -2262,7 +2296,7 @@ mod tests {
         }
     }
 
-    /// A bound on the side the sum doesn't leave can't catch it: the
+    /// A bound on the other side of the range does not clamp the sum. The
     /// overflow is still refused.
     #[test]
     fn amend_increment_rejects_overflow_the_bounds_cannot_catch() {
@@ -2284,8 +2318,8 @@ mod tests {
         assert_eq!(ledger.head(), head, "head must not move");
     }
 
-    /// Inverted bounds are a malformed message, refused before the store
-    /// is asked anything.
+    /// Inverted bounds are a malformed message. The ledger refuses them
+    /// before it reads from the store.
     #[test]
     fn amend_increment_rejects_inverted_bounds() {
         let (mut store, mut ledger) = nested_ledger();
@@ -2310,7 +2344,8 @@ mod tests {
         assert_eq!(at(&store, &ledger, &[sub("count")]), Some(Value::Int(5)));
     }
 
-    /// Incrementing what isn't there is refused, never conjured from zero.
+    /// An increment of a value that does not exist is refused. The value is
+    /// never created from zero.
     #[test]
     fn amend_increment_rejects_a_missing_path() {
         let (mut store, mut ledger) = nested_ledger();
@@ -2350,15 +2385,15 @@ mod tests {
         }
     }
 
-    /// A delta that would leave `i64` is refused before the commit, so
-    /// every node agrees the envelope never applied.
+    /// A delta that would move the value outside `i64` is refused before the
+    /// commit. Thus every node agrees that the envelope did not apply.
     #[test]
     fn amend_increment_rejects_overflow() {
         for delta in [i64::MAX, i64::MIN] {
             let (mut store, mut ledger) = nested_ledger();
             let head = ledger.head();
 
-            // count is 5: +MAX overflows; two +MIN halves underflow.
+            // count is 5: +MAX overflows. -6 makes it -1, and then +MIN underflows.
             if delta == i64::MIN {
                 ledger
                     .apply(&mut store, &amend(head, path([sub("count")]), inc(-6)))
@@ -2381,7 +2416,7 @@ mod tests {
         let (mut store, mut ledger) = nested_ledger();
         let head = ledger.head();
 
-        // A key into an array, walked through mid-path.
+        // A key into an array, in the middle of the path.
         let err = ledger
             .apply(
                 &mut store,
@@ -2439,7 +2474,7 @@ mod tests {
         key.id().to_hex().as_ref().to_string()
     }
 
-    /// The key set as it is stored: each key filed under its own hex id.
+    /// The key set in its stored form: each key filed under its own hex id.
     fn keys_map(keys: impl IntoIterator<Item = Key>) -> Value {
         Value::Map(
             keys.into_iter()
@@ -2448,9 +2483,9 @@ mod tests {
         )
     }
 
-    /// The key set is namespace data under a reserved key, versioned per
-    /// position — which is what lets an envelope be verified against the
-    /// set standing at its parent rather than the node's current head.
+    /// The key set is namespace data under a reserved key, with a version
+    /// for each position. Thus an envelope is verified against the set at
+    /// its parent, not the set at the current head of the node.
     #[test]
     fn trusted_keys_read_the_reserved_namespace() {
         let (mut store, mut ledger) = setup(&init());
@@ -2471,19 +2506,19 @@ mod tests {
         assert_eq!(keys.get(&alice.id()), Some(&alice));
         assert_eq!(keys.get(&bob.id()).map(Key::weight), Some(1));
 
-        // The old head still sees the set that was in force there.
+        // The old head still has the set that applied at that head.
         let past = Ledger::open(&store, before).unwrap();
         assert!(past.trusted_keys(&store).unwrap().is_empty());
 
-        // Deleting the namespace trusts nothing again.
+        // After a delete of the namespace, no key is trusted.
         ledger
             .apply(&mut store, &delete(ledger.head(), TRUSTED_KEYS_KEY))
             .unwrap();
         assert!(ledger.trusted_keys(&store).unwrap().is_empty());
     }
 
-    /// Updates to the reserved key set are validated at apply: anything
-    /// but a map of keys filed under their own ids is refused before the
+    /// Updates to the reserved key set are validated at apply. A value that
+    /// is not a map of keys filed under their own ids is refused before the
     /// commit.
     #[test]
     fn apply_rejects_an_invalid_trusted_key_set() {
@@ -2496,8 +2531,8 @@ mod tests {
         let upper = hex_id(&alice).to_uppercase();
         let truncated = hex_id(&alice)[..32].to_string();
 
-        // Each case names the reason it must be refused with, so a rule
-        // that refuses everything for the wrong reason still fails.
+        // Each case names the reason for its refusal. Thus a rule that
+        // refuses every value for the wrong reason still fails the test.
         let invalid = [
             (Value::String("alice".into()), TrustedKeysError::NotAMap),
             (
@@ -2505,30 +2540,30 @@ mod tests {
                 TrustedKeysError::NotAMap,
             ),
             (Value::Key(alice.clone()), TrustedKeysError::NotAMap),
-            // An entry that isn't a key.
+            // An entry that is not a key.
             (
                 map([("id", Value::Int(1))]),
                 TrustedKeysError::NotAKey {
                     id: "id".to_string(),
                 },
             ),
-            // A key filed under someone else's id.
+            // A key filed under the id of a different key.
             (
                 Value::Map([(bob_id.clone(), Value::Key(alice.clone()))].into()),
                 mismatch(&bob_id),
             ),
-            // A key filed under an id that isn't hex at all.
+            // A key filed under an id that is not hex.
             (
                 Value::Map([("alice".to_string(), Value::Key(alice.clone()))].into()),
                 mismatch("alice"),
             ),
-            // The right id, but not in the lowercase-hex canonical form:
-            // two spellings of one id would be two entries in the map.
+            // The correct id, but not in the canonical lowercase-hex form.
+            // Two spellings of one id would be two entries in the map.
             (
                 Value::Map([(upper.clone(), Value::Key(alice.clone()))].into()),
                 mismatch(&upper),
             ),
-            // The right id, truncated.
+            // The correct id, truncated.
             (
                 Value::Map([(truncated.clone(), Value::Key(alice.clone()))].into()),
                 mismatch(&truncated),
@@ -2567,11 +2602,10 @@ mod tests {
         ))
     }
 
-    /// Signs `envelope`'s signature digest with `signing`, naming the key
-    /// by the id the trusted set files it under.
-    /// Signs `envelope`'s signature digest and files it under the signer's
-    /// key id. Attaching a signature never changes that digest, so this
-    /// composes however many times.
+    /// Signs the signature digest of `envelope` with `signing`, and files the
+    /// signature under the key id of the signer. This is the id that the
+    /// trusted set files the key under. A new signature never changes that
+    /// digest, so this function can be called any number of times.
     fn sign(envelope: Envelope, signing: &SigningKey) -> Envelope {
         let digest = envelope.signature_digest().unwrap();
         let signature = Signature::Ed25519(Ed25519Signature::from_bytes(
@@ -2580,8 +2614,8 @@ mod tests {
         envelope.with_signature(public_key(signing).id(), signature)
     }
 
-    /// A ledger whose trusted set holds `keys`, and an envelope chaining
-    /// onto it ready to be signed.
+    /// A ledger with a trusted set that contains `keys`, and an envelope
+    /// that chains onto the ledger and is ready for signatures.
     fn verifying_ledger(keys: impl IntoIterator<Item = Key>) -> (MemStorage, Ledger) {
         let (mut store, mut ledger) = setup(&init());
         ledger
@@ -2594,8 +2628,8 @@ mod tests {
         set(prev, "n", "1")
     }
 
-    /// An envelope carrying nothing is checked and worth nothing — which
-    /// is not the same as never having been checked.
+    /// An envelope with no signatures is checked and has zero weight. This
+    /// is not the same as an envelope that was never checked.
     #[test]
     fn an_unsigned_envelope_verifies_at_zero_weight() {
         let (store, ledger) = verifying_ledger([]);
@@ -2607,7 +2641,7 @@ mod tests {
         );
     }
 
-    /// The weights come from the key set standing at the parent.
+    /// The weights come from the key set at the parent.
     #[test]
     fn signatures_are_weighted_by_their_keys() {
         let alice = signing_key(1);
@@ -2631,8 +2665,9 @@ mod tests {
         );
     }
 
-    /// The same key signing again replaces its signature rather than
-    /// adding one, so a padded list cannot multiply what a key is worth.
+    /// A second signature from the same key replaces the first signature.
+    /// It does not add a signature, so extra signatures cannot multiply the
+    /// weight of a key.
     #[test]
     fn a_key_signing_twice_counts_once() {
         let alice = signing_key(1);
@@ -2648,8 +2683,9 @@ mod tests {
         );
     }
 
-    /// `AllMatched` claims every signature matched, so one that does not
-    /// fails the envelope rather than merely contributing nothing.
+    /// `AllMatched` states that every signature matched. Thus a signature
+    /// that does not match fails the envelope. It does not only add zero
+    /// weight.
     #[test]
     fn one_bad_signature_fails_the_envelope() {
         let alice = signing_key(1);
@@ -2657,7 +2693,7 @@ mod tests {
         let (store, ledger) = verifying_ledger([Key::new(public_key(&alice), 3)]);
         let envelope = unsigned(ledger.head());
 
-        // A key the set does not hold.
+        // A key that is not in the set.
         let unknown = sign(envelope.clone(), &mallory);
         assert_eq!(
             ledger.verify_envelope(&store, &unknown).unwrap(),
@@ -2666,7 +2702,7 @@ mod tests {
             }
         );
 
-        // A trusted key, but a signature over something else.
+        // A trusted key, but a signature over different data.
         let elsewhere = sign(set(ledger.head(), "other", "1"), &alice);
         let forged = envelope.clone().with_signature(
             public_key(&alice).id(),
@@ -2679,8 +2715,8 @@ mod tests {
             }
         );
 
-        // One good signature does not rescue one bad one, and only the
-        // bad one is named.
+        // One good signature does not make one bad signature acceptable.
+        // The error names only the bad signature.
         let mixed = sign(sign(envelope.clone(), &alice), &mallory);
         assert_eq!(
             ledger.verify_envelope(&store, &mixed).unwrap(),
@@ -2690,10 +2726,11 @@ mod tests {
         );
     }
 
-    /// A signature that verified when it was made and had a byte flipped
-    /// on the way is forged, not weak: applying it is refused outright,
-    /// the key whose signature no longer checks out is named, and the
-    /// ledger stays where it stood.
+    /// If a byte of a valid signature changes in transit, the signature is
+    /// forged, not weak:
+    ///  - The apply is refused immediately.
+    ///  - The error names the key whose signature no longer verifies.
+    ///  - The ledger does not move.
     #[test]
     fn apply_refuses_an_envelope_whose_signature_was_tampered_with() {
         let alice = signing_key(1);
@@ -2707,8 +2744,8 @@ mod tests {
             "the signature being corrupted has to be a good one first",
         );
 
-        // The same key over the same bytes, one bit of the signature
-        // itself flipped — what a peer can do to an envelope in flight.
+        // The same key over the same bytes, with one bit of the signature
+        // flipped. A peer can do this to an envelope in transit.
         let Signature::Ed25519(signature) = *signed.signatures().values().next().unwrap();
         let mut bytes = *signature.as_bytes();
         bytes[0] ^= 1;
@@ -2738,9 +2775,9 @@ mod tests {
         assert_eq!(ledger.head(), head, "the head stayed where it stood");
     }
 
-    /// Weights come from the ledger's own config, so a total that
-    /// overflows is possible — and must clamp rather than wrap, or the
-    /// same fork would resolve differently in a release build.
+    /// The config of the ledger sets the weights, so the total can overflow.
+    /// The total must clamp, not wrap. If it wraps, the same fork resolves
+    /// differently in a release build.
     #[test]
     fn an_overflowing_total_weight_saturates() {
         let alice = signing_key(1);
@@ -2761,8 +2798,8 @@ mod tests {
         );
     }
 
-    /// An unreadable key set is an error, not a silent zero: verification
-    /// refuses to guess at what a corrupt set meant to say.
+    /// An unreadable key set is an error, not a silent zero. Verification
+    /// does not guess the intended contents of a corrupt set.
     #[test]
     fn verifying_against_an_unreadable_key_set_errors() {
         let alice = signing_key(1);
@@ -2771,8 +2808,8 @@ mod tests {
         let envelope = unsigned(ledger.head());
         let signed = sign(envelope.clone(), &alice);
 
-        // Installed straight into the store, the way an implementation
-        // that did not enforce the rules would leave it.
+        // Installed directly into the store, as an implementation that did
+        // not enforce the rules would store it.
         store
             .install(
                 ledger.head(),
@@ -2795,8 +2832,8 @@ mod tests {
         ));
     }
 
-    /// Revoking a key takes effect for what comes after it, and cannot
-    /// reach back: an envelope is always verified at its own parent.
+    /// The revocation of a key applies to the envelopes after it, not to
+    /// earlier envelopes. An envelope is always verified at its own parent.
     #[test]
     fn revoking_a_key_only_affects_envelopes_after_it() {
         let alice = signing_key(1);
@@ -2813,7 +2850,7 @@ mod tests {
             .apply(&mut store, &set_keys(ledger.head(), keys_map([])))
             .unwrap();
 
-        // Signed by the same key, but chaining onto the revocation.
+        // Signed by the same key, but the envelope chains onto the revocation.
         let after = unsigned(ledger.head());
         let signed_after = sign(after.clone(), &alice);
         assert_eq!(
@@ -2824,9 +2861,10 @@ mod tests {
         );
     }
 
-    /// Standing anywhere but the envelope's parent is refused outright —
-    /// a ledger that has moved on holds a key set that was never in force
-    /// for the envelope, and a weight taken from it would be fiction.
+    /// A ledger that is not at the parent of the envelope refuses the
+    /// verification immediately. A ledger that moved on has a key set that
+    /// never applied to the envelope, so a weight from that set would be
+    /// false.
     #[test]
     fn verifying_from_the_wrong_position_is_refused() {
         let alice = signing_key(1);
@@ -2849,9 +2887,9 @@ mod tests {
         ));
     }
 
-    /// A set that reaches a reader unreadable — written by something that
-    /// did not enforce the rules — is an error, not an empty set. Falling
-    /// back to empty would leave every envelope at zero weight.
+    /// A set that a reader cannot read is an error, not an empty set. Such a
+    /// set comes from a writer that did not enforce the rules. An empty set
+    /// as a fallback would give every envelope zero weight.
     #[test]
     fn reading_an_unreadable_key_set_is_an_error() {
         let alice = trusted_key(0xaa, 3);
@@ -2861,8 +2899,8 @@ mod tests {
             },
         })));
 
-        // Installed straight into the store, bypassing the boundary the
-        // way a foreign implementation with laxer rules would.
+        // Installed directly into the store, past the boundary, as a
+        // different implementation with less strict rules would do.
         store
             .install(
                 ledger.head(),
@@ -2887,8 +2925,8 @@ mod tests {
         ));
     }
 
-    /// An empty set is legal — a chain can revoke every key without
-    /// deleting the namespace.
+    /// An empty set is legal. A chain can revoke every key and keep the
+    /// namespace.
     #[test]
     fn an_empty_trusted_key_set_is_valid() {
         let (mut store, mut ledger) = setup(&init());
@@ -2898,8 +2936,8 @@ mod tests {
         assert!(ledger.trusted_keys(&store).unwrap().is_empty());
     }
 
-    /// The id a key is filed under must be exactly what the key derives
-    /// to, in lowercase hex — the form [`KeyId::to_hex`] produces.
+    /// The id that a key is filed under must be exactly the id that the key
+    /// derives to, in lowercase hex. [`KeyId::to_hex`] produces this form.
     #[test]
     fn a_key_is_filed_under_its_own_lowercase_hex_id() {
         let alice = trusted_key(0xaa, 3);
@@ -2928,8 +2966,8 @@ mod tests {
         );
     }
 
-    /// The point of the map form: rotate one key by path, leaving the
-    /// rest of the set untouched.
+    /// This is the purpose of the map form: a write by path rotates one key,
+    /// and the remainder of the set does not change.
     #[test]
     fn a_key_can_be_added_and_revoked_by_path() {
         let (mut store, mut ledger) = setup(&init());
@@ -2970,9 +3008,9 @@ mod tests {
         assert_eq!(keys.keys().copied().collect::<Vec<_>>(), vec![bob.id()]);
     }
 
-    /// A nested write is judged by the same rule as a whole-value write:
-    /// without that, a path could quietly leave the set unreadable, and
-    /// an unreadable set leaves every envelope at zero weight.
+    /// The same rule checks a nested write and a whole-value write. If not,
+    /// a write by path could silently make the set unreadable, and an
+    /// unreadable set gives every envelope zero weight.
     #[test]
     fn a_nested_write_cannot_corrupt_the_trusted_key_set() {
         let alice = trusted_key(0xaa, 3);
@@ -2984,19 +3022,19 @@ mod tests {
         };
 
         let corrupting = [
-            // Garbage in place of a key.
+            // Invalid data in place of a key.
             (
                 path([sub(&hex_id(&alice))]),
                 Some(Value::Int(1)),
                 TrustedKeysError::NotAKey { id: hex_id(&alice) },
             ),
-            // A key filed under an id it doesn't derive to.
+            // A key filed under an id that it does not derive to.
             (
                 path([sub(&bob_id)]),
                 Some(Value::Key(alice.clone())),
                 mismatch(&bob_id),
             ),
-            // Its own id, uppercased — the id is right, the spelling isn't.
+            // Its own id in uppercase. The id is correct, but the spelling is not.
             (
                 path([sub(&upper)]),
                 Some(Value::Key(alice.clone())),
@@ -3032,10 +3070,10 @@ mod tests {
         }
     }
 
-    /// The same guard on the amend path. Appending onto a key is already
-    /// refused as a shape error, but appending under a *fresh* id is a
-    /// legal shape — it conjures a one-entry array where a key belongs,
-    /// and only the namespace's rule catches that.
+    /// The same check on the amend path. An append onto a key is already
+    /// refused as a shape error. But an append under a *new* id has a legal
+    /// shape: it creates a one-entry array in the place of a key. Only the
+    /// rule of the namespace finds that error.
     #[test]
     fn a_nested_amend_cannot_corrupt_the_trusted_key_set() {
         let alice = trusted_key(0xaa, 3);
@@ -3057,13 +3095,14 @@ mod tests {
             .unwrap();
         let head = ledger.head();
 
-        // Onto the key itself: a leaf is not an array.
+        // An append onto the key itself: a leaf is not an array.
         let err = ledger
             .apply(&mut store, &amend_keys(head, path([sub(&hex_id(&alice))])))
             .unwrap_err();
         assert!(matches!(err, ApplyError::AmendTypeMismatch { .. }));
 
-        // Under an id holding nothing: shapes fine, rule refuses.
+        // An append under an id with no value: the shape is legal, and the
+        // rule refuses it.
         let err = ledger
             .apply(
                 &mut store,
@@ -3100,13 +3139,13 @@ mod tests {
         KeyId::from_bytes([byte; 32])
     }
 
-    /// A node id as the namespace files it: the one spelling
-    /// [`KeyId::to_hex`] writes.
+    /// A node id in the form that the namespace files it under: the one
+    /// spelling that [`KeyId::to_hex`] writes.
     fn node_id(byte: u8) -> String {
         node_key(byte).to_hex().as_ref().to_string()
     }
 
-    /// An endpoint id, spelled the way an address writes one.
+    /// An endpoint id, in the spelling that an address uses.
     fn node_z32(seed: u8) -> String {
         iroh::SecretKey::from_bytes(&[seed; 32]).public().to_z32()
     }
@@ -3118,18 +3157,18 @@ mod tests {
         )
     }
 
-    /// An iroh address, as `wire` writes one into a value.
+    /// An iroh address, in the form that `wire` writes into a value.
     fn iroh_addr(seed: u8) -> Value {
         Value::try_from(&endpoint(seed)).unwrap()
     }
 
-    /// What the cluster knows about one node: an address, and whatever
-    /// else it publishes.
+    /// The data that the cluster has about one node: an address, and any
+    /// other data that the node publishes.
     fn node(seed: u8) -> Value {
         map([("iroh", iroh_addr(seed))])
     }
 
-    /// The node set as it is stored: each node filed under its hex key id.
+    /// The node set in its stored form: each node filed under its hex key id.
     fn nodes(entries: impl IntoIterator<Item = (String, Value)>) -> Value {
         Value::Map(entries.into_iter().collect())
     }
@@ -3149,8 +3188,8 @@ mod tests {
         }
     }
 
-    /// A node needs an address; what else it publishes is its own
-    /// business, and rides along unread.
+    /// A node must have an address. The ledger does not read the other data
+    /// that the node publishes, and keeps it unchanged.
     #[test]
     fn cluster_nodes_accepts_a_node_with_an_address() {
         let (mut store, mut ledger) = setup(&init());
@@ -3177,16 +3216,16 @@ mod tests {
                 .map(|namespace| namespace.value),
             Some(value),
         );
-        // What validation accepts is what the reader hands back.
+        // The reader returns the same data that validation accepts.
         assert_eq!(
             ledger.peer_addresses(&store).unwrap(),
             BTreeMap::from([(node_key(0xaa), endpoint(1)), (node_key(0xbb), endpoint(2)),]),
         );
     }
 
-    /// A node's name is read where it is a non-empty string, and is no
-    /// name otherwise — never a refusal, so writes from before the field
-    /// existed still apply.
+    /// The name of a node is read if it is a non-empty string. Other values
+    /// are not a name. They are never refused, so writes from before the
+    /// field existed still apply.
     #[test]
     fn cluster_nodes_reads_a_name_where_one_is_set() {
         let (mut store, mut ledger) = setup(&init());
@@ -3226,8 +3265,8 @@ mod tests {
         );
     }
 
-    /// An empty set is legal — a cluster that knows of no node yet is not
-    /// a corrupt one.
+    /// An empty set is legal. A cluster that knows no nodes yet is not
+    /// corrupt.
     #[test]
     fn cluster_nodes_accepts_an_empty_set() {
         let (mut store, mut ledger) = setup(&init());
@@ -3237,8 +3276,8 @@ mod tests {
             .unwrap();
     }
 
-    /// Every way a whole-value write can leave the namespace holding
-    /// something no reader could use, refused before it is stored.
+    /// Every way that a whole-value write can give the namespace a value
+    /// that no reader can use. Each write is refused before it is stored.
     #[test]
     fn apply_rejects_an_invalid_cluster_nodes_set() {
         let id = node_id(0xaa);
@@ -3249,11 +3288,11 @@ mod tests {
             ])
         };
         let invalid = [
-            // The namespace itself is a map of nodes, nothing else.
+            // The namespace itself must be a map of nodes, and nothing else.
             (Value::String("nodes".into()), "not a map".to_string()),
             (Value::Int(1), "not a map".to_string()),
             (Value::Array(vec![]), "not a map".to_string()),
-            // Filed under something that is not a key id.
+            // Filed under a value that is not a key id.
             (
                 nodes([("nope".to_string(), node(1))]),
                 format!("nope: {}", KeyId::from_hex("nope").unwrap_err()),
@@ -3266,8 +3305,8 @@ mod tests {
                     KeyId::from_hex(node_id(0xaa).replace('a', "z")).unwrap_err(),
                 ),
             ),
-            // Its own id, uppercased — the id is right, the spelling
-            // isn't, and both spellings would fold into one entry.
+            // Its own id in uppercase. The id is correct, but the spelling is
+            // not, and the reader would fold both spellings into one entry.
             (
                 nodes([(node_id(0xaa).to_uppercase(), node(1))]),
                 format!(
@@ -3285,18 +3324,18 @@ mod tests {
                     node_id(0xaa).to_uppercase(),
                 ),
             ),
-            // A node is a map of what is known about it.
+            // A node is a map of the data about it.
             (
                 nodes([(id.clone(), Value::String("192.0.2.1:4433".into()))]),
                 format!("{id}: not a map"),
             ),
-            // Known, but not how to reach it.
+            // A known node with no address.
             (
                 nodes([(id.clone(), map([("name", Value::String("alice".into()))]))]),
                 format!("{id}: missing or invalid `iroh` value"),
             ),
-            // An address that is not one, at three depths: not a map at
-            // all, an unreadable id, an unreadable transport.
+            // An invalid address, at three depths: not a map, an unreadable
+            // id, and an unreadable transport.
             (
                 nodes([(id.clone(), map([("iroh", Value::Int(1))]))]),
                 format!("{id}: {}", AddrError::NotAMap("endpoint address")),
@@ -3354,39 +3393,39 @@ mod tests {
         }
     }
 
-    /// A nested write is judged by the same rule as a whole-value write:
-    /// a path must not be able to leave behind a node the cluster cannot
-    /// reach.
+    /// The same rule checks a nested write and a whole-value write. A write
+    /// by path must not leave a node that the cluster cannot reach.
     #[test]
     fn a_nested_write_cannot_corrupt_the_cluster_nodes() {
         let id = node_id(0xaa);
         let corrupting = [
-            // Garbage in place of the address.
+            // Invalid data in place of the address.
             (
                 path([sub(&id), sub("iroh")]),
                 Some(Value::Int(1)),
                 format!("{id}: {}", AddrError::NotAMap("endpoint address")),
             ),
-            // The address cleared away, leaving a node no one can reach.
+            // The address is cleared, so no one can reach the node.
             (
                 path([sub(&id), sub("iroh")]),
                 None,
                 format!("{id}: missing or invalid `iroh` value"),
             ),
-            // Reached into: the id inside the address is still judged.
+            // A write inside the address: the id inside the address is
+            // still checked.
             (
                 path([sub(&id), sub("iroh"), sub("endpoint_id")]),
                 Some(Value::Int(1)),
                 format!("{id}: {}", AddrError::MissingField("endpoint_id")),
             ),
-            // A whole node under an id that is not one.
+            // A whole node under an invalid id.
             (
                 path([sub("nope")]),
                 Some(node(2)),
                 format!("nope: {}", KeyId::from_hex("nope").unwrap_err()),
             ),
-            // A second spelling of an id already in the set: stored it
-            // would be two entries the reader folds into one.
+            // A second spelling of an id that is already in the set. If it
+            // were stored, the reader would fold the two entries into one.
             (
                 path([sub(&node_id(0xaa).to_uppercase())]),
                 Some(node(2)),
@@ -3395,7 +3434,7 @@ mod tests {
                     node_id(0xaa).to_uppercase(),
                 ),
             ),
-            // A node that is only metadata.
+            // A node that has only metadata.
             (
                 path([sub(&node_id(0xbb))]),
                 Some(map([("name", Value::String("bob".into()))])),
@@ -3428,8 +3467,8 @@ mod tests {
         }
     }
 
-    /// The same guard on the amend path, where the shape of the write is
-    /// legal and only the namespace's rule catches what it leaves behind.
+    /// The same check on the amend path. Here the shape of the write is
+    /// legal, and only the rule of the namespace finds the bad result.
     #[test]
     fn a_nested_amend_cannot_corrupt_the_cluster_nodes() {
         let id = node_id(0xaa);
@@ -3450,7 +3489,7 @@ mod tests {
             .unwrap();
         let head = ledger.head();
 
-        // Onto the endpoint id: a leaf is not an array.
+        // An append onto the endpoint id: a leaf is not an array.
         let err = ledger
             .apply(
                 &mut store,
@@ -3459,7 +3498,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ApplyError::AmendTypeMismatch { .. }));
 
-        // Onto the transport list: a legal append, an unreadable address.
+        // An append onto the transport list: the append is legal, but the
+        // address is unreadable.
         let err = ledger
             .apply(
                 &mut store,
@@ -3471,16 +3511,17 @@ mod tests {
             format!("{id}: {}", AddrError::NotAMap("transport address")),
         );
 
-        // Under an id holding nothing: shapes fine, conjures a one-entry
-        // array where a node belongs.
+        // An append under an id with no value: the shape is legal, but it
+        // creates a one-entry array in the place of a node.
         let fresh = node_id(0xbb);
         let err = ledger
             .apply(&mut store, &amend_nodes(head, path([sub(&fresh)])))
             .unwrap_err();
         assert_eq!(refusal(&err), format!("{fresh}: not a map"));
 
-        // The address deleted out from under the node by what it holds:
-        // a legal delete on a map, leaving a node no one can reach.
+        // A delete-matching removes the address from the node by its
+        // contents. The delete on a map is legal, but no one can reach the
+        // node after it.
         let err = ledger
             .apply(
                 &mut store,
@@ -3506,9 +3547,9 @@ mod tests {
         );
     }
 
-    /// What the check above is for: every id in a stored set reads back
-    /// as its own entry, so a node can never be displaced by another
-    /// spelling of its id.
+    /// This is the purpose of the check above: every id in a stored set is
+    /// read as its own entry. Thus another spelling of the id of a node can
+    /// never replace that node.
     #[test]
     fn every_stored_node_reads_back() {
         let (mut store, mut ledger) = setup(&init());
@@ -3524,7 +3565,8 @@ mod tests {
         assert_eq!(ledger.peer_addresses(&store).unwrap().len(), entries.len());
     }
 
-    /// Absence is not corruption: a cluster may forget every node it knew.
+    /// An absent namespace is not corrupt. A cluster can forget every node
+    /// that it knew.
     #[test]
     fn the_cluster_nodes_namespace_can_be_deleted() {
         let (mut store, mut ledger) = setup(&init());
@@ -3543,12 +3585,12 @@ mod tests {
             ledger.namespace(&store, &key(CLUSTER_NODES_KEY)).unwrap(),
             None,
         );
-        // Absent is the empty set, not an error.
+        // An absent namespace is the empty set, not an error.
         assert!(ledger.peer_addresses(&store).unwrap().is_empty());
     }
 
-    /// The boundary covers genesis: a checkpoint cannot install a node
-    /// set an update would be refused for.
+    /// Validation at the boundary also applies to genesis. A checkpoint
+    /// cannot install a node set that an update would be refused for.
     #[test]
     fn init_rejects_an_invalid_cluster_nodes_set() {
         let mut store = MemStorage::default();
@@ -3574,8 +3616,9 @@ mod tests {
         ));
     }
 
-    /// Both thresholds read the reserved namespace, default to nothing
-    /// required, and are versioned per position like any other config.
+    /// The two thresholds are read from their reserved namespaces. By
+    /// default they require nothing. They have a version for each position,
+    /// as all other config does.
     #[test]
     fn thresholds_read_their_reserved_namespaces() {
         let alice = signing_key(1);
@@ -3605,12 +3648,13 @@ mod tests {
                 .unwrap();
             assert_eq!(read(&store, &ledger), 2);
 
-            // The old head still sees what was in force there.
+            // The old head still has the value that applied at that head.
             let past = Ledger::open(&store, before).unwrap();
             assert_eq!(read(&store, &past), 0);
 
-            // Deleting the namespace has to clear the threshold it
-            // installed — the floor binds the envelope that lifts it.
+            // A delete of the namespace must meet the threshold that the
+            // namespace set. The minimum applies to the envelope that
+            // removes it.
             let removal = delete(ledger.head(), namespace);
             let signed = verified(&store, &ledger, sign(sign(removal.clone(), &alice), &bob));
             ledger.apply(&mut store, &signed).unwrap();
@@ -3618,8 +3662,8 @@ mod tests {
         }
     }
 
-    /// Zero is legal — the threshold present but not in force — while
-    /// anything that isn't a non-negative `u32` is refused at apply.
+    /// Zero is legal: the threshold is present but does not apply. A value
+    /// that is not a non-negative `u32` is refused at apply.
     #[test]
     fn apply_rejects_an_invalid_threshold() {
         let cases = [
@@ -3668,7 +3712,8 @@ mod tests {
         }
     }
 
-    /// An envelope worth less than the floor in force does not apply.
+    /// An envelope with less weight than the minimum that applies does not
+    /// apply.
     #[test]
     fn apply_refuses_an_envelope_below_the_weight_floor() {
         let alice = signing_key(1);
@@ -3681,7 +3726,7 @@ mod tests {
             .unwrap();
         let head = ledger.head();
 
-        // Unsigned: verified, and worth nothing.
+        // Unsigned: verified, with zero weight.
         let bare = unsigned(head);
         let err = ledger.apply(&mut store, &bare).unwrap_err();
         assert!(matches!(
@@ -3693,14 +3738,15 @@ mod tests {
         ));
         assert_eq!(ledger.head(), head, "head must not move");
 
-        // Signed by a key worth exactly the floor: clears it.
+        // Signed by a key with a weight equal to the minimum: it meets the
+        // minimum.
         let signed = verified(&store, &ledger, sign(bare, &alice));
         ledger.apply(&mut store, &signed).unwrap();
         assert_ne!(ledger.head(), head);
     }
 
-    /// The count is of distinct keys, so one key signing twice does not
-    /// stand in for two signers however heavy it is.
+    /// The count is of distinct keys. Thus one key that signs two times does
+    /// not count as two signers, whatever its weight.
     #[test]
     fn apply_refuses_an_envelope_below_the_signature_floor() {
         let alice = signing_key(1);
@@ -3719,8 +3765,8 @@ mod tests {
 
         let envelope = unsigned(head);
 
-        // One heavy signer, counted once however many times it signs —
-        // the second signature replaces the first rather than adding one.
+        // One heavy signer counts one time, however many times it signs.
+        // The second signature replaces the first, and does not add one.
         let padded = verified(
             &store,
             &ledger,
@@ -3736,13 +3782,14 @@ mod tests {
         ));
         assert_eq!(ledger.head(), head, "head must not move");
 
-        // Two distinct signers clear it, however light the second is.
+        // Two distinct signers meet it, whatever the weight of the second.
         let both = verified(&store, &ledger, sign(sign(envelope.clone(), &alice), &bob));
         ledger.apply(&mut store, &both).unwrap();
         assert_ne!(ledger.head(), head);
     }
 
-    /// Attaches the status `Chain` would have attached before storing.
+    /// Attaches the status that `Chain` would attach before it stores the
+    /// envelope.
     fn verified(store: &MemStorage, ledger: &Ledger, mut envelope: Envelope) -> Envelope {
         let status = ledger.verify_envelope(store, &envelope).unwrap();
         envelope.set_verification_status(status);
@@ -3757,8 +3804,8 @@ mod tests {
         }))
     }
 
-    /// Config is namespace data under a reserved key: setting it is an
-    /// ordinary write, versioned per position like everything else.
+    /// Config is namespace data under a reserved key. A config change is a
+    /// usual write, with a version for each position, as all other data.
     #[test]
     fn min_keep_minutes_reads_the_reserved_namespace() {
         let (mut store, mut ledger) = setup(&init());
@@ -3773,14 +3820,14 @@ mod tests {
             .unwrap();
         assert_eq!(ledger.min_keep_minutes(&store).unwrap(), 42);
 
-        // The old head still sees what was in force there.
+        // The old head still has the value that applied at that head.
         let past = Ledger::open(&store, before).unwrap();
         assert_eq!(
             past.min_keep_minutes(&store).unwrap(),
             DEFAULT_MIN_KEEP_MINUTES
         );
 
-        // Deleting the namespace reverts to the default.
+        // A delete of the namespace makes the default apply again.
         ledger
             .apply(&mut store, &delete(ledger.head(), MIN_KEEP_MINUTES_KEY))
             .unwrap();
@@ -3790,8 +3837,8 @@ mod tests {
         );
     }
 
-    /// Updates to the reserved floor are validated at apply: anything but
-    /// a positive integer that fits a `u32` is refused before the commit.
+    /// Updates to the reserved floor are validated at apply. A value that is
+    /// not a positive integer that fits a `u32` is refused before the commit.
     #[test]
     fn apply_rejects_an_invalid_min_keep_value() {
         let invalid = [
@@ -3821,8 +3868,9 @@ mod tests {
         }
     }
 
-    /// The boundary covers genesis too: an `Init` checkpoint can't
-    /// smuggle in a reserved value an update would be refused for.
+    /// Validation at the boundary also applies to genesis. An `Init`
+    /// checkpoint cannot add a reserved value that an update would be
+    /// refused for.
     #[test]
     fn init_rejects_an_invalid_reserved_value() {
         let mut store = MemStorage::default();
@@ -3840,9 +3888,9 @@ mod tests {
         ));
     }
 
-    /// A checkpoint built from a ledger's state reopens to exactly that
-    /// state — that's what lets a chain be compacted or rewritten, in the
-    /// same store, alongside the chain it came from.
+    /// A checkpoint built from the state of a ledger opens at exactly that
+    /// state. Thus a chain can be compacted or rewritten in the same store,
+    /// beside the chain that it came from.
     #[test]
     fn checkpoint_reopens_to_the_same_state() {
         let (mut store, mut ledger) = setup(&init());
@@ -3862,8 +3910,10 @@ mod tests {
         assert_ne!(reopened.head(), ledger.head(), "new chain, new head");
     }
 
-    /// The schema [`nested`] conforms to: `count` required and at most
-    /// 10, `list` at most three strings, `a` a map of strings.
+    /// The schema that [`nested`] conforms to:
+    ///  - `count` is required and is at most 10.
+    ///  - `list` has at most three strings.
+    ///  - `a` is a map of strings.
     fn nested_schema() -> Value {
         let of = |kind: &str| map([("type", kind.into())]);
         map([
@@ -3895,7 +3945,7 @@ mod tests {
         }))
     }
 
-    /// [`nested_ledger`], with [`nested_schema`] in force over `n`.
+    /// [`nested_ledger`], with [`nested_schema`] applied to `n`.
     fn schema_ledger() -> (MemStorage, Ledger) {
         let (mut store, mut ledger) = nested_ledger();
         let schemas = map([("n", nested_schema())]);
@@ -3905,8 +3955,8 @@ mod tests {
         (store, ledger)
     }
 
-    /// Applies `envelope`, expecting `n` to be refused for breaking its
-    /// schema, and yields how.
+    /// Applies `envelope`, and expects a refusal because `n` breaks its
+    /// schema. Returns the violation.
     fn violation(store: &mut MemStorage, ledger: &mut Ledger, envelope: &Envelope) -> String {
         let before = ledger.head();
         match ledger.apply(store, envelope) {
@@ -4004,8 +4054,8 @@ mod tests {
         );
     }
 
-    /// A nested write into the schema set tightens a schema just as a
-    /// whole one does, so it is held to the same check.
+    /// A nested write into the schema set makes a schema stricter, as a
+    /// whole-schema write does. Thus the same check applies to it.
     #[test]
     fn a_nested_schema_write_is_judged_against_its_namespace() {
         let (mut store, mut ledger) = schema_ledger();
@@ -4041,7 +4091,7 @@ mod tests {
             }) if k == key(SCHEMA_KEY) && namespace == "n"
         ));
 
-        // A nested write cannot leave one behind either.
+        // A nested write also cannot leave a malformed schema.
         let (mut store, mut ledger) = schema_ledger();
         let envelope = Envelope::new(Msg::SetNamespaceKey(SetNamespaceKey {
             prev: ledger.head(),
@@ -4071,8 +4121,9 @@ mod tests {
         ));
     }
 
-    /// Absent satisfies any schema: the namespace can go, and what comes
-    /// back under its name is held to the schema that waited for it.
+    /// An absent namespace conforms to all schemas. The namespace can be
+    /// deleted. A new namespace under its name must conform to the schema
+    /// that stayed in the schema set.
     #[test]
     fn a_schema_outlives_its_namespace() {
         let (mut store, mut ledger) = schema_ledger();

@@ -40,8 +40,8 @@ async fn async_main() -> Result<(), cli::Error> {
     cli::execute(cli, &mut std::io::stdout(), interrupted()).await
 }
 
-/// Resolves on the first interrupt or terminate signal; never, where the
-/// signals cannot be listened for — the filer then runs until killed.
+/// Resolves on the first interrupt or terminate signal. If the signals cannot
+/// be received, it never resolves, and the filer runs until it is killed.
 async fn interrupted() {
     let (Ok(mut interrupt), Ok(mut terminate)) = (
         signal(SignalKind::interrupt()),

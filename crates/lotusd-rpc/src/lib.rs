@@ -1,16 +1,16 @@
-//! The request/response protocol lotusd speaks on its local control socket.
+//! The request/response protocol that lotusd uses on its local control socket.
 //!
-//! One connection carries one request. The daemon answers it with a stream
-//! of zero or more responses and then closes, so a long-poll is an ordinary
-//! request whose responses arrive late — there is no multiplexing to get
-//! wrong and no request id to correlate.
+//! One connection contains one request. The daemon sends a stream of zero or
+//! more responses to it, and then closes the connection. Thus a long-poll is
+//! an ordinary request whose responses arrive late. There is no multiplexing
+//! and no request id.
 //!
-//! Frames are canonical CBOR, as on the ledger wire: everything moves
-//! through [`wire::encode`] and [`wire::decode`].
+//! Frames are canonical CBOR, as on the ledger wire. All data goes through
+//! [`wire::encode`] and [`wire::decode`].
 //!
-//! A method is declared once, as a [`Method`], which pairs the request type
-//! with the response variant it is answered by. Clients reach it through
-//! [`call`] or [`Call`], the daemon through [`serve`] and [`Handler`].
+//! Each method is declared once, as a [`Method`]. A [`Method`] pairs the request
+//! type with the response variant that answers it. Clients use [`call`] or
+//! [`Call`]. The daemon uses [`serve`] and [`Handler`].
 
 mod error;
 pub use error::Error;

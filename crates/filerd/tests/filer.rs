@@ -1,5 +1,5 @@
-//! A filer end to end: against a real daemon over its control socket, and
-//! real iroh endpoints on an in-memory network.
+//! End-to-end tests of a filer. The tests use a real daemon over its control
+//! socket, and real iroh endpoints on an in-memory network.
 
 use std::time::Duration;
 
@@ -24,16 +24,16 @@ use lotusd::{Core, IfInitialized, Server, ServerHandle};
 use tempfile::TempDir;
 use tokio::{net::UnixListener, task::JoinHandle, time::timeout};
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The maximum time for a step before the test fails as hung. The value is
+/// large, because it only limits a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(20);
 
-/// A daemon on a fresh state dir, and a client at its socket.
+/// A daemon on a new state dir, and a client on its socket.
 struct Daemon {
     client: Client,
-    /// The directory a filer started by [`filer`] serves as `scratch`.
+    /// The directory that a filer started by [`filer`] serves as `scratch`.
     volume: TempDir,
-    // Held so the socket and the mainloop outlive the test.
+    // Keep this, so that the socket and the mainloop stay alive until the test ends.
     _dir: TempDir,
     _handle: ServerHandle,
     _join: JoinHandle<()>,
@@ -59,13 +59,13 @@ fn secret(seed: u8) -> SecretKey {
     SecretKey::from_bytes(&[seed; 32])
 }
 
-/// An endpoint on `network` only, dialled by id alone, accepting every
-/// framing.
+/// An endpoint only on `network`, dialled only by id, that accepts all
+/// framings.
 async fn endpoint(network: &TestNetwork, secret: SecretKey) -> Endpoint {
     endpoint_accepting(network, secret, Framing::alpns()).await
 }
 
-/// An endpoint on `network` only, dialled by id alone, accepting `alpns`.
+/// An endpoint only on `network`, dialled only by id, that accepts `alpns`.
 async fn endpoint_accepting(
     network: &TestNetwork,
     secret: SecretKey,
@@ -91,13 +91,13 @@ fn path(text: &str) -> SubkeyPath {
     text.parse().unwrap()
 }
 
-/// A filer serving `scratch` on `endpoint`.
+/// A filer that serves `scratch` on `endpoint`.
 fn filer(daemon: &Daemon, endpoint: &Endpoint) -> Filer {
     Filer::new(daemon.client.clone(), endpoint.clone())
         .with_volume(scratch(), Backing::open(daemon.volume.path()).unwrap())
 }
 
-/// Waits for `scratch`'s listing to reach a standing `wanted` accepts.
+/// Waits until the listing of `scratch` has a status that `wanted` accepts.
 async fn standing(handle: &FilerHandle, wanted: impl Fn(&Standing) -> bool) -> Standing {
     let mut standings = handle.standings();
     let reached = timeout(
@@ -110,7 +110,7 @@ async fn standing(handle: &FilerHandle, wanted: impl Fn(&Standing) -> bool) -> S
     reached[&scratch()].clone()
 }
 
-/// Waits for the filer to have read what `scratch` permits `client`.
+/// Waits until the filer has read the permission of `client` on `scratch`.
 async fn sees(handle: &FilerHandle, client: EndpointId, wanted: Option<Mode>) {
     let mut view = handle.view();
     timeout(
@@ -131,7 +131,7 @@ async fn sees(handle: &FilerHandle, client: EndpointId, wanted: Option<Mode>) {
     .unwrap();
 }
 
-/// The endpoint id the ledger names for `scratch`.
+/// The endpoint id that the ledger names for `scratch`.
 async fn listed(daemon: &Daemon) -> Option<EndpointId> {
     daemon
         .client
@@ -142,8 +142,8 @@ async fn listed(daemon: &Daemon) -> Option<EndpointId> {
         .map(|endpoint| EndpointAddr::try_from(&endpoint).unwrap().id)
 }
 
-/// Permits `client` on `scratch` under `name`, at `mode` as the ledger
-/// spells one.
+/// Permits `client` on `scratch` under `name`, with `mode` in the ledger
+/// format.
 async fn permit(daemon: &Daemon, name: &str, client: EndpointId, mode: &str) {
     daemon
         .client
@@ -156,7 +156,7 @@ async fn permit(daemon: &Daemon, name: &str, client: EndpointId, mode: &str) {
         .unwrap();
 }
 
-/// Lists `scratch` with no clients, under `endpoint` when given.
+/// Lists `scratch` with no clients, under `endpoint` if it is given.
 async fn list(daemon: &Daemon, endpoint: Option<EndpointId>) {
     let entry = Value::Map(
         [(ALLOWED_CLIENTS.to_owned(), Value::Map(Default::default()))]
@@ -180,7 +180,7 @@ async fn list(daemon: &Daemon, endpoint: Option<EndpointId>) {
         .unwrap();
 }
 
-/// Why the far side closed `conn`, as one of the protocol's reasons.
+/// The protocol reason why the other side closed `conn`.
 async fn closed(conn: &Connection) -> Close {
     match timeout(GRACE, conn.closed())
         .await
@@ -193,7 +193,7 @@ async fn closed(conn: &Connection) -> Close {
     }
 }
 
-/// Connects `from` to the filer at `to` and asks for `scratch`.
+/// Connects `from` to the filer at `to` and requests `scratch`.
 async fn connect(from: &Endpoint, to: EndpointId) -> Result<(Connection, Welcome), Close> {
     let conn = timeout(
         GRACE,
@@ -409,7 +409,7 @@ async fn shutting_down_hangs_up_on_clients() {
     assert_eq!(closed(&conn).await, Close::ShuttingDown);
 }
 
-/// Sends one operation on its own stream and reads the answer.
+/// Sends one operation on its own stream and reads the reply.
 async fn op(conn: &Connection, request: Request) -> Reply {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     write_frame(&mut send, &request).await.unwrap();
@@ -423,7 +423,7 @@ fn name(text: &str) -> Name {
     Name::try_new(text).unwrap()
 }
 
-/// A filer serving `scratch` to `writer` read-write and `reader` read-only.
+/// A filer that serves `scratch` to `writer` read-write and to `reader` read-only.
 async fn shared(
     daemon: &Daemon,
     endpoint: &Endpoint,
@@ -687,7 +687,7 @@ fn put_of(name_: &str, contents: &[u8]) -> Put {
     }
 }
 
-/// The partial files left in the volume's root.
+/// The partial files that remain in the root of the volume.
 fn partials(daemon: &Daemon) -> Vec<String> {
     std::fs::read_dir(daemon.volume.path())
         .unwrap()
@@ -765,8 +765,8 @@ async fn a_session_puts_only_what_the_filer_lacks() {
     handle.shutdown().await;
 }
 
-/// `len` bytes, larger than a request or a block: text that packs, then
-/// noise that does not.
+/// `len` bytes, larger than a request or a block: text that compresses, then
+/// random bytes that do not compress.
 fn mixed(len: usize) -> Vec<u8> {
     let text = b"the quick brown fox jumps over the lazy dog\n"
         .iter()
@@ -778,7 +778,7 @@ fn mixed(len: usize) -> Vec<u8> {
     text.chain(noise).collect()
 }
 
-/// The whole of the file `node`, a request at a time.
+/// All of the file `node`, read one request at a time.
 async fn read_whole(session: &Session, node: NodeId) -> Vec<u8> {
     let mut contents = Vec::new();
     loop {
@@ -843,7 +843,7 @@ async fn a_session_speaks_plain_to_a_filer_that_predates_lz4() {
     handle.shutdown().await;
 }
 
-/// The bytes a put sends, then `sealed` as their digest.
+/// The bytes that a put sends, then `sealed` as their digest.
 async fn raw_put(conn: &Connection, put: &Put, contents: &[u8], sealed: Digest) -> Reply {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     write_frame(&mut send, &Request::Put(put.clone()))
@@ -900,7 +900,7 @@ async fn a_put_cut_off_leaves_what_was_there() {
         .await
         .unwrap();
     send.write_all(&[0; 10]).await.unwrap();
-    // The partial is made before the bytes arrive; wait for it.
+    // The filer makes the partial file before the bytes arrive. Wait for it.
     timeout(GRACE, async {
         while partials(&daemon).is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -925,9 +925,9 @@ async fn a_put_cut_off_leaves_what_was_there() {
     handle.shutdown().await;
 }
 
-/// Refused at once, without the filer reading what would be written —
-/// more than a stream's window, so the client would stall were it not
-/// told.
+/// The filer refuses the put immediately, and does not read the bytes. The
+/// bytes are more than the window of a stream. Thus if the filer did not
+/// tell the client, the client would stop.
 #[tokio::test]
 async fn a_read_only_client_cannot_put() {
     let daemon = daemon().await;
@@ -963,8 +963,8 @@ async fn a_read_only_client_cannot_put() {
     handle.shutdown().await;
 }
 
-/// The filer keeps nothing per connection, so one that restarts costs a
-/// session nothing but the dial.
+/// The filer keeps no state per connection. Thus when the filer restarts, the
+/// session only has to dial again.
 #[tokio::test]
 async fn a_session_carries_on_across_a_filer_restart() {
     let daemon = daemon().await;

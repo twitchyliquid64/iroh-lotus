@@ -1,8 +1,8 @@
-//! Paths into the value a namespace holds.
+//! Paths into the value of a namespace.
 //!
-//! A namespace's value can be a whole tree of maps and arrays; a
-//! [`SubkeyPath`] addresses one value inside it, so an update can amend a
-//! branch without republishing the trunk.
+//! The value of a namespace can be a tree of maps and arrays. A
+//! [`SubkeyPath`] addresses one value inside it. Thus an update can change
+//! one branch and does not have to publish the whole value again.
 
 use core::{
     fmt::{self, Write as _},
@@ -13,10 +13,10 @@ use nutype::nutype;
 
 use crate::codec::dual_repr;
 
-/// One step of a path into a namespace's value.
+/// One step of a path into the value of a namespace.
 ///
-/// `dual_repr!` below defines the serde representations: integer wire
-/// tags, adjacently tagged full names in JSON.
+/// `dual_repr!` below defines the serde representations: integer tags on
+/// the wire, and adjacently tagged full names in JSON.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Subkey {
     /// A key of a [`Value::Map`](crate::msg::Value::Map).
@@ -33,13 +33,17 @@ dual_repr! {
 }
 
 impl Subkey {
-    /// Whether a key reads unambiguously bare, as `host` in
-    /// `servers[0].host`. Anything else is written bracket-quoted.
+    /// Whether a key has only one meaning without quotes, as `host` in
+    /// `servers[0].host`. All other keys are written in quoted brackets.
     ///
-    /// Wider than RFC 9535's member-name shorthand — `my-key` and hex key
-    /// ids are bare here — but never a key the parser could misread: the
-    /// structural characters, quotes, a backslash, a control character,
-    /// the empty key, or a leading `$`.
+    /// This accepts more than the member-name shorthand of RFC 9535. For
+    /// example, `my-key` and hex key ids are bare here. But it never accepts
+    /// a key that the parser can read incorrectly. These keys are always
+    /// quoted:
+    ///  - keys with structural characters, quotes, a backslash or a control
+    ///    character,
+    ///  - the empty key,
+    ///  - keys that start with `$`.
     fn is_bare(key: &str) -> bool {
         !key.is_empty()
             && !key.starts_with('$')
@@ -55,9 +59,9 @@ impl Subkey {
 }
 
 impl fmt::Display for Subkey {
-    /// Keys are bare, or single-quoted in brackets when they must be
-    /// (`['my.key']`); indices are bracketed. The quoted form escapes as
-    /// JSONPath (RFC 9535) does.
+    /// Keys are bare, or in single quotes in brackets when necessary
+    /// (`['my.key']`). Indices are in brackets. The quoted form uses the
+    /// escapes of JSONPath (RFC 9535).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Subkey::Key(key) if Self::is_bare(key) => f.write_str(key),
@@ -83,8 +87,8 @@ impl fmt::Display for Subkey {
 
 /// A path to a value nested inside a namespace.
 ///
-/// Never empty: the empty path addresses the namespace's value as a whole,
-/// which is [`SetNamespace`](crate::msg::SetNamespace)'s job.
+/// Never empty. The empty path addresses the whole value of the namespace,
+/// and [`SetNamespace`](crate::msg::SetNamespace) does that.
 #[nutype(
     validate(predicate = |path| !path.is_empty()),
     derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Serialize, Deserialize)
@@ -92,11 +96,11 @@ impl fmt::Display for Subkey {
 pub struct SubkeyPath(Vec<Subkey>);
 
 impl fmt::Display for SubkeyPath {
-    /// Keys are dotted and indices bracketed, e.g. `servers[0].host`, in
-    /// the shape of a JSONPath without its leading `$`. A key that can't
-    /// be written bare is bracket-quoted instead: `servers['my.key']`.
-    /// A leading dot is never emitted, so a path opening on an index or
-    /// a quoted key reads `[0].host`.
+    /// Keys have dots and indices have brackets, e.g. `servers[0].host`. This
+    /// is the shape of a JSONPath without its leading `$`. A key that cannot
+    /// be written bare is written in quoted brackets: `servers['my.key']`.
+    /// The path never starts with a dot. Thus a path that starts with an
+    /// index or a quoted key is written as `[0].host`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.as_ref()
             .iter()
@@ -113,22 +117,22 @@ impl fmt::Display for SubkeyPath {
 impl FromStr for SubkeyPath {
     type Err = PathParseError;
 
-    /// Reads a path the way JSONPath (RFC 9535) writes one, minus the
-    /// need for the leading `$`: dotted keys, bracketed indices, and
-    /// bracket-quoted keys for anything a bare key can't spell —
+    /// Parses a path in the JSONPath (RFC 9535) syntax, but the leading `$`
+    /// is optional. The syntax has dotted keys, indices in brackets, and keys
+    /// in quoted brackets for all keys that cannot be bare. Examples:
     /// `servers[0].host`, `$.servers[0].host`, `servers['my.key']`,
-    /// `["it's"]`. Quoted keys take JSON's escapes: `\'`, `\"`, `\\`,
-    /// `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX`, surrogate pairs
-    /// included.
+    /// `["it's"]`. Quoted keys use the JSON escapes: `\'`, `\"`, `\\`,
+    /// `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX`, including
+    /// surrogate pairs.
     ///
-    /// Bare keys are read more leniently than the RFC's shorthand: only
-    /// `.` and `[` end one, so `my-key` and `3fa9` need no quotes. What
-    /// [`Display`](fmt::Display) writes always reads back as the same
-    /// path.
+    /// The rules for bare keys are less strict than the RFC shorthand. Only
+    /// `.` and `[` end a bare key, so `my-key` and `3fa9` need no quotes.
+    /// The output of [`Display`](fmt::Display) always parses back to the
+    /// same path.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let mut segments = Vec::new();
-        // A `$` is the root only where JSONPath puts one: alone, or
-        // before a `.` or `[`. Anywhere else it opens a bare key.
+        // A `$` is the root only in the JSONPath positions: alone, or
+        // before a `.` or `[`. In all other positions it starts a bare key.
         let (mut rest, rooted) = match text.strip_prefix('$') {
             Some(after) if after.is_empty() || after.starts_with(['.', '[']) => (after, true),
             _ => (text, false),
@@ -143,8 +147,8 @@ impl FromStr for SubkeyPath {
                     after
                 }
                 None => {
-                    // A dot introduces every key but the first — and the
-                    // first too, once a `$` stands before it.
+                    // A dot comes before each key except the first. It also
+                    // comes before the first key if a `$` is before it.
                     let body = match rest.strip_prefix('.') {
                         Some(_) if first && !rooted => {
                             return Err(PathParseError::EmptyKey(text.to_string()));
@@ -168,9 +172,9 @@ impl FromStr for SubkeyPath {
     }
 }
 
-/// Reads what follows an opening `[` — an index or a quoted key, with
-/// blanks allowed around it — through the closing `]`, yielding the
-/// segment and the text after the bracket.
+/// Parses the text after an opening `[`, up to and including the closing
+/// `]`. The text is an index or a quoted key, and it can have blanks around
+/// it. Returns the segment and the text after the bracket.
 fn parse_bracket<'a>(inner: &'a str, text: &str) -> Result<(Subkey, &'a str), PathParseError> {
     let inner = inner.trim_start_matches(BLANK);
     let unclosed = || PathParseError::UnclosedBracket(text.to_string());
@@ -186,7 +190,7 @@ fn parse_bracket<'a>(inner: &'a str, text: &str) -> Result<(Subkey, &'a str), Pa
 
     let (selector, after) = inner.split_once(']').ok_or_else(unclosed)?;
     let selector = selector.trim_matches(BLANK);
-    // A `u32` never carries a sign or blanks; `parse` would take a `+`.
+    // A `u32` never has a sign or blanks. `parse` accepts a `+`.
     let index = selector
         .bytes()
         .all(|b| b.is_ascii_digit())
@@ -199,8 +203,8 @@ fn parse_bracket<'a>(inner: &'a str, text: &str) -> Result<(Subkey, &'a str), Pa
 /// The blanks RFC 9535 allows inside brackets.
 const BLANK: [char; 4] = [' ', '\t', '\n', '\r'];
 
-/// Reads a quoted key up to its closing `quote`, resolving escapes, and
-/// yields it with the text after the quote.
+/// Parses a quoted key up to its closing `quote` and resolves escapes.
+/// Returns the key and the text after the quote.
 fn unquote<'a>(
     body: &'a str,
     quote: char,
@@ -228,7 +232,7 @@ fn unquote<'a>(
                         let (c, consumed) = unescape_unicode(rest).ok_or_else(|| {
                             bad(&format!("u{}", rest.chars().take(4).collect::<String>()))
                         })?;
-                        // Advance past what the escape spanned.
+                        // Skip the characters of the escape.
                         chars.by_ref().take(consumed).for_each(drop);
                         c
                     }
@@ -241,9 +245,9 @@ fn unquote<'a>(
     Err(unclosed())
 }
 
-/// Reads the `XXXX` of a `\uXXXX` escape — and, for a high surrogate, the
-/// `\uXXXX` low surrogate it must be followed by — from the front of
-/// `rest`, yielding the character and how many characters were consumed.
+/// Parses the `XXXX` of a `\uXXXX` escape from the start of `rest`. For a
+/// high surrogate, it also parses the `\uXXXX` low surrogate that must come
+/// after it. Returns the character and the number of characters consumed.
 fn unescape_unicode(rest: &str) -> Option<(char, usize)> {
     let unit = |at: usize| {
         rest.get(at..at + 4)
@@ -265,22 +269,22 @@ fn unescape_unicode(rest: &str) -> Option<(char, usize)> {
     }
 }
 
-/// Why a path could not be read from text.
+/// The reason that text did not parse as a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathParseError {
-    /// The text was empty; a path addresses at least one segment.
+    /// The text was empty. A path has at least one segment.
     Empty,
-    /// A key was empty — a leading, doubled, or trailing dot. Holds the
-    /// text it was read from.
+    /// A key was empty, because of a leading, doubled or trailing dot.
+    /// Contains the text that was parsed.
     EmptyKey(String),
-    /// A bracket was opened and never closed. Holds the text.
+    /// A bracket was opened and not closed. Contains the text.
     UnclosedBracket(String),
-    /// What stood unquoted between brackets was not a `u32`. Holds it.
+    /// The unquoted text between brackets was not a `u32`. Contains that text.
     BadIndex(String),
-    /// A quoted key was opened and never closed. Holds the text.
+    /// A quoted key was opened and not closed. Contains the text.
     UnclosedString(String),
-    /// A backslash in a quoted key began no escape this form has. Holds
-    /// the sequence.
+    /// A backslash in a quoted key started an escape that this syntax does
+    /// not have. Contains the sequence.
     BadEscape(String),
 }
 
@@ -315,7 +319,7 @@ mod tests {
         Subkey::Key(k.to_string())
     }
 
-    /// Same one-pair integer-tag shape as `Value`: `a1` (map, 1 pair),
+    /// The same one-pair integer-tag shape as `Value`: `a1` (map, 1 pair),
     /// the tag, then the payload.
     #[test]
     fn subkey_variants() {
@@ -327,21 +331,22 @@ mod tests {
         assert_wire(&Subkey::Index(u32::MAX), "a1021affffffff");
     }
 
-    /// An index wider than `u32` is refused rather than truncated.
+    /// An index wider than `u32` is refused. It is not truncated.
     #[test]
     fn subkey_index_is_bounded_at_u32() {
         assert!(crate::decode::<Subkey>(&unhex("a1021b0000000100000000")).is_err());
     }
 
-    /// The path is transparent — a bare CBOR array, no wrapper map.
+    /// The path is transparent: a bare CBOR array, with no wrapper map.
     #[test]
     fn subkey_path_encodes_as_an_array() {
         assert_wire(&path([key("a")]), "81a1016161");
         assert_wire(&path([key("a"), Subkey::Index(2)]), "82a1016161a10202");
     }
 
-    /// The empty path addresses the whole namespace value, which is what
-    /// `SetNamespace` is for — so it is refused, on the wire too.
+    /// The empty path addresses the whole namespace value, and
+    /// `SetNamespace` does that. Thus the empty path is refused, also on the
+    /// wire.
     #[test]
     fn subkey_path_rejects_empty() {
         assert!(SubkeyPath::try_new(vec![]).is_err());
@@ -354,7 +359,7 @@ mod tests {
         assert_eq!(Subkey::Index(0).to_string(), "[0]");
     }
 
-    /// What `Display` writes, `FromStr` reads back — whatever the key.
+    /// `FromStr` parses the output of `Display` back to the same path, for all keys.
     #[test]
     fn a_path_round_trips_through_its_text() {
         for original in [
@@ -391,9 +396,9 @@ mod tests {
         assert_eq!("[12]".parse::<SubkeyPath>(), Ok(path([Subkey::Index(12)])));
     }
 
-    /// The JSONPath spellings of the same path all read as it: with or
-    /// without the `$`, keys dotted or bracket-quoted with either quote,
-    /// blanks inside the brackets.
+    /// All JSONPath forms of a path parse to the same path: with or without
+    /// the `$`, keys with dots or in brackets with either quote, and blanks
+    /// inside the brackets.
     #[test]
     fn a_path_is_read_in_every_jsonpath_spelling() {
         let expected = path([key("servers"), Subkey::Index(0), key("host")]);
@@ -411,15 +416,15 @@ mod tests {
         }
     }
 
-    /// Only `.` and `[` end a bare key; what JSONPath would make you
-    /// quote reads bare here too.
+    /// Only `.` and `[` end a bare key. Some keys that need quotes in
+    /// JSONPath parse without quotes here.
     #[test]
     fn a_bare_key_is_read_leniently() {
         assert_eq!(
             "my-key.3fa9.a b.a$".parse::<SubkeyPath>(),
             Ok(path([key("my-key"), key("3fa9"), key("a b"), key("a$")])),
         );
-        // `$` is the root only where JSONPath puts it.
+        // `$` is the root only in the JSONPath positions.
         assert_eq!("$root".parse::<SubkeyPath>(), Ok(path([key("$root")])));
         assert_eq!(
             "a$.b".parse::<SubkeyPath>(),
@@ -427,7 +432,7 @@ mod tests {
         );
     }
 
-    /// Quoted keys spell what bare ones can't, with JSON's escapes.
+    /// Quoted keys, with the JSON escapes, can contain text that bare keys cannot.
     #[test]
     fn a_quoted_key_resolves_its_escapes() {
         let read = |text: &str| {
@@ -438,7 +443,7 @@ mod tests {
         assert_eq!(read("['a.b']"), path([key("a.b")]));
         assert_eq!(read("['x[0]']"), path([key("x[0]")]));
         assert_eq!(read("['']"), path([key("")]));
-        // The other quote needs no escape inside; its own does.
+        // The other quote character needs no escape inside. The same quote character does.
         assert_eq!(read("['say \"hi\"']"), path([key("say \"hi\"")]));
         assert_eq!(read("[\"it's\"]"), path([key("it's")]));
         assert_eq!(read("['it\\'s']"), path([key("it's")]));
@@ -450,7 +455,7 @@ mod tests {
         assert_eq!(read("['\\u0041\\u00e9']"), path([key("Aé")]));
         assert_eq!(read("['\\uD83D\\uDE00']"), path([key("😀")]));
         assert_eq!(read("['\\ud83d\\ude00x']"), path([key("😀x")]));
-        // Raw non-ASCII needs no escaping either.
+        // Raw non-ASCII also needs no escape.
         assert_eq!(read("['😀'].ünïcödé"), path([key("😀"), key("ünïcödé")]));
     }
 
@@ -496,7 +501,7 @@ mod tests {
             ("['\\x']", "\\x"),
             ("['\\u12']", "\\u12']"),
             ("['\\u12g4']", "\\u12g4"),
-            // A lone surrogate, either half.
+            // A lone surrogate, high or low.
             ("['\\uD83D']", "\\uD83D"),
             ("['\\uDE00']", "\\uDE00"),
             ("['\\uD83Dx']", "\\uD83D"),
@@ -509,8 +514,8 @@ mod tests {
         }
     }
 
-    /// A key is written bare when it reads back bare, and bracket-quoted
-    /// — single quotes, JSON escapes — when it wouldn't.
+    /// A key is written bare when it parses back as a bare key. If not, it
+    /// is written in brackets, with single quotes and JSON escapes.
     #[test]
     fn a_key_is_quoted_only_when_it_must_be() {
         assert_eq!(key("host").to_string(), "host");
@@ -544,13 +549,13 @@ mod tests {
             "servers[0].host",
         );
 
-        // No leading dot, and adjacent indices don't grow one either.
+        // No leading dot, and adjacent indices also do not add one.
         assert_eq!(path([Subkey::Index(7)]).to_string(), "[7]");
         assert_eq!(
             path([Subkey::Index(1), Subkey::Index(2)]).to_string(),
             "[1][2]",
         );
-        // Nor does a quoted key, in any position.
+        // A quoted key also does not add one, in all positions.
         assert_eq!(
             path([key("a.b"), key("c"), key("d.e"), Subkey::Index(0)]).to_string(),
             "['a.b'].c['d.e'][0]",

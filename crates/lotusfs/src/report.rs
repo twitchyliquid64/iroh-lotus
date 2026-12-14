@@ -1,5 +1,5 @@
-//! What a command prints of what it did: text for a person, or, under
-//! `--json`, one JSON value on one line for a program.
+//! The reports that a command prints about its actions. A report is text for
+//! a person, or, with `--json`, one JSON value on one line for a program.
 
 use std::{
     fmt,
@@ -16,20 +16,20 @@ use filer_proto::{
 };
 use serde::{Serialize, Serializer};
 
-/// How a command prints what it reports.
+/// The format in which a command prints its reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Text,
     Json,
 }
 
-/// Something a command reports, in either format.
+/// A report from a command, which it can print in either format.
 pub trait Report: Serialize {
-    /// Writes the report as a person reads it; for most changes, nothing.
+    /// Writes the report as text for a person. For most changes, it writes nothing.
     fn text(&self, out: &mut dyn Write) -> io::Result<()>;
 }
 
-/// Writes `report` to `out` as `format` says.
+/// Writes `report` to `out` in `format`.
 pub fn emit(out: &mut impl Write, format: Format, report: &impl Report) -> io::Result<()> {
     match format {
         Format::Text => report.text(out),
@@ -43,8 +43,8 @@ pub fn json(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     writeln!(out)
 }
 
-/// Permission bits, `7777` at most, spelled in octal as `chmod` takes
-/// them.
+/// Permission bits, with a maximum of `7777`, written in octal as `chmod`
+/// accepts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Perms(u32);
 
@@ -61,7 +61,7 @@ impl From<&Attr> for Perms {
     }
 }
 
-/// Why a mode was not read.
+/// The reason that a mode could not be parsed.
 #[derive(Debug, thiserror::Error)]
 #[error("`{0}` is not a mode: octal digits, 7777 at most")]
 pub struct PermsError(String);
@@ -71,7 +71,7 @@ impl FromStr for Perms {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let digits = text.strip_prefix("0o").unwrap_or(text);
-        // `from_str_radix` takes a leading sign too.
+        // `from_str_radix` also accepts a leading sign.
         Some(digits)
             .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| matches!(b, b'0'..=b'7')))
             .and_then(|digits| u32::from_str_radix(digits, 8).ok())
@@ -93,7 +93,8 @@ impl Serialize for Perms {
     }
 }
 
-/// What the filer said of a node. A time out of chrono's range is `null`.
+/// The attributes of a node that the filer sent. A time outside the range of
+/// chrono is `null`.
 #[derive(Debug, Serialize)]
 pub struct Node {
     pub kind: Kind,
@@ -131,7 +132,7 @@ pub struct Entry {
     pub node: Node,
 }
 
-/// What `ls` found: a directory's entries, or the one file named.
+/// The result of `ls`: the entries of a directory, or the one file that was named.
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
 pub struct Listing(pub Vec<Entry>);
@@ -149,7 +150,8 @@ impl Report for Listing {
     }
 }
 
-/// A node as a command left it: what `put` wrote, what `chmod` changed.
+/// A node after a command changed it, for example the file that `put` wrote or
+/// the node that `chmod` changed.
 #[derive(Debug, Serialize)]
 pub struct At {
     pub path: String,
@@ -163,7 +165,7 @@ impl Report for At {
     }
 }
 
-/// The directory `mkdir` was asked for, and whether it made it.
+/// The directory that `mkdir` got as its argument, and whether `mkdir` created it.
 #[derive(Debug, Serialize)]
 pub struct Made {
     pub path: String,
@@ -178,19 +180,19 @@ impl Report for Made {
     }
 }
 
-/// What `put --from` did with a file.
+/// The action that `put --from` did on a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
-    /// Sent it: the filer held something else, or nothing.
+    /// Sent the file. The filer had different contents, or no file.
     Wrote,
-    /// Set its mode and modification time: the filer held its contents.
+    /// Set the mode and modification time. The filer already had the contents.
     Touched,
-    /// Nothing: the filer held it as it is.
+    /// No action. The filer already had the file as it is.
     Kept,
 }
 
-/// A file as `put --from` left it.
+/// A file after `put --from` completed its action on it.
 #[derive(Debug, Serialize)]
 pub struct Pushed {
     pub path: String,
@@ -199,8 +201,8 @@ pub struct Pushed {
     pub node: Node,
 }
 
-/// One step of `put --from`, printed as it is taken: a file settled, or a
-/// directory made. In text, only a file written is.
+/// One step of `put --from`, printed when it occurs: a file is complete, or a
+/// directory is created. The text format prints only the files that were written.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Step {
@@ -222,7 +224,7 @@ impl Report for Step {
     }
 }
 
-/// What `rm` or `rmdir` removed.
+/// The node that `rm` or `rmdir` removed.
 #[derive(Debug, Serialize)]
 pub struct Removed {
     pub removed: String,
@@ -234,8 +236,8 @@ impl Report for Removed {
     }
 }
 
-/// A file's contents, as `cat --json` prints them: as text where they are
-/// UTF-8, base64 otherwise.
+/// The contents of a file, as `cat --json` prints them. Contents that are
+/// UTF-8 are printed as text. Other contents are printed as base64.
 #[derive(Debug, Serialize)]
 #[serde(tag = "encoding", content = "content", rename_all = "snake_case")]
 pub enum Content {
@@ -252,7 +254,7 @@ impl From<Vec<u8>> for Content {
     }
 }
 
-/// What `cat --json` prints: the file and what it holds.
+/// The output of `cat --json`: the file and its contents.
 #[derive(Debug, Serialize)]
 pub struct Contents {
     pub path: String,
@@ -262,7 +264,7 @@ pub struct Contents {
     pub content: Content,
 }
 
-/// This client's endpoint id, as `id` prints it.
+/// The endpoint id of this client, as `id` prints it.
 #[derive(Debug, Serialize)]
 pub struct Identity {
     pub endpoint_id: String,
@@ -274,7 +276,7 @@ impl Report for Identity {
     }
 }
 
-/// A volume's ticket, as `ticket` prints it.
+/// The ticket of a volume, as `ticket` prints it.
 #[derive(Debug, Serialize)]
 pub struct TicketFor {
     pub volume: VolumeName,
@@ -287,7 +289,7 @@ impl Report for TicketFor {
     }
 }
 
-/// What `enroll` did.
+/// The result of `enroll`.
 #[derive(Debug)]
 pub struct Enrollment {
     pub volume: VolumeName,
@@ -328,8 +330,8 @@ impl Report for Enrollment {
     }
 }
 
-/// A mount in place, as `mount --json` reports it once it is.
-// Mounting is built for Linux alone.
+/// A mount that is in place. `mount --json` reports it when the mount is in place.
+// Mounting is built only for Linux.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Serialize)]
 pub struct Mounted<'a> {
@@ -339,7 +341,7 @@ pub struct Mounted<'a> {
 }
 
 impl<'a> Mounted<'a> {
-    // Mounting is built for Linux alone.
+    // Mounting is built only for Linux.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn new(volume: &'a VolumeName, mountpoint: &'a std::path::Path, mode: Mode) -> Self {
         Self {
@@ -350,13 +352,12 @@ impl<'a> Mounted<'a> {
     }
 }
 
-/// A failure, as a command run with `--json` reports it on standard
-/// error.
+/// A failure, as a command with `--json` reports it on standard error.
 #[derive(Debug, Serialize)]
 pub struct Failure {
     pub error: String,
     pub causes: Vec<String>,
-    /// What the filer answered, where it refused the operation.
+    /// The error that the filer sent if it refused the operation.
     pub errno: Option<Errno>,
 }
 

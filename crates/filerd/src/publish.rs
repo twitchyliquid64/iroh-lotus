@@ -1,18 +1,22 @@
-//! The publisher: claims this filer's volumes in the ledger and keeps the
-//! address listed for them in step with where its endpoint is reachable.
+//! The publisher. It claims the volumes of this filer in the ledger. It keeps
+//! the listed address of each volume the same as the current address of the
+//! endpoint.
 //!
-//! The one writer of a volume's `endpoint` field, as
-//! `lotusd`'s address publisher is of a node's own listing, and built the
-//! same way. Level-triggered: every wake — the ledger moving, the
-//! endpoint's address settling — ends in one read of the namespace and
-//! whatever writes bring it in line.
+//! The publisher is the only writer of the `endpoint` field of a volume. In
+//! the same way, the address publisher of `lotusd` is the only writer of the
+//! listing of its node, and the two have the same design. The publisher is
+//! level-triggered. Each wake (a ledger change, or a settled endpoint
+//! address) does one read of the namespace and the writes that make the
+//! namespace correct.
 //!
-//! A volume nobody is named for is claimed. One named for another filer is
-//! left alone and not served: which filer serves a volume is settled by
-//! whoever wrote first, and changed only by an operator — by clearing the
-//! field, or by starting this filer with a takeover, which is spent on the
-//! first reconcile so two filers told to take over cannot trade the volume
-//! back and forth.
+//! The publisher claims a volume that names no filer. It does not change or
+//! serve a volume that names a different filer. The first filer that writes
+//! the field serves the volume. Only an operator can change that, in one of
+//! two ways:
+//!  - Clear the field.
+//!  - Start this filer with a takeover. The takeover applies only to the
+//!    first reconcile. Thus two filers that both have a takeover cannot
+//!    move the volume between them again and again.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,20 +44,21 @@ use crate::{
     view::View,
 };
 
-/// How long the address is left to settle after it moves before it is
-/// published: every publish is a signed envelope on a permanent chain.
+/// The time that the address must stay the same after a change before the
+/// publisher publishes it. Each publish is a signed envelope on a permanent
+/// chain.
 pub const DEFAULT_SETTLE: Duration = Duration::from_secs(60);
 
-/// Where a volume's listing stands, as of the last reconcile.
+/// The status of the listing of a volume, from the last reconcile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
-    /// The ledger names this filer at the address its endpoint reports.
+    /// The ledger names this filer, at the address that its endpoint reports.
     Published,
-    /// The ledger names another filer.
+    /// The ledger names a different filer.
     Other(EndpointId),
-    /// The ledger names something that does not read as a filer.
+    /// The ledger contains a value that is not a valid filer.
     Unreadable(String),
-    /// The write that would have brought the listing in line failed.
+    /// The write that was to correct the listing failed.
     Failed(String),
 }
 
@@ -70,19 +75,21 @@ impl fmt::Display for Standing {
     }
 }
 
-/// What one reconcile does about one volume.
+/// The action of one reconcile on one volume.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
     Leave(Standing),
     Write { path: SubkeyPath, value: Value },
 }
 
-/// What brings `volume`'s listing in line with `addr`, given the `entry`
-/// the ledger holds for it.
+/// The step that makes the listing of `volume` agree with `addr`, given the
+/// `entry` that the ledger has for the volume.
 ///
-/// Writes the narrowest thing that does: nothing is created along a
-/// nested write's path, so an entry that is not there is written whole,
-/// and one that is has only the field — or only the transports — set.
+/// The step writes the smallest possible value. A nested write does not
+/// create missing parents on its path. Thus:
+///  - If the entry does not exist, the step writes all of the entry.
+///  - If the entry exists, the step sets only the field, or only the
+///    transports.
 fn step(
     volume: &VolumeName,
     entry: Option<&Entry>,
@@ -114,14 +121,14 @@ fn step(
     }
 }
 
-/// Whether the `filers` schema still has to be seen to.
+/// Shows if the publisher must still check the `filers` schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaCheck {
     Due,
     Done,
 }
 
-/// The publisher, before it is run.
+/// The publisher, before it runs.
 pub(crate) struct Publisher<W> {
     pub(crate) client: Client,
     pub(crate) volumes: Arc<[VolumeName]>,
@@ -159,11 +166,11 @@ where
                         timer.arm(self.settle);
                         continue;
                     }
-                    // The endpoint is gone; nothing will move the address again.
+                    // The endpoint is closed. The address cannot change again.
                     Err(_) => return,
                 },
                 changed = self.view.changed() => {
-                    // The view's task is gone, and the filer with it.
+                    // The task of the view ended, so the filer is stopping.
                     if changed.is_err() {
                         return;
                     }
@@ -179,8 +186,8 @@ where
         }
     }
 
-    /// Reads the namespace and writes whatever brings each volume's
-    /// listing in line. A failure is logged and left for the next wake.
+    /// Reads the namespace and does the writes that correct the listing of
+    /// each volume. A failure is logged, and the next wake tries again.
     async fn reconcile(&mut self, state: &mut State) {
         if state.schema == SchemaCheck::Due {
             state.schema = self.ensure_schema().await;
@@ -204,8 +211,8 @@ where
         };
 
         let Some(namespace) = namespace else {
-            // Nothing lists any volume yet: there is no map to write an
-            // entry into, so the namespace is written whole.
+            // No volume is listed yet. There is no map for the entry, so
+            // write all of the namespace.
             let entries = self.volumes.iter().map(|volume| {
                 (
                     volume.as_str(),
@@ -237,9 +244,10 @@ where
         }
     }
 
-    /// Installs the `filers` schema where the ledger has none for it. One
-    /// that is there and differs is left alone: two filer versions would
-    /// otherwise rewrite it back and forth.
+    /// Installs the `filers` schema if the ledger has no schema for the
+    /// namespace. It does not change a different schema that is already
+    /// there. Otherwise two filer versions would replace the schema again
+    /// and again.
     async fn ensure_schema(&self) -> SchemaCheck {
         let key = NamespaceKey::try_new(SCHEMA_KEY).expect("the reserved key is static");
         let wanted = ledger::schema();
@@ -286,9 +294,8 @@ where
                 );
                 SchemaCheck::Done
             }
-            // Asking again gets the same answer: what the namespace
-            // already holds does not conform, and that is an operator's
-            // to mend.
+            // A new attempt gets the same result: the data in the namespace
+            // does not conform. An operator must correct it.
             Err(error) if error.is_rejected() => {
                 tracing::error!(%error, "the ledger refused the volumes schema; running without it");
                 SchemaCheck::Done
@@ -301,13 +308,13 @@ where
     }
 }
 
-/// What the publisher carries from one reconcile to the next.
+/// The state that the publisher keeps from one reconcile to the next.
 struct State {
     schema: SchemaCheck,
-    /// The volumes a takeover is still owed for.
+    /// The volumes that still need a takeover.
     takeover: BTreeSet<VolumeName>,
-    /// Where each volume stood last, so a standing is logged when it
-    /// changes rather than on every wake.
+    /// The last status of each volume. Thus a status is logged when it
+    /// changes, not on each wake.
     standings: watch::Sender<BTreeMap<VolumeName, Standing>>,
 }
 
@@ -323,7 +330,7 @@ impl State {
         );
     }
 
-    /// Records where `volume` stands, logging it when that is news.
+    /// Records the status of `volume`, and logs it if it changed.
     fn stands(&mut self, volume: &VolumeName, standing: Standing) {
         if standing == Standing::Published {
             self.takeover.remove(volume);
@@ -341,9 +348,9 @@ impl State {
     }
 }
 
-/// The settle timer: unarmed until a wake arms it, and left alone by
-/// wakes that find it armed, so an address that never stops moving is
-/// published once per window rather than never.
+/// The settle timer. It is not armed until a wake arms it. A wake that finds
+/// it armed does not change it. Thus an address that changes continuously is
+/// published one time per window, and not never.
 #[derive(Default)]
 struct Settle(Option<Pin<Box<Sleep>>>);
 
@@ -354,8 +361,8 @@ impl Settle {
         }
     }
 
-    /// Resolves when the armed timer fires, disarming it; pends forever
-    /// while unarmed.
+    /// Resolves when the armed timer fires, and disarms it. If the timer is
+    /// not armed, it never resolves.
     async fn fired(&mut self) {
         match &mut self.0 {
             Some(timer) => {

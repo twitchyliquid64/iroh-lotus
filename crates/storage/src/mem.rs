@@ -14,21 +14,21 @@ use wire::{
 
 use crate::{LogEntry, NamespaceOp, Resolution, Storage, StoredAt, ValueMeta, value};
 
-// Arc-shared with the versions derived from it; a commit clones the map
-// of pointers and copy-on-writes only what it touches.
+// Each namespace is in an Arc that the derived versions share. A commit
+// clones the map of pointers and copies only the namespaces it changes.
 type Version = BTreeMap<NamespaceKey, Arc<Namespace>>;
 
 /// A [`Storage`] held entirely in memory.
 ///
-/// The backend for tests, and the baseline every other backend must agree
-/// with. Nothing it does can fail, and `Error = Infallible` says so in the
+/// Tests use this backend. Every other backend must agree with it. No
+/// operation on it can fail, and `Error = Infallible` shows this in the
 /// type.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MemStorage {
     versions: HashMap<EnvelopeDigest, Version>,
     envelopes: HashMap<EnvelopeDigest, LogEntry>,
-    // Children by parent digest; a BTreeSet so `children` yields them in
-    // the ascending order the trait promises.
+    // Children by parent digest. A BTreeSet makes `children` return them in
+    // ascending order, as the trait requires.
     children: HashMap<EnvelopeDigest, BTreeSet<EnvelopeDigest>>,
 }
 
@@ -166,8 +166,8 @@ impl Storage for MemStorage {
         if let Some(prev) = envelope.payload().prev_digest() {
             self.children.entry(*prev).or_default().insert(digest);
         }
-        // Kept from the record being replaced: the stamp says when this
-        // node first saw the envelope, not when it last wrote it down.
+        // Keep the stamp of the record that is replaced. The stamp records
+        // when this node first saw the envelope, not when it last wrote it.
         let stored_at = self
             .envelopes
             .get(&digest)
@@ -188,7 +188,7 @@ impl Storage for MemStorage {
     }
 
     fn parent(&self, digest: EnvelopeDigest) -> Result<Option<EnvelopeDigest>, Infallible> {
-        // Overridden to skip the default's clone of the whole entry.
+        // This override does not clone the whole entry, as the default does.
         Ok(self
             .envelopes
             .get(&digest)

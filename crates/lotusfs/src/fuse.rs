@@ -1,20 +1,24 @@
 //! A volume as a FUSE filesystem.
 //!
-//! The kernel's requests are the protocol's, near enough one for one, so
-//! most of this is translation. What it adds is memory. The kernel names
-//! a file by inode number alone; the filer wants the generation with it,
-//! and — when it has restarted and forgotten where files are — to be
-//! shown the way again. So every node the kernel has been told of is
-//! remembered with its full id and the directory and name it was found
-//! under, and an operation the filer answers [`Errno::Stale`] is tried
-//! once more after looking the node up again from its parent, and that
-//! from its own, up to the root.
+//! The kernel requests and the protocol requests are almost one to one, so
+//! most of this module translates between them. The module also keeps state:
+//!  - The kernel identifies a file only by its inode number. The filer also
+//!    needs the generation.
+//!  - When the filer restarts, it forgets where files are. Then the client
+//!    must look the files up again.
 //!
-//! The kernel's callbacks are synchronous and the session is not, so each
-//! one hands its reply to a task on the runtime and returns.
+//! Thus the module records each node that the kernel knows about, with its
+//! full id and the directory and name where it was found. If the filer replies
+//! [`Errno::Stale`] to an operation, the module looks the node up again from
+//! its parent, and then tries the operation one more time. If the parent is
+//! also stale, the module looks up the parent from its own parent, and so on
+//! up to the root.
 //!
-//! Everything is shown as owned by whoever owns the mountpoint: ownership
-//! does not travel the protocol.
+//! The kernel callbacks are synchronous and the session is not. Thus each
+//! callback gives its reply to a task on the runtime and returns.
+//!
+//! The owner of the mountpoint is shown as the owner of all files, because
+//! the protocol does not send ownership.
 
 use std::{
     collections::HashMap,
@@ -48,51 +52,52 @@ use fuser::{
 };
 use tokio::runtime::Handle;
 
-/// How long the kernel may go on what it was last told of a node before
-/// asking again. Other clients change the volume unannounced, so this is
-/// how stale a view can get.
+/// The time for which the kernel can use the last attributes of a node before
+/// it asks again. Other clients change the volume without notice, so this is
+/// the maximum age of the data that the kernel shows.
 const TTL: Duration = Duration::from_secs(1);
 
-/// The inode number of the root, the kernel's and the protocol's alike.
+/// The inode number of the root, in the kernel and in the protocol.
 const ROOT: u64 = 1;
 
-/// A node the kernel has been told of.
+/// A node that the kernel knows about.
 #[derive(Debug, Clone)]
 struct Known {
     id: NodeId,
-    /// The inode number of the directory it was last found in.
+    /// The inode number of the directory in which the node was last found.
     parent: u64,
     name: Name,
-    /// How many lookups the kernel holds on it; forgotten at zero.
+    /// The number of lookups that the kernel holds on the node. At zero, the
+    /// node is removed.
     lookups: u64,
 }
 
-/// Why an operation did not come back with a reply to pass on.
+/// The reason that an operation did not return a reply to send to the kernel.
 enum Fail {
-    /// The filer does not know the node. Worth looking it up again.
+    /// The filer does not know the node. Look it up again.
     Stale,
     Errno(Errno),
 }
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// A volume as the kernel's requests see it: every operation by inode
-/// number, each answered with what the kernel is to be told.
+/// A volume as the kernel requests see it. Each operation identifies its node
+/// by inode number, and returns the reply for the kernel.
 ///
-/// Apart from the kernel, so it can be driven without a mount.
+/// This type is separate from the kernel, so tests can use it without a mount.
 pub struct Volume {
     session: Arc<Session>,
-    /// Who everything is shown as owned by.
+    /// The user and group that are shown as the owner of all nodes.
     owner: (u32, u32),
     nodes: Mutex<HashMap<u64, Known>>,
-    /// The listings of open directories, by handle: read whole on the
-    /// first read, so the offsets the kernel resumes from stay put.
+    /// The listings of open directories, by handle. The first read reads the
+    /// full listing, so the offsets that the kernel continues from do not change.
     dirs: Mutex<HashMap<u64, Arc<Vec<DirEntry>>>>,
     next_dir: AtomicU64,
 }
 
 impl Volume {
-    /// The volume `session` is for, everything on it shown as owned by
+    /// Returns the volume of `session`. All nodes on it are shown as owned by
     /// the user and group `owner`.
     pub fn new(session: Arc<Session>, owner: (u32, u32)) -> Self {
         Self {
@@ -114,7 +119,7 @@ impl Volume {
             .expect("nothing panics holding the listings")
     }
 
-    /// The id the kernel means by `ino`.
+    /// The id of the node that the kernel identifies by `ino`.
     fn id(&self, ino: u64) -> Result<NodeId, Errno> {
         if ino == ROOT {
             return Ok(NodeId::ROOT);
@@ -125,8 +130,8 @@ impl Volume {
             .ok_or(Errno::ESTALE)
     }
 
-    /// Notes that the kernel was told of `attr`'s node, found at `name`
-    /// in `parent`, and holds one more lookup on it.
+    /// Records that the kernel knows the node of `attr`, found at `name` in
+    /// `parent`, and holds one more lookup on it.
     fn remember(&self, parent: u64, name: Name, attr: &Attr) {
         if attr.node == NodeId::ROOT {
             return;
@@ -144,8 +149,8 @@ impl Volume {
         );
     }
 
-    /// Drops `lookups` of the lookups the kernel holds on `ino`, and the
-    /// node with the last of them.
+    /// Removes `lookups` from the lookups that the kernel holds on `ino`. When
+    /// no lookups remain, removes the node.
     pub fn forget(&self, ino: u64, lookups: u64) {
         let mut nodes = self.nodes();
         if let Some(known) = nodes.get_mut(&ino) {
@@ -156,8 +161,10 @@ impl Volume {
         }
     }
 
-    /// Sends `request`, sorting what comes back into a reply to pass on,
-    /// a stale node, and everything else as the errno the kernel gets.
+    /// Sends `request` and sorts the result into one of these:
+    ///  - A reply to send to the kernel.
+    ///  - A stale node.
+    ///  - For all other results, the errno that the kernel gets.
     async fn send(&self, request: Request) -> Result<Reply, Fail> {
         match self.session.call(request).await {
             Ok(Reply::Error(Refusal::Stale)) => Err(Fail::Stale),
@@ -173,9 +180,9 @@ impl Volume {
         }
     }
 
-    /// Shows the filer the way to `ino` again: looks it up from its
-    /// parent, reviving that first if it too is stale. Fails with `ESTALE`
-    /// when what is found there is no longer the node the kernel knows.
+    /// Makes the filer know `ino` again: looks it up from its parent. If the
+    /// parent is also stale, revives the parent first. Fails with `ESTALE` if
+    /// the node found there is not the node that the kernel knows.
     fn revive(&self, ino: u64) -> Boxed<'_, Result<NodeId, Errno>> {
         Box::pin(async move {
             if ino == ROOT {
@@ -201,8 +208,8 @@ impl Volume {
         })
     }
 
-    /// Carries out the request `make` builds for `ino`, reviving the node
-    /// and trying once more when the filer calls it stale.
+    /// Does the request that `make` builds for `ino`. If the filer replies that
+    /// the node is stale, revives the node and tries one more time.
     async fn on(&self, ino: u64, make: impl Fn(NodeId) -> Request) -> Result<Reply, Errno> {
         let retried = match self.send(make(self.id(ino)?)).await {
             Err(Fail::Stale) => self.send(make(self.revive(ino).await?)).await,
@@ -214,7 +221,7 @@ impl Volume {
         })
     }
 
-    /// Carries out a request on `ino` that ends in attributes.
+    /// Does a request on `ino` that returns attributes.
     pub async fn attr(&self, ino: u64, make: impl Fn(NodeId) -> Request) -> Result<Attr, Errno> {
         match self.on(ino, make).await? {
             Reply::Attr(attr) => Ok(attr),
@@ -222,7 +229,7 @@ impl Volume {
         }
     }
 
-    /// Carries out a request on `ino` that ends in nothing.
+    /// Does a request on `ino` that returns no value.
     pub async fn done(&self, ino: u64, make: impl Fn(NodeId) -> Request) -> Result<(), Errno> {
         match self.on(ino, make).await? {
             Reply::Done(_) => Ok(()),
@@ -230,8 +237,8 @@ impl Volume {
         }
     }
 
-    /// Carries out a request in the directory `parent` that ends in the
-    /// node at `name` there, and remembers the kernel is told of it.
+    /// Does a request in the directory `parent` that returns the node at
+    /// `name` in it. Records that the kernel knows the node.
     pub async fn entry(
         &self,
         parent: u64,
@@ -243,11 +250,11 @@ impl Volume {
         Ok(attr)
     }
 
-    /// Reads `size` bytes of the file `ino` from `offset`, fewer only at
-    /// its end.
+    /// Reads `size` bytes of the file `ino` from `offset`. It reads fewer bytes
+    /// only at the end of the file.
     pub async fn read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
-        // The kernel takes a short read for the end of the file, so what
-        // one request cannot carry is fetched with more.
+        // The kernel thinks that a short read is the end of the file. Thus, if one
+        // request cannot get all the data, more requests get the rest.
         let mut data = Vec::with_capacity(size as usize);
         while data.len() < size as usize {
             let at = offset + data.len() as u64;
@@ -342,8 +349,8 @@ impl Volume {
             Fail::Stale => Errno::ESTALE,
             Fail::Errno(e) => e,
         })?;
-        // The node moved; where it is remembered moves with it, or
-        // reviving it later would look in the place it left.
+        // The node moved. Update its recorded location, or a later revive
+        // looks for it in its old location.
         if let Some(known) = self
             .nodes()
             .values_mut()
@@ -394,7 +401,7 @@ fn file_type(kind: Kind) -> FileType {
     }
 }
 
-/// What the kernel is told for a failure the filer reported.
+/// The errno that the kernel gets for a failure that the filer reported.
 fn errno(refusal: Refusal) -> Errno {
     match refusal {
         Refusal::NotFound => Errno::ENOENT,
@@ -414,7 +421,7 @@ fn errno(refusal: Refusal) -> Errno {
     }
 }
 
-/// The protocol's spelling of a time the kernel sets.
+/// Converts a time that the kernel sets into the protocol format.
 fn wire_time(time: TimeOrNow) -> Time {
     let at = match time {
         TimeOrNow::SpecificTime(at) => at,
@@ -425,7 +432,7 @@ fn wire_time(time: TimeOrNow) -> Time {
             secs: i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
             nanos: since.subsec_nanos(),
         },
-        // Before the epoch: whole seconds back, then nanoseconds forward.
+        // Before the epoch: whole seconds backward, then nanoseconds forward.
         Err(before) => {
             let before = before.duration();
             let (secs, nanos) = match before.subsec_nanos() {
@@ -440,22 +447,22 @@ fn wire_time(time: TimeOrNow) -> Time {
     }
 }
 
-/// A name the kernel gave, as the protocol carries one.
+/// Converts a name from the kernel into a protocol name.
 fn name(name: &OsStr) -> Result<Name, Errno> {
     name.to_str()
         .and_then(|name| Name::try_new(name).ok())
         .ok_or(Errno::EINVAL)
 }
 
-/// The filesystem handed to the kernel: the volume, and the runtime its
-/// operations run on.
+/// The filesystem that is given to the kernel: the volume, and the runtime
+/// on which its operations run.
 struct Mounted {
     volume: Arc<Volume>,
     runtime: Handle,
 }
 
 impl Mounted {
-    /// Runs `op` on the runtime and hands what it yields to `reply`.
+    /// Runs `op` on the runtime and gives its result to `reply`.
     fn run<T, F>(&self, op: impl FnOnce(Arc<Volume>) -> F, reply: impl FnOnce(T) + Send + 'static)
     where
         F: Future<Output = T> + Send + 'static,
@@ -486,7 +493,7 @@ fn empty(done: Result<(), Errno>, reply: ReplyEmpty) {
 
 impl Filesystem for Mounted {
     fn lookup(&self, _req: &fuser::Request, parent: INodeNo, name_: &OsStr, reply: ReplyEntry) {
-        // A name the protocol cannot carry names nothing on the volume.
+        // If the protocol cannot send a name, no node on the volume has that name.
         let Ok(name) = name(name_) else {
             return reply.error(Errno::ENOENT);
         };
@@ -547,9 +554,9 @@ impl Filesystem for Mounted {
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        // Ownership does not travel, so a change of owner changes nothing
-        // and is not an error: tools that copy files try it as a matter
-        // of course.
+        // The protocol does not send ownership, so a change of owner changes
+        // nothing. It is not an error, because tools that copy files usually
+        // try to change the owner.
         let (atime, mtime) = (atime.map(wire_time), mtime.map(wire_time));
         let changes = mode.is_some() || size.is_some() || atime.is_some() || mtime.is_some();
         self.run(
@@ -698,7 +705,7 @@ impl Filesystem for Mounted {
         _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
-        // The protocol's rename replaces, and has no other kind.
+        // The protocol rename always replaces the destination. It has no other mode.
         if !flags.is_empty() {
             return reply.error(Errno::EINVAL);
         }
@@ -761,8 +768,8 @@ impl Filesystem for Mounted {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        // Nothing is buffered here: a write has reached the filer by the
-        // time it is answered.
+        // There is no buffer here. A write is at the filer before the kernel
+        // gets the reply.
         reply.ok();
     }
 
@@ -795,8 +802,9 @@ impl Filesystem for Mounted {
     ) {
         self.run(
             move |v| async move {
-                // Read afresh from the start, so a rewound directory is
-                // listed as it now is; resumed from what was read.
+                // At offset 0, read the listing again, so a rewound directory
+                // shows its current entries. At other offsets, continue from
+                // the held listing.
                 let held = (offset != 0)
                     .then(|| v.dirs().get(&fh.0).cloned())
                     .flatten();
@@ -824,7 +832,7 @@ impl Filesystem for Mounted {
                         entry.name.as_str(),
                     )
                 });
-                // An entry's offset is where the one after it starts.
+                // The offset of an entry is the start of the next entry.
                 for (at, (ino, kind, name)) in dots.chain(entries).enumerate().skip(offset as usize)
                 {
                     if reply.add(ino, at as u64 + 1, kind, name) {
@@ -878,8 +886,8 @@ impl Filesystem for Mounted {
                             })
                         })
                         .await?;
-                    // A create that found the file already there is still
-                    // an open, and one asked to truncate.
+                    // If a create finds that the file exists, it is still an
+                    // open. If the open asks to truncate, truncate the file.
                     if truncate && made.size > 0 {
                         v.attr(made.node.ino(), |node| {
                             Request::SetAttr(SetAttr {
@@ -912,8 +920,9 @@ impl Filesystem for Mounted {
     }
 }
 
-/// Mounts `session`'s volume at `mountpoint`, its operations running on
-/// `runtime`. Unmounted when the returned session is joined or dropped.
+/// Mounts the volume of `session` at `mountpoint`. Its operations run on
+/// `runtime`. The volume is unmounted when the returned session is joined or
+/// dropped.
 pub fn mount(
     runtime: Handle,
     session: Arc<Session>,
@@ -930,8 +939,8 @@ pub fn mount(
     config.mount_options.extend([
         MountOption::FSName(format!("lotusfs:{}", session.volume())),
         MountOption::Subtype("lotusfs".to_owned()),
-        // The kernel checks permission bits against the owner shown, as
-        // it would on a local disk.
+        // The kernel checks the permission bits against the owner that is
+        // shown, as it does on a local disk.
         MountOption::DefaultPermissions,
         MountOption::NoDev,
         MountOption::NoSuid,

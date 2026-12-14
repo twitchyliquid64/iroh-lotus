@@ -1,5 +1,5 @@
-//! The client, driven end to end over a real control socket against a
-//! real daemon holding a real chain.
+//! End-to-end tests of the client, over a real control socket, against a
+//! real daemon that holds a real chain.
 
 use std::time::Duration;
 
@@ -12,18 +12,18 @@ use tempfile::TempDir;
 use tokio::{net::UnixListener, task::JoinHandle, time::timeout};
 use tokio_stream::StreamExt;
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The maximum time for a step before the test fails as hung. The value is
+/// large because it only limits a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(20);
 
-/// A daemon on a fresh state dir, and a client at its socket.
+/// A daemon on a new state dir, and a client at its socket.
 struct Node {
-    // Held so the socket outlives the test.
+    // Kept so that the socket exists until the test ends.
     _dir: TempDir,
     genesis: EnvelopeDigest,
     client: Client,
-    // Both held so the mainloop outlives the test: the server stops when
-    // its last handle drops.
+    // Both kept so that the mainloop runs until the test ends. The server
+    // stops when its last handle drops.
     _handle: ServerHandle,
     _join: JoinHandle<()>,
 }
@@ -160,7 +160,7 @@ async fn a_watch_sees_a_write_made_after_it_opened() {
         .watch(WatchSelector::Namespace(cfg.clone()))
         .await
         .unwrap();
-    // Unrelated to the watch; it must not be reported.
+    // This write is not related to the watch. The watch must not report it.
     node.client.set(key("other"), None, "x").await.unwrap();
     let written = node.client.set(cfg.clone(), None, "hello").await.unwrap();
 
@@ -175,7 +175,7 @@ async fn a_watch_sees_a_write_made_after_it_opened() {
     assert_eq!(changed.head, written.head);
     assert_eq!(changed.changes.get(&cfg), Some(&NamespaceChange::Whole));
 
-    // The same stream through the `Stream` trait.
+    // The same stream, read through the `Stream` trait.
     let written = node.client.set(cfg.clone(), None, "again").await.unwrap();
     let event = timeout(GRACE, StreamExt::next(&mut watch))
         .await
@@ -228,7 +228,7 @@ async fn a_missing_daemon_is_told_apart() {
     assert!(err.is_daemon_unreachable(), "got {err:?}");
     assert!(err.failure().is_none());
 
-    // A socket file a daemon left behind.
+    // A socket file that a stopped daemon left.
     drop(UnixListener::bind(lotus_sdk::socket_in(dir.path())).unwrap());
     let err = Client::in_state_dir(dir.path())
         .version()

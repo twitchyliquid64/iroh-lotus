@@ -1,43 +1,43 @@
 # Running lotusd in Kubernetes
 
 Images are published to `ghcr.io/twitchyliquid64/iroh-lotus` for `linux/amd64` and
-`linux/arm64`. A release is tagged with its version (`0.0.4`) and `latest`; every push to
-`main` is published as `main` and as an immutable `sha-<commit>`. Prefer a version or a
-`sha-` tag over `main` or `latest` for anything you would rather not have change under a
-rescheduled pod. The binaries are static, so the image is `distroless/static` and carries
-no shell or package manager;
-`lotusd`, `lotusctl` and `lotusweb` are all on `PATH`, and `LOTUS_STATE_DIR` is preset to
-`/var/lib/lotus` so `kubectl exec … lotusctl status` finds the control socket without
-being told where it is.
+`linux/arm64`. Each release is tagged with its version (`0.0.4`) and `latest`. Every push to
+`main` is published as `main` and as an immutable `sha-<commit>`. Use a version tag or a
+`sha-` tag instead of `main` or `latest` for a deployment that must not change when a pod is
+rescheduled. The binaries are static, so the image is `distroless/static` and has no shell
+or package manager.
+`lotusd`, `lotusctl` and `lotusweb` are all on `PATH`. `LOTUS_STATE_DIR` is preset to
+`/var/lib/lotus`, so `kubectl exec … lotusctl status` finds the control socket without a
+setting for its location.
 
 ```sh
 docker run --rm -v lotus:/var/lib/lotus ghcr.io/twitchyliquid64/iroh-lotus:latest
 ```
 
-## What the deployment has to respect
+## Deployment requirements
 
-A node's identity — its signing key, its endpoint id, and the `cluster-nodes` entry the
-ledger holds for it — lives in the state directory. Three consequences shape everything
-below:
+The identity of a node is in the state directory. The identity is the signing key, the
+endpoint id, and the `cluster-nodes` entry that the ledger holds for the node. This has
+three consequences for the steps below:
 
-- **One replica per state directory, and never clone the volume.** Two daemons over
-  copies of one state dir are two nodes claiming one endpoint id. `addr_publish`
-  deliberately declines to capture an entry listed under another endpoint, so the copy
-  does not take over so much as sit there unlisted.
-- **The volume is the node.** Lose it and the node is gone from the cluster; its
-  `cluster-nodes` entry stays behind, and rejoining means a fresh invite. Back it up, or
-  accept re-joining as the recovery path.
-- **Joining happens once, out of band.** `lotusd bootstrap` refuses a state directory
-  that already holds a cluster (`AlreadyInitialized`), so it cannot be an init container
-  that runs on every start — the second start would fail and the pod would crash-loop.
-  Its `--force` is *destructive*: it replaces the cluster that is already there, which in
-  an init container means discarding the node's identity on every restart. Bootstrap with
-  the one-shot Job below instead.
+- **Use one replica per state directory, and never clone the volume.** Two daemons on
+  copies of one state dir are two nodes that claim one endpoint id. `addr_publish`
+  intentionally does not capture an entry that is listed under another endpoint. Thus the
+  copy does not take over the entry. It stays unlisted.
+- **The volume is the node.** If you lose the volume, the node is gone from the cluster.
+  Its `cluster-nodes` entry stays in the ledger, and the node must join again with a new
+  invite. Back up the volume, or accept a new join as the recovery procedure.
+- **The node joins one time, out of band.** `lotusd bootstrap` refuses a state directory
+  that already contains a cluster (`AlreadyInitialized`). Thus it cannot be an init
+  container that runs on every start: the second start fails, and the pod goes into a
+  crash loop. The `--force` flag is *destructive*: it replaces the cluster that is already
+  there. In an init container, this discards the identity of the node on every restart.
+  Use the one-shot Job below to bootstrap instead.
 
 ## 1. Namespace, volume, and the invite
 
-Mint the invite on a node already in the cluster with `lotusctl invite`. It is a
-credential and it redeems once.
+Make the invite with `lotusctl invite`, on a node that is already in the cluster. The
+invite is a credential, and it can be redeemed one time.
 
 ```sh
 kubectl create namespace lotus
@@ -57,7 +57,7 @@ spec:
       storage: 5Gi
 ```
 
-## 2. Join the cluster, once
+## 2. Join the cluster one time
 
 ```yaml
 apiVersion: batch/v1
@@ -96,7 +96,7 @@ spec:
             claimName: lotus-state
 ```
 
-Wait for it, and delete the Secret once it has been redeemed:
+Wait for the Job to complete. Then delete the Secret, because the invite is redeemed:
 
 ```sh
 kubectl -n lotus wait --for=condition=complete job/lotus-bootstrap --timeout=120s
@@ -190,7 +190,8 @@ spec:
       targetPort: http
 ```
 
-Confirm the node is talking to the cluster — peers `connected`, and a head that moves:
+Make sure that the node communicates with the cluster. The peers must show `connected`, and
+the head must move:
 
 ```sh
 kubectl -n lotus exec statefulset/lotusd -c lotusd -- lotusctl status
@@ -198,28 +199,29 @@ kubectl -n lotus exec statefulset/lotusd -c lotusd -- lotusctl status
 
 ## Networking
 
-The daemon dials out; nothing needs to reach it on a fixed port, so no `hostPort` or
-inbound rule is required. It picks an ephemeral UDP port and reaches peers through iroh's
-hole-punching, falling back to the n0 relays (`--relay https://relay.example.com` uses a
-relay server of your own instead; `--relay none` turns relays off and leaves direct
-connections only, which on pod networking usually means a node that only talks to peers it
-can route to directly).
+The daemon dials out. Nothing needs to reach it on a fixed port, so you do not need a
+`hostPort` or an inbound rule. The daemon selects an ephemeral UDP port and connects to
+peers through iroh hole-punching. If hole-punching fails, it uses the n0 relays.
+`--relay https://relay.example.com` uses your own relay server instead. `--relay none`
+turns relays off and allows only direct connections. On pod networking, this usually
+means that the node communicates only with peers that it can route to directly.
 
-Pod addresses are the one wrinkle: a pod's IP is not reachable from outside the cluster,
-and it changes on every reschedule. `addr_publish` republishes the node's address as it
-moves, so the ledger keeps up on its own, and the relay carries the traffic meanwhile.
-Where peers share a LAN with the node and you would rather they connect directly,
-`hostNetwork: true` puts the daemon on the node's own addresses — at the cost of the pod
-seeing the host's whole network namespace.
+Pod addresses cause one problem: the IP address of a pod is not reachable from outside the
+cluster, and it changes on every reschedule. `addr_publish` publishes the address of the
+node again each time it moves, so the ledger stays current automatically. During this
+time, the relay carries the traffic. If peers are on the same LAN as the node and you want
+them to connect directly, set `hostNetwork: true`. This puts the daemon on the addresses of
+the Kubernetes node itself. The disadvantage is that the pod can see the whole network
+namespace of the host.
 
 ### IPv6 only
 
-On a dual-stack pod the daemon uses IPv4 too: it binds an IPv4 socket beside the IPv6
-one, probes and reaches the relays over IPv4, and lists its IPv4 pod and NAT addresses in
-the ledger. `--bind '[::]:0'` (or `LOTUS_BIND='[::]:0'`) keeps it off IPv4: no IPv4
+On a dual-stack pod, the daemon also uses IPv4. It binds an IPv4 socket next to the IPv6
+socket, probes and reaches the relays over IPv4, and lists its IPv4 pod and NAT addresses
+in the ledger. `--bind '[::]:0'` (or `LOTUS_BIND='[::]:0'`) stops all IPv4 use: no IPv4
 socket, no IPv4 probes, relays reached only at their AAAA addresses, no port mapping, and
-no IPv4 address published or dialled. Set it on the `bootstrap` init container as well as
-the daemon, since both run an endpoint. `lotusctl status` shows the family in force as
+no IPv4 address published or dialled. Set it on the `bootstrap` init container and on the
+daemon, because both run an endpoint. `lotusctl status` shows the active family as
 `ip-family`.
 
 ```yaml
@@ -228,6 +230,6 @@ the daemon, since both run an endpoint. `lotusctl status` shows the family in fo
               value: "[::]:0"
 ```
 
-Name lookups still go to the nameservers in the pod's `/etc/resolv.conf`; on a pod that
-must not use IPv4 at all, those need to be IPv6 addresses too. `--bind 0.0.0.0:0` is the
-mirror image, and a fixed port (`--bind '[::]:7842'`) works the same way.
+Name lookups still go to the nameservers in `/etc/resolv.conf` of the pod. If a pod must
+not use IPv4 at all, those nameservers must also have IPv6 addresses. `--bind 0.0.0.0:0`
+does the opposite (IPv4 only). A fixed port (`--bind '[::]:7842'`) works in the same way.

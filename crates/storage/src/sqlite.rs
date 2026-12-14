@@ -2,33 +2,35 @@
 //!
 //! # Data model
 //!
-//! Versioned state lives in three layers, each a pointer into the next:
+//! Versioned state is in three layers. Each layer points into the next:
 //!
-//! - `versions` is an existence set: one row per snapshot, keyed by the
-//!   digest of the envelope that produced it. It carries no data — it is
-//!   what lets an empty version be told apart from one never stored.
-//! - `version_namespaces` is a version's content: for each namespace key
-//!   in the snapshot, a pointer to the root node of that namespace's
-//!   value tree. The durable shape of [`MemStorage`]'s map of `Arc`s —
-//!   a small pointer map, cheap to copy per commit.
-//! - `nodes` plus `map_edges`/`array_edges` hold the [`Value`] trees
-//!   decomposed, one row per node. A leaf row carries its value as
-//!   canonical CBOR in `leaf`; map and array rows carry nothing, their
-//!   entries living as `(parent, key|idx, child)` edge rows pointing at
-//!   child nodes.
+//! - `versions` is an existence set. It has one row per snapshot, keyed by
+//!   the digest of the envelope that produced it. It contains no data. It
+//!   makes it possible to distinguish an empty version from a version that
+//!   was never stored.
+//! - `version_namespaces` is the content of a version. For each namespace
+//!   key in the snapshot, it points to the root node of the value tree of
+//!   that namespace. It is the durable form of the map of `Arc`s in
+//!   [`MemStorage`]: a small pointer map that is cheap to copy per commit.
+//! - `nodes` and `map_edges`/`array_edges` hold the [`Value`] trees
+//!   decomposed, one row per node. A leaf row contains its value as
+//!   canonical CBOR in `leaf`. Map and array rows contain no data. Their
+//!   entries are `(parent, key|idx, child)` edge rows that point to child
+//!   nodes.
 //!
-//! Node ids are meaningless surrogates. A node is never owned by a
-//! version and never updated in place: every write only inserts, and
-//! ownership is exactly "reachable from a surviving root". Children are
-//! inserted before the parents referencing them, so an edge always
-//! points at an older row and the graph is acyclic by construction.
+//! Node ids have no meaning. No version owns a node, and the store never
+//! updates a node in place. Every write only inserts. A node is live
+//! exactly when a surviving root can reach it. The store inserts children
+//! before the parents that reference them. Thus an edge always points to
+//! an older row, and the graph cannot have cycles.
 //!
 //! # Sharing
 //!
-//! A commit path-copies. Take `n = {"a": {"b": "1"}, "list": ["x", "y"]}`
-//! at head `D1`, then a commit setting `n.a.b = "2"` as `D2`: only the
-//! nodes on the path root → `a` → `b` are cloned, and the clones point
-//! at the existing rows for everything untouched.
+//! A commit path-copies. For example, head `D1` contains
+//! `n = {"a": {"b": "1"}, "list": ["x", "y"]}`, and a commit at `D2` sets
+//! `n.a.b = "2"`. The commit clones only the nodes on the path
+//! root → `a` → `b`. The clones point to the existing rows for all
+//! unchanged data.
 //!
 //! ```text
 //! (D1, "n") → 1: map ─── a ──→ 2: map ── b ──→ 3: leaf "1"
@@ -37,22 +39,24 @@
 //!                 └─── list ──→ 4      ← shared with D1
 //! ```
 //!
-//! Three new nodes for a two-segment path: a commit writes O(path) rows,
-//! not O(state), however large the untouched siblings are. Forks work the
-//! same way, two children path-copying off one parent's subtrees. And
-//! because nodes are immutable, reads through an old head are snapshots
-//! for free — `D1` can never observe `D2`'s write.
+//! A two-segment path gives three new nodes. A commit writes O(path) rows,
+//! not O(state), for all sizes of the unchanged siblings. Forks work the
+//! same way: two children path-copy from the subtrees of one parent.
+//! Nodes are immutable, so reads through an old head are snapshots at no
+//! cost. `D1` can never see the write of `D2`.
 //!
-//! Sharing is also why nothing refcounts: liveness is reachability, and
-//! [`retain`](Storage::retain) computes it directly — drop the unkept
-//! version rows, walk the edges from every surviving root, and sweep
-//! whatever the walk never visited.
+//! Because of this sharing, the store does no reference counting. A node
+//! is live when it is reachable. [`retain`](Storage::retain) calculates
+//! this directly:
+//!  1. Drop the version rows that are not kept.
+//!  2. Walk the edges from every surviving root.
+//!  3. Delete all nodes that the walk did not visit.
 //!
-//! Beside all this sits the envelope log, plain key-value: canonical
-//! envelope bytes by digest, with the verification status (which is not
-//! part of the encoding) and the parent digest stored as columns beside
-//! them — the latter indexed so [`children`](Storage::children) is a
-//! range scan in digest order.
+//! The store also contains the envelope log, as plain key-value data. It
+//! keeps canonical envelope bytes by digest. Two columns are stored with
+//! them: the verification status (which is not part of the encoding) and
+//! the parent digest. The parent digest has an index, so
+//! [`children`](Storage::children) is a range scan in digest order.
 //!
 //! [`MemStorage`]: crate::MemStorage
 
@@ -83,7 +87,7 @@ pub enum Error {
     /// The database contents violate the schema's invariants.
     #[error("corrupt store: {0}")]
     Corrupt(&'static str),
-    /// The file was created by a schema this build doesn't speak.
+    /// The file was created by a schema that this build does not support.
     #[error("unsupported schema version {0}")]
     SchemaVersion(i64),
     /// The file is a SQLite database, but not one of ours.
@@ -93,12 +97,13 @@ pub enum Error {
 
 const SCHEMA_VERSION: i64 = 1;
 
-/// "LOTS" in the SQLite header, so `file(1)` and [`SqliteStorage::open`]
-/// can tell a ledger from any other SQLite database.
+/// "LOTS" in the SQLite header. With it, `file(1)` and
+/// [`SqliteStorage::open`] can distinguish a ledger from other SQLite
+/// databases.
 const APPLICATION_ID: i64 = u32::from_be_bytes(*b"LOTS") as i64;
 
-/// Cap on the WAL file's size after a checkpoint; bulk churn (retain)
-/// can balloon it well past this transiently.
+/// The maximum size of the WAL file after a checkpoint. Bulk changes
+/// (retain) can temporarily make it much larger than this.
 const JOURNAL_SIZE_LIMIT: i64 = 32 * 1024 * 1024;
 
 const SCHEMA: &str = "
@@ -153,13 +158,13 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
-    /// Opens the store in the database at `path`, creating file and
-    /// schema as needed.
+    /// Opens the store in the database at `path`. Creates the file and
+    /// schema if necessary.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::setup(Connection::open(path)?)
     }
 
-    /// Opens a store in a fresh in-memory database. For tests.
+    /// Opens a store in a new in-memory database. For tests.
     pub fn open_in_memory() -> Result<Self, Error> {
         Self::setup(Connection::open_in_memory()?)
     }
@@ -170,14 +175,13 @@ impl SqliteStorage {
             version => return Err(Error::SchemaVersion(version)),
         };
         match conn.pragma_query_value(None, "application_id", |row| row.get(0))? {
-            // Unstamped: a fresh database, or one from before the id
-            // existed. Refuse foreign files before writing anything.
+            // No stamp: a new database, or a database from before the id
+            // existed. Refuse foreign files before any write.
             0 => {
                 if version == 0 {
-                    // The vacuum mode needs pointer-map pages woven
-                    // through the file, so it must be chosen before
-                    // anything — the WAL switch below included — writes
-                    // the first page.
+                    // The vacuum mode needs pointer-map pages in the
+                    // file. Thus set it before any write to the first
+                    // page, including the WAL switch below.
                     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
                 }
                 conn.pragma_update(None, "application_id", APPLICATION_ID)?;
@@ -188,9 +192,9 @@ impl SqliteStorage {
 
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        // These two pragmas echo the value that took effect (journal_mode
-        // is "memory" for in-memory stores), so read the echo rather than
-        // assert it.
+        // These two pragmas return the value that took effect
+        // (journal_mode is "memory" for in-memory stores). Thus read the
+        // returned value, but do not assert it.
         let _mode: String =
             conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
         let _limit: i64 =
@@ -207,9 +211,9 @@ impl SqliteStorage {
         Ok(Self { conn })
     }
 
-    /// The node `path` addresses inside the namespace under `key` at
-    /// `head` — `None` when the version holds no such namespace or the
-    /// walk stops short. O(path) row lookups, reading no value.
+    /// The node at `path` in the namespace under `key` at `head`. Returns
+    /// `None` if the version does not contain the namespace or the walk
+    /// stops early. The cost is O(path) row lookups. It reads no value.
     fn walk(
         &self,
         head: EnvelopeDigest,
@@ -229,9 +233,9 @@ impl SqliteStorage {
         })
     }
 
-    /// Every `(key, root)` of the version at `head`, in key order — the
-    /// BINARY collation on `key` is memcmp over UTF-8, which matches
-    /// `String`'s `Ord`.
+    /// Every `(key, root)` of the version at `head`, in key order. The
+    /// BINARY collation on `key` is memcmp over UTF-8, which is the same
+    /// as the `Ord` of `String`.
     fn namespace_roots(&self, head: EnvelopeDigest) -> Result<Vec<(NamespaceKey, i64)>, Error> {
         let roots: Vec<(String, i64)> = self
             .conn
@@ -313,8 +317,8 @@ fn status_from(
     }
 }
 
-/// The key ids [`status_columns`] concatenated, one 32-byte id after
-/// another.
+/// Parses the key ids that [`status_columns`] concatenated, one 32-byte id
+/// after another.
 fn key_ids_from(blob: &[u8]) -> Result<BTreeSet<KeyId>, Error> {
     let (ids, rest) = blob.as_chunks::<32>();
     match rest.is_empty() {
@@ -339,13 +343,13 @@ fn version_exists(conn: &Connection, head: EnvelopeDigest) -> Result<bool, Error
         .query_row([head.as_slice()], |row| row.get(0))?)
 }
 
-/// The root node of the namespace at `key` in the version at `head` —
-/// `None` when that version holds no such namespace.
+/// The root node of the namespace at `key` in the version at `head`.
+/// Returns `None` if that version does not contain the namespace.
 ///
 /// # Panics
 ///
-/// When the version itself is absent: addressing an unknown head is a
-/// broken invariant per the [`Storage`] contract.
+/// Panics if the version is absent. Under the [`Storage`] contract, an
+/// unknown head is a broken invariant.
 fn namespace_root(
     conn: &Connection,
     head: EnvelopeDigest,
@@ -364,8 +368,8 @@ fn namespace_root(
     Ok(root)
 }
 
-/// Registers `head` as a version, clearing whatever an earlier install or
-/// commit under the same head left behind.
+/// Registers `head` as a version. Clears all data that an earlier install
+/// or commit under the same head left.
 fn replace_version(conn: &Connection, head: EnvelopeDigest) -> Result<(), Error> {
     conn.prepare_cached("INSERT OR REPLACE INTO versions (head) VALUES (?1)")?
         .execute([head.as_slice()])?;
@@ -432,7 +436,7 @@ fn insert_array_edge(conn: &Connection, parent: i64, idx: i64, child: i64) -> Re
     Ok(())
 }
 
-/// Stores `value` as a fresh node tree, yielding its root id.
+/// Stores `value` as a new node tree and returns its root id.
 fn insert_value(conn: &Connection, value: &Value) -> Result<i64, Error> {
     match value {
         Value::Map(map) => {
@@ -488,7 +492,7 @@ fn value_of(conn: &Connection, id: i64) -> Result<Value, Error> {
     }
 }
 
-/// A new map node with `old`'s edges, minus the one at `except`.
+/// A new map node with the edges of `old`, without the edge at `except`.
 fn new_map_without(conn: &Connection, old: i64, except: &str) -> Result<i64, Error> {
     let id = insert_node(conn, MAP, None)?;
     conn.prepare_cached(
@@ -499,7 +503,7 @@ fn new_map_without(conn: &Connection, old: i64, except: &str) -> Result<i64, Err
     Ok(id)
 }
 
-/// A new array node with `old`'s edges, the one at `idx` replaced by `child`.
+/// A new array node with the edges of `old`. `child` replaces the edge at `idx`.
 fn new_array_replacing(conn: &Connection, old: i64, idx: u32, child: i64) -> Result<i64, Error> {
     let id = insert_node(conn, ARRAY, None)?;
     conn.prepare_cached(
@@ -511,8 +515,8 @@ fn new_array_replacing(conn: &Connection, old: i64, idx: u32, child: i64) -> Res
     Ok(id)
 }
 
-/// A new array node with `old`'s edges minus the one at `idx`, later
-/// indices shifted down.
+/// A new array node with the edges of `old`, without the edge at `idx`.
+/// The later indices move down.
 fn new_array_removing(conn: &Connection, old: i64, idx: u32) -> Result<i64, Error> {
     let id = insert_node(conn, ARRAY, None)?;
     conn.prepare_cached(
@@ -524,7 +528,7 @@ fn new_array_removing(conn: &Connection, old: i64, idx: u32) -> Result<i64, Erro
     Ok(id)
 }
 
-/// A new array node with `old`'s edges plus `child` appended.
+/// A new array node with the edges of `old`, and `child` appended.
 fn new_array_appending(conn: &Connection, old: i64, child: i64) -> Result<i64, Error> {
     match node_kind(conn, old)? {
         NodeKind::Array => {}
@@ -543,7 +547,7 @@ fn new_array_appending(conn: &Connection, old: i64, child: i64) -> Result<i64, E
     Ok(id)
 }
 
-/// A new leaf holding `old`'s integer with `inc` applied.
+/// A new leaf that contains the integer of `old` with `inc` applied.
 fn increment_leaf(conn: &Connection, old: i64, inc: &IncrementDecrement) -> Result<i64, Error> {
     let leaf = match node(conn, old)? {
         (NodeKind::Leaf, leaf) => leaf.ok_or(Error::Corrupt("leaf node without a payload"))?,
@@ -560,9 +564,9 @@ fn increment_leaf(conn: &Connection, old: i64, inc: &IncrementDecrement) -> Resu
     insert_node(conn, LEAF, Some(&bytes))
 }
 
-/// A new container node with `old`'s edges minus those whose child
-/// `predicate` matches. O(container): every child is materialized to be
-/// judged.
+/// A new container node with the edges of `old`, without the edges whose
+/// child `predicate` matches. The cost is O(container): the function
+/// materializes every child to test it.
 fn new_container_retaining(
     conn: &Connection,
     old: i64,
@@ -604,11 +608,11 @@ fn new_container_retaining(
     }
 }
 
-/// Path-copies `node` along `path`: every node on the path is cloned, the
-/// clone pointing at the original's children except where the path
-/// continues, and `terminal` decides what the last segment addresses —
-/// handed the existing child (if any), it yields the replacement, or
-/// `None` to remove it (later array indices shift down).
+/// Path-copies `node` along `path`. The function clones every node on the
+/// path. Each clone points to the children of the original, except where
+/// the path continues. `terminal` sets the value at the last segment. It
+/// gets the existing child (if there is one) and returns the replacement,
+/// or `None` to remove the child (later array indices move down).
 fn replace_child<F>(
     conn: &Connection,
     node: i64,
@@ -652,7 +656,7 @@ where
     }
 }
 
-/// Applies `op` to the value rooted at `node`, yielding the new root id.
+/// Applies `op` to the value rooted at `node` and returns the new root id.
 fn amend_node(conn: &Connection, node: i64, op: AmendOp) -> Result<i64, Error> {
     match op {
         AmendOp::AppendEntry(entry) => {
@@ -726,8 +730,8 @@ impl Storage for SqliteStorage {
                     .map(|len| u64::try_from(len).expect("a COUNT is never negative"))?,
             })),
             // One index range scan over `map_edges`, which is ordered by
-            // key: the entries are named without a value tree behind any
-            // of them being read.
+            // key. This gets the entry keys without a read of any value
+            // tree.
             NodeKind::Map => Ok(Some(ValueMeta::Map {
                 keys: self
                     .conn
@@ -752,8 +756,8 @@ impl Storage for SqliteStorage {
         &self,
         head: EnvelopeDigest,
     ) -> impl Iterator<Item = Result<(NamespaceKey, Namespace), Error>> {
-        // The key list is eager (it's tiny); each namespace materializes
-        // lazily as the iterator is driven.
+        // The key list is read immediately (it is small). Each namespace
+        // materializes only when the iterator gets to it.
         let (roots, err) = match self.namespace_roots(head) {
             Ok(roots) => (roots, None),
             Err(err) => (Vec::new(), Some(Err(err))),
@@ -769,8 +773,8 @@ impl Storage for SqliteStorage {
         &self,
         head: EnvelopeDigest,
     ) -> impl Iterator<Item = Result<NamespaceKey, Error>> {
-        // One row lookup: the keys are named without materializing a
-        // single value tree behind them.
+        // One row lookup. This gets the keys without materializing a
+        // value tree.
         let (roots, err) = match self.namespace_roots(head) {
             Ok(roots) => (roots, None),
             Err(err) => (Vec::new(), Some(Err(err))),
@@ -833,8 +837,8 @@ impl Storage for SqliteStorage {
                             let entry = insert_value(conn, &entry)?;
                             match old {
                                 Some(target) => new_array_appending(conn, target, entry).map(Some),
-                                // A missing terminal is a fresh one-entry
-                                // array under a map, pre-validated.
+                                // A missing terminal is a new one-entry
+                                // array under a map (pre-validated).
                                 None => {
                                     let array = insert_node(conn, ARRAY, None)?;
                                     insert_array_edge(conn, array, 0, entry)?;
@@ -842,7 +846,7 @@ impl Storage for SqliteStorage {
                                 }
                             }
                         }
-                        // Every other op lands on an existing target.
+                        // Every other op applies to an existing target.
                         op => {
                             let target = old.expect("AmendAt is pre-validated: the target exists");
                             amend_node(conn, target, op).map(Some)
@@ -881,8 +885,8 @@ impl Storage for SqliteStorage {
                 .execute([head.as_slice()])?;
             Ok(())
         })?;
-        // Drop unkept versions, then mark-and-sweep: any node a surviving
-        // root still reaches was shared and must stay.
+        // Drop the versions that are not kept, then mark-and-sweep. A node
+        // that a surviving root can reach was shared and must stay.
         tx.execute_batch(
             "DELETE FROM versions WHERE head NOT IN (SELECT head FROM keep);
              DELETE FROM version_namespaces WHERE head NOT IN (SELECT head FROM keep);
@@ -903,17 +907,18 @@ impl Storage for SqliteStorage {
              DELETE FROM nodes WHERE id NOT IN (SELECT id FROM reachable);",
         )?;
         tx.commit()?;
-        // Retain is the one place bulk garbage appears, so release the
-        // freed pages right here rather than taxing every commit
+        // Retain is the only place where bulk garbage occurs. Thus release
+        // the freed pages here, and not on every commit
         // (auto_vacuum = INCREMENTAL; ordinary writes never vacuum).
-        // Each step frees one page, so the statement must be drained,
-        // not just executed.
+        // Each step frees one page, so read all rows of the statement.
+        // Do not only execute it.
         let mut vacuum = self.conn.prepare("PRAGMA incremental_vacuum")?;
         let mut pages = vacuum.query([])?;
         while pages.next()?.is_some() {}
-        // Refresh planner statistics occasionally; retain is the only
-        // moment table shapes change in bulk, and every retain would
-        // overpay for what point lookups barely use.
+        // Refresh planner statistics only sometimes. Retain is the only
+        // time when table shapes change in bulk. Point lookups almost do
+        // not use the statistics, so a refresh on every retain costs too
+        // much.
         if rand::random_ratio(1, 10) {
             self.conn.execute_batch("PRAGMA optimize;")?;
         }
@@ -927,9 +932,9 @@ impl Storage for SqliteStorage {
             .prev_digest()
             .map(EnvelopeDigest::as_slice);
         let (status, weight, bad_keys) = status_columns(envelope.verification_status());
-        // An upsert rather than INSERT OR REPLACE: the row being replaced
-        // holds the time this node first saw the envelope, and a status
-        // upgraded an hour later must not restamp it.
+        // Use an upsert, not INSERT OR REPLACE. The row that is replaced
+        // contains the time when this node first saw the envelope. A
+        // status upgrade an hour later must not change that stamp.
         self.conn
             .prepare_cached(
                 "INSERT INTO envelopes (digest, bytes, prev, status, weight, bad_keys, stored_at)
@@ -991,8 +996,8 @@ impl Storage for SqliteStorage {
         &self,
         parent: EnvelopeDigest,
     ) -> impl Iterator<Item = Result<EnvelopeDigest, Error>> {
-        // BINARY collation on the digest BLOB is memcmp — exactly the
-        // big-endian `Ord` the fork rule reads.
+        // BINARY collation on the digest BLOB is memcmp. This is the same
+        // as the big-endian `Ord` that the fork rule uses.
         let digests = self
             .conn
             .prepare_cached("SELECT digest FROM envelopes WHERE prev = ?1 ORDER BY digest")
@@ -1010,8 +1015,8 @@ impl Storage for SqliteStorage {
     }
 
     fn parent(&self, digest: EnvelopeDigest) -> Result<Option<EnvelopeDigest>, Error> {
-        // The column read the default's decode-the-envelope would waste:
-        // chain walks call this once per hop.
+        // Read only the column. The default decodes the whole envelope,
+        // and chain walks call this once per step.
         self.conn
             .prepare_cached("SELECT prev FROM envelopes WHERE digest = ?1")?
             .query_row([digest.as_slice()], |row| row.get::<_, Option<Vec<u8>>>(0))
@@ -1061,9 +1066,9 @@ mod tests {
         }
     }
 
-    /// The one thing in-memory conformance can't prove: versions, the
-    /// envelope log, and the out-of-band verification status all survive
-    /// dropping the store and reopening the file.
+    /// In-memory conformance cannot prove this: versions, the envelope log,
+    /// and the out-of-band verification status stay after the store is
+    /// dropped and the file is opened again.
     #[test]
     fn a_reopened_file_reads_everything_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -1101,8 +1106,8 @@ mod tests {
         );
     }
 
-    /// The conformance suite proves survivors survive `retain`; this
-    /// proves the garbage actually goes.
+    /// The conformance suite proves that kept data stays after `retain`.
+    /// This test proves that `retain` deletes the garbage.
     #[test]
     fn retain_sweeps_unreachable_nodes() {
         let mut store = SqliteStorage::open_in_memory().unwrap();
@@ -1149,8 +1154,8 @@ mod tests {
         assert_eq!(edges, 0, "no nodes, no edges");
     }
 
-    /// Retain ends with an incremental vacuum, so the pages the sweep
-    /// frees go back to the file rather than accumulating on the
+    /// Retain ends with an incremental vacuum. Thus the pages that the
+    /// sweep frees go back to the file, and do not accumulate on the
     /// freelist.
     #[test]
     fn retain_releases_freed_pages() {
@@ -1166,8 +1171,8 @@ mod tests {
             "a fresh file is created with auto_vacuum = INCREMENTAL"
         );
 
-        // Enough nodes to spill past the first page, so the sweep frees
-        // whole pages rather than just slots.
+        // Enough nodes to fill more than the first page, so the sweep frees
+        // whole pages, not only slots.
         let big = Namespace {
             value: Value::Array((0..2_000).map(Value::Int).collect()),
         };
@@ -1198,8 +1203,8 @@ mod tests {
         assert_eq!(pragma("journal_size_limit"), super::JOURNAL_SIZE_LIMIT);
     }
 
-    /// A database some other application stamped is refused before
-    /// anything writes to it.
+    /// The store refuses a database that a different application stamped.
+    /// It refuses it before any write.
     #[test]
     fn a_foreign_database_is_refused() {
         let dir = tempfile::tempdir().unwrap();

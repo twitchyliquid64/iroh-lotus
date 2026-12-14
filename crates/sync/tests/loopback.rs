@@ -1,12 +1,11 @@
-//! Two session machines wired straight to each other over two real
-//! chains — every scenario runs synchronously and deterministically,
-//! with no runtime and no sockets, which is the payoff of the sans-io
-//! construction.
+//! Two session machines connected directly to each other, over two real
+//! chains. Each scenario runs synchronously and deterministically, with no
+//! runtime and no sockets. The sans-io design makes this possible.
 //!
-//! The pump round-trips every message through [`wire::encode`] and
-//! [`wire::decode`], exactly as a transport would: local state like the
-//! verification status is stripped in flight, so these tests also prove
-//! that a receiver re-verifies what it ingests.
+//! The pump encodes and decodes each message with [`wire::encode`] and
+//! [`wire::decode`], as a transport does. This removes local state, for
+//! example the verification status. Thus these tests also prove that a
+//! receiver verifies again the envelopes that it ingests.
 
 use std::{cell::RefCell, collections::VecDeque};
 
@@ -57,7 +56,7 @@ fn sign(envelope: Envelope, signing: &SigningKey) -> Envelope {
     envelope.with_signature(public_key(signing).id(), signature)
 }
 
-/// A genesis whose checkpoint already trusts `keys`.
+/// A genesis with a checkpoint that already trusts `keys`.
 fn genesis_trusting(keys: impl IntoIterator<Item = Key>) -> Envelope {
     let trusted = Value::Map(
         keys.into_iter()
@@ -79,9 +78,8 @@ fn genesis_plain() -> Envelope {
     }))
 }
 
-/// One node: a real chain over in-memory storage, answering the queries
-/// the machines emit — the same semantics the daemon's core will answer
-/// with.
+/// One node: a real chain over in-memory storage. It answers the queries
+/// that the machines emit, with the same semantics as the core of the daemon.
 struct Node {
     store: MemStorage,
     chain: Chain,
@@ -114,8 +112,8 @@ impl Node {
         self.chain.checkpoint(&self.store).unwrap()
     }
 
-    /// Walks the canonical path, newest first, down to the root — what
-    /// the locator helpers stream over without materializing the path.
+    /// Walks the canonical path, newest first, down to the root. The locator
+    /// helpers stream over this walk and do not load the whole path.
     fn walk(&self) -> impl Iterator<Item = EnvelopeDigest> {
         core::iter::successors(Some(self.chain.head()), |&at| {
             self.store
@@ -125,13 +123,12 @@ impl Node {
         })
     }
 
-    /// The walk collected, for the reads that need positions.
+    /// The walk as a collection, for the reads that need positions.
     fn canonical(&self) -> Vec<EnvelopeDigest> {
         self.walk().collect()
     }
 
-    /// Answers a machine query with the semantics the daemon core will
-    /// implement.
+    /// Answers a machine query with the semantics of the daemon core.
     fn answer(&self, query: Query) -> Answer {
         match query {
             Query::ContainsEnvelope(digest) => Answer::Contains(self.holds(digest)),
@@ -140,7 +137,7 @@ impl Node {
             Query::Segment { after } => {
                 let path = self.canonical();
                 let Some(position) = path.iter().position(|&digest| digest == after) else {
-                    // The cursor left the canonical path: end the stream.
+                    // The cursor is not on the canonical path. End the stream.
                     return Answer::Segment(Vec::new());
                 };
 
@@ -151,9 +148,9 @@ impl Node {
                     .take(sync::MAX_BATCH_ENVELOPES as usize)
                     .map(|&digest| self.store.envelope(digest).unwrap().unwrap())
                     .enumerate()
-                    // The first envelope goes regardless of its size:
-                    // excluding it would wedge the stream at this point
-                    // for good.
+                    // Always send the first envelope, at all sizes. If
+                    // it is not sent, the stream stops permanently at this
+                    // point.
                     .take_while(|(index, envelope)| {
                         let cost = wire::encode(envelope).unwrap().len();
                         let fits = *index == 0 || cost <= budget;
@@ -177,9 +174,9 @@ impl Node {
 #[derive(Debug)]
 enum Fault {
     Puller(Breach),
-    // Only read through Debug when a test fails; that's its whole job.
+    // Only read through Debug when a test fails. That is its only use.
     Server(#[allow(dead_code)] Breach),
-    // Only read through Debug when a test fails; that's its whole job.
+    // Only read through Debug when a test fails. That is its only use.
     Ingest(#[allow(dead_code)] String),
 }
 
@@ -197,9 +194,9 @@ fn run_sync(puller_node: &mut Node, server_node: &mut Node) -> Result<Outcomes, 
     run_sync_tampered(puller_node, server_node, |message| message)
 }
 
-/// Pumps one pull session to completion, applying `tamper` to every
-/// server→puller frame — identity for honest runs, or a wiretap for
-/// observing and corrupting traffic.
+/// Pumps one pull session to completion. It applies `tamper` to each frame
+/// from the server to the puller. For honest runs, `tamper` is the identity.
+/// Otherwise it is a wiretap that observes and corrupts traffic.
 fn run_sync_tampered(
     puller_node: &mut Node,
     server_node: &mut Node,
@@ -253,7 +250,7 @@ fn run_sync_tampered(
     }
 }
 
-/// A linear run of `n` envelopes chaining onto `prev`.
+/// A linear run of `n` envelopes after `prev`.
 fn run_of(prev: EnvelopeDigest, label: &str, n: usize) -> Vec<Envelope> {
     let mut cursor = prev;
     (0..n)
@@ -305,9 +302,9 @@ fn identical_nodes_are_already_current() {
     assert_eq!(outcomes.serve, None, "the server was never asked to serve");
 }
 
-/// The puller being *ahead* looks the same: the peer's head is in our
-/// log, so there is nothing to pull — the peer's own pull, running the
-/// other way, is what moves the data.
+/// When the puller is *ahead*, the result is the same. The head of the peer
+/// is in our log, so there is nothing to pull. The pull of the peer, in the
+/// other direction, moves the data.
 #[test]
 fn a_node_ahead_of_its_peer_pulls_nothing() {
     let genesis = genesis_plain();
@@ -325,9 +322,9 @@ fn a_node_ahead_of_its_peer_pulls_nothing() {
     assert_eq!(b.head(), ahead);
 }
 
-/// The fork scenario: both sides extended the same parent while
-/// partitioned. After each pulls the other, both hold both branches and
-/// the deterministic rules pick the same winner.
+/// The fork scenario: both sides extended the same parent during a
+/// partition. After each side pulls from the other, both have both branches,
+/// and the deterministic rules select the same winner.
 #[test]
 fn a_two_sided_fork_converges_both_ways() {
     let genesis = genesis_plain();
@@ -358,10 +355,10 @@ fn a_two_sided_fork_converges_both_ways() {
     assert!(b.holds(digest(&ours)) && b.holds(digest(&theirs)));
 }
 
-/// Weight outranks the digest tiebreak across the wire: the signed
-/// branch wins even where the unsigned sibling's digest is higher — and
-/// the win requires the receiver to re-verify, since verification never
-/// travels.
+/// Across the wire, weight has priority over the digest tiebreak. The signed
+/// branch wins even if the digest of the unsigned sibling is higher. The
+/// receiver must verify again to get this result, because the verification
+/// status is never sent.
 #[test]
 fn sync_reorgs_a_lighter_branch_away() {
     let alice = SigningKey::from([1u8; 32]);
@@ -370,8 +367,8 @@ fn sync_reorgs_a_lighter_branch_away() {
     let mut b = Node::new(genesis);
 
     let heavy = sign(set(a.head(), "a", "heavy"), &alice);
-    // Grind an unsigned sibling that outranks the signed one on digest,
-    // so only re-verified weight can decide the fork.
+    // Search for an unsigned sibling with a higher digest than the signed
+    // sibling, so only the verified weight can decide the fork.
     let light = (0..64)
         .map(|n| set(a.head(), "a", &format!("light{n}")))
         .find(|light| digest(light) > digest(&heavy))
@@ -384,8 +381,8 @@ fn sync_reorgs_a_lighter_branch_away() {
     assert_eq!(a.head(), digest(&heavy), "weight must beat the digest");
 }
 
-/// One heavy envelope beats any number of light ones: there is no notion
-/// of chain length, and sync must not invent one.
+/// One heavy envelope wins against any number of light envelopes. Chain
+/// length has no effect, and sync must not add it.
 #[test]
 fn a_heavier_fork_beats_a_longer_one() {
     let alice = SigningKey::from([1u8; 32]);
@@ -403,9 +400,8 @@ fn a_heavier_fork_beats_a_longer_one() {
     assert_eq!(b.head(), digest(&heavy));
 }
 
-/// Signature collection: the same payload carrying more signatures is a
-/// sibling fork with a different digest, and sync converges every node
-/// onto the heavier variant.
+/// Signature collection: the same payload with more signatures is a sibling
+/// fork with a different digest. Sync moves all nodes to the heavier variant.
 #[test]
 fn signature_collection_converges_on_the_heavier_variant() {
     let alice = SigningKey::from([1u8; 32]);
@@ -428,10 +424,10 @@ fn signature_collection_converges_on_the_heavier_variant() {
     assert_eq!(a.head(), digest(&signed));
 }
 
-/// The locator's exponential spacing can land the split below the true
-/// divergence; the stream then re-sends envelopes the puller has, and
-/// the chain folds past them. Wiretap the `Split` to prove it really
-/// overshot.
+/// Because of the exponential spacing of the locator, the split can be
+/// below the true divergence. Then the stream sends again envelopes that
+/// the puller has, and the chain skips them. The test uses a wiretap on the
+/// `Split` to prove that the split is below the divergence.
 #[test]
 fn an_overshot_split_streams_duplicates_harmlessly() {
     let genesis = genesis_plain();
@@ -449,9 +445,9 @@ fn an_overshot_split_streams_duplicates_harmlessly() {
     let theirs = set(fork, "b", "theirs");
     b.insert(theirs.clone());
 
-    // A's canonical path is 14 long: 3 own + 10 common + genesis. The
-    // locator samples offsets 0,1,2 (own branch), then 4 — one past the
-    // fork at offset 3 — so the split overshoots by one.
+    // The canonical path of A has 14 entries: 3 own + 10 common + genesis.
+    // The locator samples offsets 0,1,2 (own branch), then 4. Offset 4 is one
+    // past the fork at offset 3, so the split is one entry too low.
     let expected_split = a.canonical()[4];
 
     let observed = RefCell::new(None);
@@ -464,8 +460,8 @@ fn an_overshot_split_streams_duplicates_harmlessly() {
     .unwrap();
 
     assert_eq!(observed.into_inner(), Some(expected_split));
-    // One duplicate (the common envelope above the split) plus the
-    // peer's branch.
+    // One duplicate (the common envelope above the split) plus the branch
+    // of the peer.
     assert_eq!(
         outcomes.pull,
         Some(PullOutcome::Synced {
@@ -476,8 +472,8 @@ fn an_overshot_split_streams_duplicates_harmlessly() {
 
     run_sync(&mut b, &mut a).unwrap();
     assert_eq!(a.head(), b.head());
-    // At the fork the higher child digest wins; A's win puts the head at
-    // its three-deep tip.
+    // At the fork, the higher child digest wins. A wins, so the head is at
+    // the tip of its branch, at depth three.
     let expected = if digest(&ours_first) > digest(&theirs) {
         a_tip
     } else {
@@ -486,10 +482,10 @@ fn an_overshot_split_streams_duplicates_harmlessly() {
     assert_eq!(a.head(), expected);
 }
 
-/// Chains that share nothing — a foreign cluster's peer looks exactly
-/// like this — say so cleanly on both sides; nothing is streamed and
-/// nothing changes. There is deliberately no in-band cluster identity: a
-/// claim would be self-asserted, and the envelopes themselves are the
+/// Chains with no common envelope end cleanly with `NoCommonHistory` on both
+/// sides. A peer of a different cluster looks the same. No envelope is
+/// streamed and nothing changes. There is no in-band cluster identity, on
+/// purpose. Such a claim cannot be verified, and the envelopes are the
 /// identity.
 #[test]
 fn disjoint_histories_report_no_common_history() {
@@ -504,8 +500,8 @@ fn disjoint_histories_report_no_common_history() {
     assert_eq!(a.head(), before, "nothing moved");
 }
 
-/// A tampered stream — here, a batch reordered in flight — is pinned on
-/// the peer before anything reaches the chain.
+/// A tampered stream (here, a batch with a changed order) is a breach by the
+/// peer. The puller detects it before any envelope reaches the chain.
 #[test]
 fn a_reordered_batch_is_a_breach() {
     let genesis = genesis_plain();
@@ -527,9 +523,10 @@ fn a_reordered_batch_is_a_breach() {
     assert_eq!(a.canonical().len(), 1, "nothing was ingested");
 }
 
-/// Junk injected below the weight floor chains correctly — the machine
-/// cannot fault it — but the chain refuses it at the door: never stored,
-/// while the valid prefix it rode in on is kept.
+/// Junk below the weight floor that is added to a batch has correct
+/// linkage, so the machine cannot detect it. But the chain refuses it at
+/// ingest and does not store it. The chain keeps the valid prefix of the
+/// same batch.
 #[test]
 fn junk_below_the_weight_floor_is_refused_at_the_door() {
     let alice = SigningKey::from([1u8; 32]);
@@ -537,8 +534,8 @@ fn junk_below_the_weight_floor_is_refused_at_the_door() {
     let mut a = Node::new(genesis.clone());
     let mut b = Node::new(genesis);
 
-    // Common history raises the floor to 3; everything after must carry
-    // alice's signature to apply.
+    // The common history sets the floor to 3. Each envelope after it must
+    // have the signature of alice to apply.
     let floor = set_value(a.head(), MIN_ENVELOPE_WEIGHT_KEY, Value::Int(3));
     a.insert(floor.clone());
     b.insert(floor);
@@ -578,8 +575,8 @@ fn a_second_pull_is_a_noop() {
     assert_eq!(outcomes.pull, Some(PullOutcome::AlreadyCurrent));
 }
 
-/// A run longer than one batch streams in bounded segments — and the
-/// puller counts every envelope of every batch.
+/// A run longer than one batch streams in segments of limited size. The
+/// puller counts each envelope of each batch.
 #[test]
 fn long_streams_arrive_in_bounded_batches() {
     let genesis = genesis_plain();
@@ -611,7 +608,7 @@ fn long_streams_arrive_in_bounded_batches() {
     assert_eq!(a.head(), b.head());
 }
 
-/// Convergence is symmetric under who pulls first.
+/// The result is the same, whichever side pulls first.
 #[test]
 fn pull_order_does_not_matter() {
     let alice = SigningKey::from([1u8; 32]);

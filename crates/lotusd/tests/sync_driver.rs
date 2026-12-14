@@ -1,5 +1,5 @@
-//! Two real daemons syncing over an in-memory pipe: the full stack —
-//! actor, storage, framing — with only the network swapped out.
+//! Two real daemons that sync over an in-memory pipe. The tests use the full
+//! stack (actor, storage, framing). Only the network is replaced.
 
 use std::{collections::BTreeSet, num::NonZeroU32, path::Path};
 
@@ -17,8 +17,8 @@ use wire::{
     msg::{Namespace, NamespaceKey, SetNamespace, Value},
 };
 
-/// A write onto `prev`, signed by the cluster's one node key — every node
-/// here runs off a copy of the same state dir.
+/// A write onto `prev`, signed by the one node key of the cluster. All nodes
+/// here run from a copy of the same state dir.
 fn set_ns(keys: &NodeKeys, prev: EnvelopeDigest, k: &str, v: &str) -> Envelope {
     keys.sign(Envelope::new(Msg::SetNamespace(SetNamespace {
         prev,
@@ -30,7 +30,7 @@ fn set_ns(keys: &NodeKeys, prev: EnvelopeDigest, k: &str, v: &str) -> Envelope {
     .unwrap()
 }
 
-/// A linear run of `n` envelopes chaining onto `prev`.
+/// A linear sequence of `n` envelopes, chained onto `prev`.
 fn run_of(keys: &NodeKeys, prev: EnvelopeDigest, label: &str, n: usize) -> Vec<Envelope> {
     let mut cursor = prev;
     (0..n)
@@ -42,8 +42,8 @@ fn run_of(keys: &NodeKeys, prev: EnvelopeDigest, label: &str, n: usize) -> Vec<E
         .collect()
 }
 
-/// Copies every regular file in `from` into `to` — how a second node
-/// comes to share a genesis before any join mechanism exists.
+/// Copies each regular file in `from` into `to`. A second node gets the same
+/// genesis in this way, without a join mechanism.
 fn copy_state_dir(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -56,14 +56,14 @@ async fn serve_dir(dir: &TempDir) -> ServerHandle {
     let core = Core::init_with_state_dir(dir.path().to_path_buf())
         .await
         .unwrap();
-    // Short name on purpose: a unix socket path has to fit in SUN_LEN.
+    // The name is short because a unix socket path must fit in SUN_LEN.
     let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
     let (handle, _join) = Server::new(core, listener).unwrap().run().await;
     handle
 }
 
-/// `n` running nodes of one cluster, alongside its genesis head and the
-/// key every one of them signs with.
+/// `n` running nodes of one cluster, with the genesis head and the key with
+/// which each node signs.
 async fn cluster(n: usize) -> (Vec<TempDir>, EnvelopeDigest, NodeKeys, Vec<ServerHandle>) {
     let dirs: Vec<TempDir> = (0..n).map(|_| TempDir::new().unwrap()).collect();
 
@@ -72,7 +72,7 @@ async fn cluster(n: usize) -> (Vec<TempDir>, EnvelopeDigest, NodeKeys, Vec<Serve
             .await
             .unwrap();
         (core.head(), core.keys().clone())
-        // The core drops here, closing its store before the copies.
+        // The core drops here. This closes its store before the copies.
     };
     for dir in &dirs[1..] {
         copy_state_dir(dirs[0].path(), dir.path());
@@ -85,8 +85,8 @@ async fn cluster(n: usize) -> (Vec<TempDir>, EnvelopeDigest, NodeKeys, Vec<Serve
     (dirs, genesis, keys, handles)
 }
 
-/// Two running nodes of one cluster, alongside its genesis head and the
-/// key they sign with.
+/// Two running nodes of one cluster, with the genesis head and the key with
+/// which they sign.
 async fn cluster_pair() -> (
     TempDir,
     TempDir,
@@ -101,8 +101,8 @@ async fn cluster_pair() -> (
     (dir_a, dir_b, genesis, keys, a, b)
 }
 
-/// One sync session between two nodes over a pipe: `puller` pulls from
-/// `server`, both driver ends running concurrently.
+/// One sync session between two nodes over a pipe. `puller` pulls from
+/// `server`. The two driver ends run concurrently.
 async fn sync_once(
     puller: &ServerHandle,
     server: &ServerHandle,
@@ -118,9 +118,9 @@ async fn sync_once(
     (pulled.outcome, served.outcome)
 }
 
-/// Each side of a session learns the software version the other runs from
-/// its `Hello` — the server too, though a puller already current hangs up
-/// without another frame.
+/// Each side of a session gets the software version of the other side from
+/// its `Hello`. The server also gets it, although a puller that is already
+/// current closes the connection without another frame.
 #[tokio::test]
 async fn each_side_learns_the_software_the_other_runs() {
     let (_da, _db, _genesis, _keys, a, b) = cluster_pair().await;
@@ -143,17 +143,17 @@ async fn each_side_learns_the_software_the_other_runs() {
     assert_eq!(served.peer_software.as_deref(), Some(lotusd::VERSION));
 }
 
-/// A compacted node still serves a peer standing at or above its cut:
-/// the shared envelope anchors the session and the pull is an ordinary
+/// A compacted node still serves a peer whose head is at or after its cut.
+/// The shared envelope is the anchor of the session, and the pull is a usual
 /// suffix.
 #[tokio::test]
 async fn a_compacted_node_serves_a_peer_above_the_horizon() {
     let dir_a = TempDir::new().unwrap();
     let dir_b = TempDir::new().unwrap();
 
-    // B copies the cluster two envelopes in; A then moves on two more
-    // and compacts down to the three newest — the cut lands exactly on
-    // B's head, so they still share it.
+    // B copies the cluster after two envelopes. Then A adds two more and
+    // compacts to the three newest. The cut is exactly at the head of B, so
+    // the two nodes still share it.
     let mut core = Core::create_in_state_dir(dir_a.path().to_path_buf(), IfInitialized::Fail)
         .await
         .unwrap();
@@ -191,9 +191,9 @@ async fn a_compacted_node_serves_a_peer_above_the_horizon() {
     assert_eq!(b.head().await.unwrap(), head);
 }
 
-/// The other direction: a compacted node pulls what it lacks from a peer
-/// that moved on — its locator ends at the cut, which the peer still
-/// holds, so the session anchors there.
+/// The other direction: a compacted node pulls the envelopes that it does not
+/// have from a peer that moved forward. Its locator ends at the cut. The peer
+/// still holds the cut, so the cut is the anchor of the session.
 #[tokio::test]
 async fn a_compacted_node_pulls_what_it_lacks_from_a_peer() {
     let dir_a = TempDir::new().unwrap();
@@ -209,7 +209,7 @@ async fn a_compacted_node_pulls_what_it_lacks_from_a_peer() {
     drop(core); // closes the store before the copy
     copy_state_dir(dir_a.path(), dir_b.path());
 
-    // B moves on; A compacts down to its two newest and pulls.
+    // B moves forward. A compacts to its two newest envelopes and pulls.
     let b = serve_dir(&dir_b).await;
     b.insert(run_of(&keys, shared, "t", 2)).await.unwrap();
 
@@ -237,17 +237,17 @@ async fn a_compacted_node_pulls_what_it_lacks_from_a_peer() {
     assert_eq!(a.head().await.unwrap(), head);
 }
 
-/// A node that lagged past a peer's compaction horizon shares no held
-/// history with it any more: the pull ends with `NoCommonHistory` on
-/// both ends, and only a re-join by invite could recover it.
+/// A node that is behind the compaction horizon of a peer has no held history
+/// in common with the peer. The pull ends with `NoCommonHistory` on the two
+/// ends. Only a re-join with an invite can recover the node.
 #[tokio::test]
 async fn a_node_behind_the_horizon_cannot_pull() {
     let dir_a = TempDir::new().unwrap();
     let dir_b = TempDir::new().unwrap();
 
-    // B copies the cluster while it holds only the genesis; A then moves
-    // on and compacts the genesis away — the cutoff far future so the
-    // test needn't wait out the floor.
+    // B copies the cluster when it holds only the genesis. Then A moves
+    // forward and compacts away the genesis. The cutoff is far in the
+    // future, so the test does not wait for the floor.
     let core = Core::create_in_state_dir(dir_a.path().to_path_buf(), IfInitialized::Fail)
         .await
         .unwrap();
@@ -294,9 +294,9 @@ async fn a_behind_node_pulls_the_missing_suffix() {
     assert_eq!(b.head().await.unwrap(), head);
 }
 
-/// The most common session of all: nothing to do. The puller learns as
-/// much from `Hello` and hangs up, which the serving side reports as the
-/// routine `PeerClosed`.
+/// The most common session: there is nothing to do. The puller knows this from
+/// `Hello` and closes the connection. The serving side reports this as the
+/// usual `PeerClosed`.
 #[tokio::test]
 async fn an_identical_pair_parts_at_hello() {
     let (_da, _db, _genesis, _keys, a, b) = cluster_pair().await;
@@ -307,8 +307,8 @@ async fn an_identical_pair_parts_at_hello() {
     assert!(matches!(served, Err(SyncError::PeerClosed)));
 }
 
-/// Partition heal: both nodes extended the same parent apart; after each
-/// pulls the other, fork choice lands both on the same head.
+/// Partition heal: the two nodes extended the same parent separately. After
+/// each node pulls from the other, fork choice puts the two on the same head.
 #[tokio::test]
 async fn forked_nodes_converge_after_pulling_each_other() {
     let (_da, _db, genesis, keys, a, b) = cluster_pair().await;
@@ -321,9 +321,9 @@ async fn forked_nodes_converge_after_pulling_each_other() {
 
     let (pulled, _) = sync_once(&b, &a).await;
     assert!(matches!(pulled, Ok(PullOutcome::Synced { .. })));
-    // Whether the reverse pull fetches anything depends on which branch
-    // won the first fork — when ours did, b's head is already ours and
-    // the pull is a no-op. Either way it must succeed and converge.
+    // The reverse pull fetches envelopes only if our branch lost the first
+    // fork. If our branch won, the head of b is already our head and the pull
+    // is a no-op. In the two cases, the pull must succeed and converge.
     let (pulled, _) = sync_once(&a, &b).await;
     pulled.unwrap();
 
@@ -352,15 +352,15 @@ async fn a_second_pull_is_already_current() {
     assert_eq!(pulled.unwrap(), PullOutcome::AlreadyCurrent);
 }
 
-/// Sync is transitive: a change relays hop by hop through a node that
-/// never talks to the writer — in both directions. The epidemic step the
-/// convergence argument rests on.
+/// Sync is transitive: a change goes hop by hop through a node that never
+/// connects to the writer, in the two directions. The convergence argument
+/// depends on this epidemic step.
 #[tokio::test]
 async fn a_change_relays_through_a_middle_node() {
     let (_dirs, genesis, keys, handles) = cluster(3).await;
     let [one, two, three]: [ServerHandle; 3] = handles.try_into().unwrap();
 
-    // Written at one end, pulled hop by hop to the other…
+    // A write at one end goes hop by hop to the other end…
     one.insert([set_ns(&keys, genesis, "a", "forward")])
         .await
         .unwrap();
@@ -379,7 +379,7 @@ async fn a_change_relays_through_a_middle_node() {
     assert_eq!(two.head().await.unwrap(), head);
     assert_eq!(three.head().await.unwrap(), head);
 
-    // …and a write at the far end relays back the other way.
+    // …and a write at the far end goes back in the other direction.
     three
         .insert([set_ns(&keys, head, "a", "backward")])
         .await
@@ -401,15 +401,15 @@ async fn a_change_relays_through_a_middle_node() {
     assert_eq!(three.head().await.unwrap(), head);
 }
 
-/// A peer claiming an impossible frame length is refused before a byte
-/// of its body is read.
+/// If a peer declares an impossible frame length, the node refuses it before
+/// it reads a byte of the body.
 #[tokio::test]
 async fn an_oversized_frame_claim_fails_the_session() {
     let (_da, _db, _genesis, _keys, _a, b) = cluster_pair().await;
 
     let (pull_end, mut peer) = tokio::io::duplex(64 * 1024);
-    // `peer` stays open in this scope: the failure must come from the
-    // claim, not a close.
+    // `peer` stays open in this scope. The failure must come from the
+    // declared length, not from a close.
     let pulled = tokio::join!(sync_driver::pull(pull_end, &b), async {
         peer.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
     })
@@ -418,7 +418,7 @@ async fn an_oversized_frame_claim_fails_the_session() {
     assert!(matches!(pulled.outcome, Err(SyncError::Frame(_))));
 }
 
-/// A peer speaking another protocol version is a breach at `Hello`.
+/// A peer that uses a different protocol version causes a breach at `Hello`.
 #[tokio::test]
 async fn a_version_mismatch_is_a_breach() {
     let (_da, _db, _genesis, _keys, _a, b) = cluster_pair().await;
@@ -447,16 +447,17 @@ async fn a_version_mismatch_is_a_breach() {
     ));
 }
 
-/// A peer that hangs up mid-frame is truncated, not merely closed.
+/// A peer that closes the connection in the middle of a frame causes a
+/// truncation error, not only a close.
 #[tokio::test]
 async fn a_close_mid_frame_is_truncated() {
     let (_da, _db, _genesis, _keys, _a, b) = cluster_pair().await;
 
     let (pull_end, mut peer) = tokio::io::duplex(64 * 1024);
     let pulled = tokio::join!(sync_driver::pull(pull_end, &b), async {
-        // A frame claiming 100 bytes, then a half-close: EOF lands
-        // mid-frame while the puller's own writes still have somewhere
-        // to go — a full drop could break its `Hello` write first.
+        // A frame that declares 100 bytes, then a half-close. The EOF occurs
+        // in the middle of the frame, and the writes of the puller can still
+        // go through. A full drop could make its `Hello` write fail first.
         peer.write_all(&100u32.to_be_bytes()).await.unwrap();
         peer.shutdown().await.unwrap();
     })

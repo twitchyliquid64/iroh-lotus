@@ -1,5 +1,5 @@
-//! The local control socket, end to end: a client connects, asks one
-//! question, and the running daemon answers it out of its core.
+//! End-to-end tests of the local control socket. A client connects and sends
+//! one request. The running daemon answers it from its core.
 
 use std::{
     path::{Path, PathBuf},
@@ -22,11 +22,11 @@ use wire::{
     subkey::SubkeyPath,
 };
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The maximum time for a step before the test fails as hung. The value is
+/// large because it only limits a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(5);
 
-/// Waits for the daemon to be holding exactly `count` subscriptions.
+/// Waits until the daemon holds exactly `count` subscriptions.
 async fn watchers(handle: &ServerHandle, count: usize) {
     timeout(GRACE, async {
         while handle.watchers().await.unwrap() != count {
@@ -37,12 +37,13 @@ async fn watchers(handle: &ServerHandle, count: usize) {
     .unwrap_or_else(|_| panic!("expected {count} watchers"));
 }
 
-/// Starts a server on a fresh cluster in `dir`, alongside the head it began
-/// at — the genesis, which is also its root — the node's keys, and the
-/// socket clients reach it on.
+/// Starts a server on a new cluster in `dir`. Returns the server with:
+///  - its first head (the genesis, which is also its root),
+///  - the keys of the node,
+///  - the socket on which clients connect to it.
 ///
-/// The handle comes back for the caller to hold: the mainloop stops as soon
-/// as the last one is dropped.
+/// The caller must keep the returned handle. The mainloop stops when the last
+/// handle is dropped.
 async fn serve(
     dir: &TempDir,
 ) -> (
@@ -58,7 +59,7 @@ async fn serve(
     let head = core.head();
     let keys = core.keys().clone();
 
-    // Short name on purpose: a unix socket path has to fit in SUN_LEN.
+    // The name is short because a unix socket path must fit in SUN_LEN.
     let path = dir.path().join("s.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (handle, join) = Server::new(core, listener).unwrap().run().await;
@@ -66,8 +67,8 @@ async fn serve(
     (head, keys, path, handle, join)
 }
 
-/// A write onto `prev`, distinct per `value` so two of them fork, signed
-/// by the node so the chain accepts it.
+/// A write onto `prev`. It is different for each `value`, so two writes make a
+/// fork. The node signs it, so the chain accepts it.
 fn set_ns(keys: &NodeKeys, prev: EnvelopeDigest, value: &str) -> Envelope {
     keys.sign(Envelope::new(Msg::SetNamespace(SetNamespace {
         prev,
@@ -79,8 +80,8 @@ fn set_ns(keys: &NodeKeys, prev: EnvelopeDigest, value: &str) -> Envelope {
     .unwrap()
 }
 
-/// Splits two siblings into (winner, loser) by the fork rule: both carry
-/// the same single signature, so the higher digest wins.
+/// Sorts two siblings into (winner, loser) by the fork rule. The two have the
+/// same single signature, so the higher digest wins.
 fn ranked(a: Envelope, b: Envelope) -> (Envelope, Envelope) {
     if a.digest().unwrap() > b.digest().unwrap() {
         (a, b)
@@ -89,7 +90,7 @@ fn ranked(a: Envelope, b: Envelope) -> (Envelope, Envelope) {
     }
 }
 
-/// Reads a whole `GetEnvelopes` answer, which arrives a frame at a time.
+/// Reads a whole `GetEnvelopes` response, which arrives one frame at a time.
 async fn envelopes(path: &Path, request: GetEnvelopes) -> Vec<EnvelopeFrame> {
     let stream = UnixStream::connect(path).await.unwrap();
     let mut call = Call::send(stream, request).await.unwrap();
@@ -118,7 +119,7 @@ async fn get_chain_range_answers_with_the_range_the_core_holds() {
     let stream = UnixStream::connect(&path).await.unwrap();
     let range = call(stream, GetChainRange {}).await.unwrap();
 
-    // A cluster one envelope old stands at its own genesis.
+    // A cluster with one envelope has its genesis as its head.
     assert_eq!(range.head, head);
     assert_eq!(range.root, head);
 }
@@ -139,9 +140,9 @@ async fn connections_are_served_off_the_mainloop() {
     let dir = TempDir::new().unwrap();
     let (head, _keys, path, _handle, _join) = serve(&dir).await;
 
-    // More at once than the mainloop's message channel is deep. Each answer
-    // comes back through that channel, so serving these on the mainloop
-    // itself would be it waiting on its own reply.
+    // More concurrent calls than the depth of the message channel of the
+    // mainloop. Each response comes back through that channel. If the
+    // mainloop served these calls, it would wait for its own reply.
     let calls: Vec<_> = (0..16)
         .map(|_| {
             let path = path.clone();
@@ -157,8 +158,7 @@ async fn connections_are_served_off_the_mainloop() {
     }
 }
 
-/// A watch registers a subscription against the core for as long as its
-/// connection is open.
+/// A watch registers a subscription on the core while its connection is open.
 #[tokio::test]
 async fn a_watch_registers_a_subscription() {
     let dir = TempDir::new().unwrap();
@@ -178,9 +178,9 @@ async fn a_watch_registers_a_subscription() {
     watchers(&handle, 1).await;
 }
 
-/// A client that hangs up must take its subscription with it. Nothing tells
-/// the daemon it went — no shutdown, no further request — so the connection
-/// dropping has to be enough on its own.
+/// When a client closes its connection, its subscription must also go. The
+/// daemon gets no other signal (no shutdown, no further request), so the drop
+/// of the connection must be sufficient.
 #[tokio::test]
 async fn a_dropped_connection_deregisters_its_subscription() {
     let dir = TempDir::new().unwrap();
@@ -199,12 +199,12 @@ async fn a_dropped_connection_deregisters_its_subscription() {
 
     drop(call);
 
-    // Without the chain moving: a watcher that leaves while nothing is
-    // happening is exactly the one that would linger unnoticed.
+    // The chain does not move. If a watcher leaves while nothing occurs, its
+    // subscription could stay and nobody would see it.
     watchers(&handle, 0).await;
 }
 
-/// Several watchers come and go independently.
+/// Many watchers register and deregister independently.
 #[tokio::test]
 async fn watchers_are_deregistered_one_at_a_time() {
     let dir = TempDir::new().unwrap();
@@ -233,8 +233,8 @@ async fn watchers_are_deregistered_one_at_a_time() {
     watchers(&handle, 0).await;
 }
 
-/// The chain comes back oldest first, genesis included — the same order
-/// the daemon walks it in on disk.
+/// The chain comes back oldest first, with the genesis. This is the same order
+/// in which the daemon walks it on disk.
 #[tokio::test]
 async fn get_envelopes_answers_with_the_canonical_chain_oldest_first() {
     let dir = TempDir::new().unwrap();
@@ -257,8 +257,8 @@ async fn get_envelopes_answers_with_the_canonical_chain_oldest_first() {
     );
 }
 
-/// A limit counts back from the head, so it keeps the newest end — the
-/// part an operator is asking about.
+/// A limit counts back from the head, so it keeps the newest end. This is the
+/// part that an operator asks about.
 #[tokio::test]
 async fn get_envelopes_limits_from_the_head_end() {
     let dir = TempDir::new().unwrap();
@@ -277,13 +277,14 @@ async fn get_envelopes_limits_from_the_head_end() {
 
     assert_eq!(digests, [first.digest().unwrap(), second.digest().unwrap()]);
 
-    // A limit past the chain's length is not an error, just the whole chain.
+    // A limit larger than the length of the chain is not an error. The result
+    // is the whole chain.
     assert_eq!(envelopes(&path, GetEnvelopes::newest(99)).await.len(), 3);
     assert!(envelopes(&path, GetEnvelopes::newest(0)).await.is_empty());
 }
 
-/// By digest reads the log, not the canonical chain: an envelope rewritten
-/// out of history is exactly the one an operator needs to look at.
+/// A request by digest reads the log, not the canonical chain. An operator
+/// must be able to examine an envelope that was removed from history.
 #[tokio::test]
 async fn get_envelopes_by_digest_reaches_an_orphan() {
     let dir = TempDir::new().unwrap();
@@ -294,22 +295,22 @@ async fn get_envelopes_by_digest_reaches_an_orphan() {
     handle.insert([winner.clone()]).await.unwrap();
     let orphan = loser.digest().unwrap();
 
-    // Gone from the chain...
+    // Removed from the chain...
     assert!(
         !envelopes(&path, GetEnvelopes::chain())
             .await
             .iter()
             .any(|frame| frame.digest == orphan)
     );
-    // ...and still readable by name.
+    // ...and still readable by digest.
     let frames = envelopes(&path, GetEnvelopes::digests([orphan])).await;
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].digest, orphan);
     assert_eq!(frames[0].envelope.payload(), loser.payload());
 }
 
-/// Digests are answered in the order asked for, and one the node does not
-/// hold is left out rather than reported.
+/// The response gives the digests in the requested order. The response does
+/// not include a digest that the node does not hold, and does not report it.
 #[tokio::test]
 async fn get_envelopes_answers_in_the_order_asked_and_skips_what_it_lacks() {
     let dir = TempDir::new().unwrap();
@@ -336,9 +337,9 @@ async fn get_envelopes_answers_in_the_order_asked_and_skips_what_it_lacks() {
     );
 }
 
-/// The verification status never crosses the ledger wire, so a fetched
-/// envelope would read as unchecked unless the protocol carried it — and
-/// a printout that called every envelope unchecked would be a lie.
+/// The ledger wire never contains the verification status. Thus a fetched
+/// envelope would be unchecked if the protocol did not send the status. A
+/// printout that shows all envelopes as unchecked would be incorrect.
 #[tokio::test]
 async fn a_fetched_envelope_keeps_the_verification_status_the_node_gave_it() {
     let dir = TempDir::new().unwrap();
@@ -349,7 +350,7 @@ async fn a_fetched_envelope_keeps_the_verification_status_the_node_gave_it() {
         panic!("expected the genesis back, got {frames:?}");
     };
 
-    // The genesis is signed by the key the cluster was founded on.
+    // The genesis is signed by the founding key of the cluster.
     assert_eq!(frame.verification, Verification::AllMatched(2));
 
     let (digest, envelope) = frame.clone().into_parts();
@@ -357,23 +358,24 @@ async fn a_fetched_envelope_keeps_the_verification_status_the_node_gave_it() {
     assert_eq!(envelope.verification_status().signature_weight(), 2);
 }
 
-/// How long the `since` test waits before inserting, and the window it
-/// then asks for. What has to fit inside the window is one in-process
-/// round trip over a unix socket, so the margin either side is enormous
-/// — where the boundary actually falls is settled in `chain_walk.rs`,
-/// against the log's own stamps rather than against a clock.
+/// The time that the `since` test waits before it inserts, and the window
+/// that it then asks for. Only one in-process round trip over a unix socket
+/// must fit inside the window, so the margin on each side is very large.
+/// `chain_walk.rs` tests the exact boundary against the stamps of the log,
+/// not against a clock.
 const OLD: Duration = Duration::from_millis(500);
 const WINDOW: Duration = Duration::from_millis(250);
 
-/// The log stamps what it stores, and the stamp reaches a client — the
-/// whole point of recording it, since nothing else may read it.
+/// The log stamps each envelope that it stores, and the stamp gets to a
+/// client. That is the only purpose of the stamp, because no other code may
+/// read it.
 #[tokio::test]
 async fn get_envelopes_reports_when_the_node_stored_each_envelope() {
     let dir = TempDir::new().unwrap();
     let (head, keys, path, handle, _join) = serve(&dir).await;
 
-    // Compared in milliseconds: a reading taken straight off chrono here
-    // carries nanoseconds a `StoredAt` does not.
+    // Compare in milliseconds. A time read directly from chrono here has
+    // nanoseconds, and a `StoredAt` does not.
     let before = chrono::Utc::now().timestamp_millis();
     let inserted = set_ns(&keys, head, "one");
     handle.insert([inserted.clone()]).await.unwrap();
@@ -395,19 +397,20 @@ async fn get_envelopes_reports_when_the_node_stored_each_envelope() {
         "the number reads back as a time"
     );
 
-    // The genesis went in before this test read the clock at all.
+    // The genesis was stored before this test read the clock.
     let genesis = frames[0].stored_at_millis;
     assert!(genesis <= stored);
 }
 
-/// The window crosses the wire and is applied against the daemon's own
-/// clock, which is the only clock the stamps were read from.
+/// The window is sent over the wire, and the daemon applies it against its
+/// own clock. The stamps were read only from that clock.
 #[tokio::test]
 async fn get_envelopes_applies_the_window_it_was_sent() {
     let dir = TempDir::new().unwrap();
     let (head, keys, path, handle, _join) = serve(&dir).await;
 
-    // The genesis ages out of the window; what follows lands inside it.
+    // The genesis becomes older than the window. The next envelopes are
+    // stored inside it.
     tokio::time::sleep(OLD).await;
     let first = set_ns(&keys, head, "one");
     handle.insert([first.clone()]).await.unwrap();
@@ -422,9 +425,9 @@ async fn get_envelopes_applies_the_window_it_was_sent() {
 
     assert_eq!(recent, [first.digest().unwrap(), second.digest().unwrap()]);
 
-    // A window wide enough reaches the genesis, and no window at all is
-    // the whole chain — a bound has to differ from those to be doing
-    // anything.
+    // A sufficiently wide window includes the genesis. Without a window, the
+    // result is the whole chain. A bound must give a different result to have
+    // an effect.
     assert_eq!(
         envelopes(&path, GetEnvelopes::since(Duration::from_secs(3600)))
             .await
@@ -433,7 +436,7 @@ async fn get_envelopes_applies_the_window_it_was_sent() {
     );
     assert_eq!(envelopes(&path, GetEnvelopes::chain()).await.len(), 3);
 
-    // Both bounds travel together, and the tighter one wins.
+    // The two bounds are sent together, and the stricter bound applies.
     let bounded = envelopes(
         &path,
         GetEnvelopes::walk(ChainWalk::default().with_limit(1).with_since(WINDOW)),
@@ -482,17 +485,19 @@ where
     call(stream, request).await
 }
 
-/// The value `key` holds at `path`.
+/// Returns the value of `key` at `path`.
 async fn value_at(socket: &Path, key: NamespaceKey, path: Option<SubkeyPath>) -> Option<Value> {
     read(socket, key, path).await.value
 }
 
-/// Whether a write came back rejected, as opposed to done or broken.
+/// Tells if the daemon rejected a write. A write that was done, or that
+/// failed for a different reason, is not a rejection.
 fn rejected(result: Result<Written, Error>) -> bool {
     matches!(result, Err(Error::Failed(failure)) if failure.kind == FailureKind::Rejected)
 }
 
-/// Asks what `key` holds at `path`, in as much detail as `kind`.
+/// Queries the structure of `key` at `path`, with the detail that `kind`
+/// specifies.
 async fn query(
     socket: &Path,
     key: NamespaceKey,
@@ -503,8 +508,8 @@ async fn query(
     call(stream, Query { key, path, kind }).await.unwrap()
 }
 
-/// A query reports the size and the keys of what a path addresses, and
-/// none of the values under it.
+/// A query reports the size and the keys of the value at a path. It does not
+/// report the values inside it.
 #[tokio::test]
 async fn a_query_answers_with_the_size_and_keys_of_a_container() {
     let dir = TempDir::new().unwrap();
@@ -529,7 +534,8 @@ async fn a_query_answers_with_the_size_and_keys_of_a_container() {
         }))
     );
 
-    // The same map counted rather than named: the keys stay behind.
+    // The same map, with a count and no keys. The response does not contain
+    // the keys.
     assert_eq!(
         query(&socket, key("cfg"), None, QueryKind::Len).await.meta,
         Some(ValueMeta::Map(MapMeta { len: 2, keys: None })),
@@ -542,7 +548,8 @@ async fn a_query_answers_with_the_size_and_keys_of_a_container() {
         Some(ValueMeta::Array(Len { len: 3 })),
     );
 
-    // A leaf holds no entries, which is not the same as holding none.
+    // A leaf has no entry count. This is different from a container with zero
+    // entries.
     assert_eq!(
         query(&socket, key("cfg"), Some(path("name")), QueryKind::Len)
             .await
@@ -551,8 +558,8 @@ async fn a_query_answers_with_the_size_and_keys_of_a_container() {
     );
 }
 
-/// A query about what the ledger does not hold answers with nothing, at
-/// the head the node stands at.
+/// A query about a value that the ledger does not hold returns no value, at
+/// the current head of the node.
 #[tokio::test]
 async fn querying_what_is_not_there_answers_nothing() {
     let dir = TempDir::new().unwrap();
@@ -573,8 +580,8 @@ async fn querying_what_is_not_there_answers_nothing() {
     );
 }
 
-/// A namespace the ledger does not hold reads as nothing, at the head the
-/// node stands at.
+/// A read of a namespace that the ledger does not hold returns no value, at
+/// the current head of the node.
 #[tokio::test]
 async fn reading_what_is_not_there_answers_nothing() {
     let dir = TempDir::new().unwrap();
@@ -585,8 +592,8 @@ async fn reading_what_is_not_there_answers_nothing() {
     assert_eq!(at.value, None);
 }
 
-/// A weak set of a whole namespace creates it, and reads back at the
-/// head the write moved the chain to.
+/// A weak set of a whole namespace creates the namespace. A read returns it at
+/// the head to which the write moved the chain.
 #[tokio::test]
 async fn a_weak_set_of_a_namespace_is_read_back() {
     let dir = TempDir::new().unwrap();
@@ -618,7 +625,7 @@ async fn a_weak_set_of_a_namespace_is_read_back() {
     assert_eq!(at.value, None);
 }
 
-/// A weak set at a path replaces only what the path addresses.
+/// A weak set at a path replaces only the value at the path.
 #[tokio::test]
 async fn a_weak_set_at_a_path_replaces_only_that_value() {
     let dir = TempDir::new().unwrap();
@@ -644,8 +651,8 @@ async fn a_weak_set_at_a_path_replaces_only_that_value() {
     assert_eq!(at.value, Some(map("a.example", 443)));
 }
 
-/// The envelope a weak set writes carries the node's own signature, and
-/// the chain verified it against the trusted key set.
+/// The envelope that a weak set writes contains the signature of the node.
+/// The chain verified the signature against the trusted key set.
 #[tokio::test]
 async fn a_weak_set_is_signed_by_the_node() {
     let dir = TempDir::new().unwrap();
@@ -665,8 +672,8 @@ async fn a_weak_set_is_signed_by_the_node() {
     ));
 }
 
-/// A write the chain refuses — a path into a namespace that is not there —
-/// is reported as rejected, and the head stays put.
+/// A write that the chain refuses (a path into a namespace that does not
+/// exist) is reported as rejected. The head does not move.
 #[tokio::test]
 async fn a_weak_set_the_chain_refuses_is_rejected() {
     let dir = TempDir::new().unwrap();
@@ -683,7 +690,8 @@ async fn a_weak_set_the_chain_refuses_is_rejected() {
     assert_eq!(handle.head().await.unwrap(), genesis);
 }
 
-/// A weak set moves the head like any insert, so a watcher hears of it.
+/// A weak set moves the head as any insert does, so a watcher gets a
+/// notification.
 #[tokio::test]
 async fn a_weak_set_wakes_a_watcher() {
     let dir = TempDir::new().unwrap();
@@ -715,8 +723,9 @@ async fn a_weak_set_wakes_a_watcher() {
     assert_eq!(changed.head, written.head);
 }
 
-/// A push appends to an array at a path, starts one under a map where
-/// there was nothing, and extends a namespace that is one array.
+/// A push appends to an array at a path. If a path in a map has no value, a
+/// push creates an array there. A push also extends a namespace that is one
+/// array.
 #[tokio::test]
 async fn a_weak_push_appends_to_an_array() {
     let dir = TempDir::new().unwrap();
@@ -750,7 +759,7 @@ async fn a_weak_push_appends_to_an_array() {
     );
 }
 
-/// A push onto something that is not an array is rejected.
+/// A push onto a value that is not an array is rejected.
 #[tokio::test]
 async fn a_weak_push_onto_a_non_array_is_rejected() {
     let dir = TempDir::new().unwrap();
@@ -776,8 +785,8 @@ async fn a_weak_push_onto_a_non_array_is_rejected() {
     );
 }
 
-/// A delete at a path removes that value; without one it removes the
-/// namespace. Deleting what is not there is rejected.
+/// A delete at a path removes that value. A delete without a path removes the
+/// namespace. A delete of a value that does not exist is rejected.
 #[tokio::test]
 async fn a_weak_delete_clears_a_value_or_a_namespace() {
     let dir = TempDir::new().unwrap();
@@ -815,9 +824,9 @@ async fn a_weak_delete_clears_a_value_or_a_namespace() {
     assert!(rejected(write(&socket, delete(None)).await));
 }
 
-/// A delete-matching removes the entries a predicate picks out of an
-/// array by their content, lands even when nothing matches, and is
-/// rejected where there is no container to search.
+/// A delete-matching removes the entries of an array that a predicate selects
+/// by their content. It is applied when no entry matches. It is rejected if
+/// there is no container to search.
 #[tokio::test]
 async fn a_weak_delete_matching_removes_entries_by_content() {
     let dir = TempDir::new().unwrap();
@@ -876,8 +885,8 @@ async fn a_weak_delete_matching_removes_entries_by_content() {
     ));
 }
 
-/// An increment adds to the integer at a path, clamps to the bounds
-/// given, and is rejected where there is no integer to add to.
+/// An increment adds to the integer at a path and clamps to the given bounds.
+/// It is rejected if there is no integer.
 #[tokio::test]
 async fn a_weak_increment_adds_and_clamps() {
     let dir = TempDir::new().unwrap();
@@ -933,7 +942,8 @@ async fn a_weak_increment_adds_and_clamps() {
     );
 }
 
-/// Retargets a request built for one namespace at another.
+/// Changes the namespace of a request that was built for a different
+/// namespace.
 trait WithKey {
     fn with_key(self, key: &str) -> Self;
 }

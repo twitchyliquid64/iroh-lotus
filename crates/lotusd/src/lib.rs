@@ -1,7 +1,7 @@
 //! The iroh-lotus daemon.
 //!
-//! Note that `core` here is this crate's own module, so the standard library
-//! core is reached as `::core` inside it.
+//! Note: `core` in this crate is a module of this crate. To use the standard
+//! library `core` crate inside this crate, write `::core`.
 
 use tokio::sync::oneshot;
 
@@ -47,8 +47,8 @@ impl<T, E> Responder<T, E> {
         (Self(send), recv)
     }
 
-    /// Transmits a result to the caller. The caller going away is not an error:
-    /// it dropped the receiver because it stopped caring about the answer.
+    /// Transmits a result to the caller. If the caller is gone, this is not an
+    /// error: the caller dropped the receiver because it no longer needs the answer.
     pub(crate) fn respond(self, res: Result<T, E>) {
         let _ = self.0.send(res);
     }

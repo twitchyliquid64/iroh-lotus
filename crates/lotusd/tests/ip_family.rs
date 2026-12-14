@@ -1,6 +1,6 @@
-//! An endpoint bound by `--bind`: the sockets it binds, the
-//! addresses it advertises, the names it resolves and the addresses it
-//! dials.
+//! Tests of an endpoint bound by `--bind`: the sockets that it binds, the
+//! addresses that it advertises, the names that it resolves and the addresses
+//! that it dials.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -14,7 +14,7 @@ use iroh::{
 use lotusd::ip_family::{self, IpFamily};
 use tokio::time::{Instant, sleep};
 
-/// How long to wait for the endpoint to discover its own addresses.
+/// The time to wait for the endpoint to discover its own addresses.
 const DISCOVERY: Duration = Duration::from_secs(5);
 
 const V4: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
@@ -32,8 +32,8 @@ async fn endpoint(bind: &[SocketAddr]) -> Endpoint {
     .unwrap()
 }
 
-/// The IP addresses `endpoint` advertises, once it has found any or
-/// [`DISCOVERY`] has passed.
+/// Returns the IP addresses that `endpoint` advertises, after it finds an
+/// address or after [`DISCOVERY`] passes.
 async fn advertised_ips(endpoint: &Endpoint) -> Vec<SocketAddr> {
     let deadline = Instant::now() + DISCOVERY;
     loop {

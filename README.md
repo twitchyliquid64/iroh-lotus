@@ -1,17 +1,17 @@
 # iroh-lotus
 
-A distributed ledger for slow-moving configuration and control data, built as a chain of signed
-messages gossiped among all online nodes via [iroh](https://iroh.computer).
+A distributed ledger for slow-moving configuration and control data. The ledger is a chain of
+signed messages. The nodes gossip the messages to all online nodes via [iroh](https://iroh.computer).
 
-Think of it as a slow, high-integrity etcd.
+It is similar to etcd, but slow and with high integrity.
 
 > [!WARNING]
-> Early development. The wire format is not stable and no compatibility is promised between
-> versions.
+> This project is in early development. The wire format is not stable. Compatibility between
+> versions is not guaranteed.
 
 ## Getting started
 
-**1. Install the binaries.** Grab `lotusd`, `lotusctl` and `lotusweb` from the
+**1. Install the binaries.** Get `lotusd`, `lotusctl` and `lotusweb` from the
 [latest release](https://github.com/twitchyliquid64/iroh-lotus/releases/latest) and put them on your
 `PATH`:
 
@@ -28,7 +28,8 @@ lotusd init
 lotusd run
 ```
 
-With the daemon up, `lotusctl` talks to it over the control socket (See docs for `--state-dir`):
+When the daemon runs, `lotusctl` communicates with it over the control socket (see the docs for
+`--state-dir`):
 
 ```sh
 lotusctl status
@@ -36,21 +37,21 @@ lotusctl set cfg '{"port": 443}'
 lotusctl get cfg port
 ```
 
-The same data can be browsed and edited from a browser: `lotusweb` serves a page over the
-control socket, on `127.0.0.1:8080` unless `--listen` says otherwise.
+You can also browse and edit the same data in a browser. `lotusweb` serves a page over the
+control socket, on `127.0.0.1:8080` unless `--listen` gives a different address.
 
 ```sh
 lotusweb
 ```
 
-**3. Add more nodes.** On a node already in the cluster, mint a one-time invite:
+**3. Add more nodes.** On a node that is already in the cluster, make a one-time invite:
 
 ```sh
 lotusctl invite
 ```
 
-Copy-paste that command to the new machine - it is a credential, so keep it secret - and run
-it to initialize the node from the other. You can then start the daemon as usual:
+Copy that command to the new machine and run it. The invite is a credential, so keep it secret.
+The command initializes the new node from the existing node. Then start the daemon as usual:
 
 ```sh
 lotusd bootstrap lotus1...
@@ -61,33 +62,38 @@ Repeat for each additional node.
 
 ## Systemd service
 
-[docs/systemd.md](docs/systemd.md) covers running it as a system service on Debian — the
-`lotus` user, the one-shot join before the daemon will start, which accounts reach the
-control socket, an optional unit that serves `lotusweb` on loopback beside it, and one
-for `filerd`, which serves directories on the host to `lotusfs` clients over iroh
-(`lotusfsweb` is the same client as a page in a browser, with a unit of its own).
-`lotusctl` and `lotusweb` find a daemon in `/var/lib/lotus` on their own when the account
-runs none of its own.
+[docs/systemd.md](docs/systemd.md) tells how to run lotusd as a system service on Debian. It
+covers:
+
+ * the `lotus` user.
+ * the one-shot join that must occur before the daemon can start.
+ * the accounts that can reach the control socket.
+ * an optional unit that serves `lotusweb` on loopback, next to the daemon.
+ * a unit for `filerd`, which serves directories on the host to `lotusfs` clients over iroh.
+   `lotusfsweb` is the same client as a page in a browser, and it has its own unit.
+
+When an account runs no daemon of its own, `lotusctl` and `lotusweb` automatically find a
+daemon in `/var/lib/lotus`.
 
 ## Containers
 
 Multi-arch images (`linux/amd64`, `linux/arm64`) are published to
-`ghcr.io/twitchyliquid64/iroh-lotus`. A release is tagged with its version and `latest`;
-every push to `main` is published too, as `main` and as an immutable `sha-<commit>`, so
-what is on main can be run without waiting for a tag. `latest` only ever moves to a
-release. The binaries are static, so the image is `distroless/static`: no shell, no
-package manager.
-All three are on `PATH`, and `LOTUS_STATE_DIR` points at `/var/lib/lotus`, so `lotusctl`
-finds the daemon's control socket without being told where it is.
+`ghcr.io/twitchyliquid64/iroh-lotus`. Each release is tagged with its version and `latest`.
+Every push to `main` is also published, as `main` and as an immutable `sha-<commit>`. Thus you
+can run the code on main without waiting for a tag. `latest` moves only to a release. The
+binaries are static, so the image is `distroless/static`: it has no shell and no package
+manager.
+All three binaries are on `PATH`, and `LOTUS_STATE_DIR` is set to `/var/lib/lotus`. Thus
+`lotusctl` finds the control socket of the daemon without a setting for its location.
 
 ```sh
 docker run --rm -v lotus:/var/lib/lotus ghcr.io/twitchyliquid64/iroh-lotus:latest
 docker run --rm -v lotus:/var/lib/lotus ghcr.io/twitchyliquid64/iroh-lotus:latest lotusctl status
 ```
 
-[docs/kubernetes.md](docs/kubernetes.md) covers running it on a cluster — joining once
-from an invite, what the node's identity means for volumes and replicas, and serving
-`lotusweb` alongside the daemon.
+[docs/kubernetes.md](docs/kubernetes.md) tells how to run lotusd on a cluster: how to join one
+time from an invite, what the node identity means for volumes and replicas, and how to serve
+`lotusweb` next to the daemon.
 
 ## Reading and writing values
 
@@ -109,8 +115,8 @@ head   dea1db8d…
 value  443
 ```
 
-When writing data, its important to scope the write as tightly as possible: update fields instead of whole
-namespaces, use `append` or `increment` prolifically etc.
+When you write data, make the scope of the write as narrow as possible. Update fields instead of whole
+namespaces, and use `append` or `increment` as much as possible.
 
 ```sh
 lotusctl set web port 8443               # replace one key
@@ -118,7 +124,7 @@ lotusctl append web hosts '"b.example"'  # append to an array
 lotusctl increment web replicas 2        # add to an integer; a negative delta subtracts
 ```
 
-Removing takes two forms: one value named outright, or whichever entries meet a condition.
+There are two ways to remove data: remove one named value, or remove all entries that match a condition.
 
 ```sh
 lotusctl unset web port                           # remove the key `port` and its value
@@ -126,14 +132,14 @@ lotusctl unset web                                # delete the whole `web` names
 lotusctl delete web hosts --where '="b.example"'  # delete every entry that matches
 ```
 
-A public key is a value of its own, written as it is printed — `ed25519:` and 64 hex digits — with the weight its
-signatures carry:
+A public key is a separate type of value. Write it in the format that is printed: `ed25519:` and 64 hex digits.
+Also give the weight of its signatures:
 
 ```sh
 lotusctl set-key web signer ed25519:3b6a27bc… --weight 1 --meta operator=alice
 ```
 
-To follow changes as they land, until interrupted:
+To show changes as they occur, until you interrupt the command:
 
 ```sh
 lotusctl watch web
@@ -144,11 +150,11 @@ changed  e3e6d2c3… -> 5e0475c7…
   web  port
 ```
 
-Every command takes `--format json` for ease when scripting.
+Every command accepts `--format json`, for use in scripts.
 
 ## Programming against lotusd
 
-`lotus-sdk` gives you a nifty API to talk to lotusd to read/write/watch values.
+`lotus-sdk` is an API to read, write and watch values in lotusd.
 
 ```rust
 use lotus_sdk::{Client, NamespaceKey, Value, WatchEvent, WatchSelector};
@@ -168,8 +174,8 @@ while let Some(WatchEvent::Changed(changed)) = watch.next().await? {
 
 ## Lotus filers
 
-As a demonstration of an application that relies on lotus, we have `lotusfs`; a file server
-and network client configured using lotus. See:
+`lotusfs` is a demonstration of an application that uses lotus. It is a file server and
+network client, and lotus contains its configuration. See:
 
  * The server: `filerd`
  * The client: `lotusfs`
@@ -185,7 +191,7 @@ cargo fmt && cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Contributors — including agents — should read [AGENTS.md](AGENTS.md) for conventions and coding
+Contributors, including agents, should read [AGENTS.md](AGENTS.md) for conventions and coding
 standards.
 
 ## License

@@ -1,4 +1,5 @@
-//! Where on a volume a request points, and how that is spelled in a URL.
+//! The location on a volume that a request points to, and the URL form of
+//! that location.
 
 use core::fmt;
 
@@ -11,13 +12,14 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
 use crate::Error;
 
-/// Where the URL of every page about a place begins.
+/// The start of the URL of each page about a place.
 const PAGE_PREFIX: &str = "/v";
 
-/// Where the URL of every file's contents begins.
+/// The start of the URL of the contents of each file.
 pub const RAW_PREFIX: &str = "/raw";
 
-/// What is escaped in a URL segment: what cannot sit in a path unencoded.
+/// The characters to escape in a URL segment: the characters that a path
+/// cannot contain without encoding.
 pub const SEGMENT: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -39,8 +41,8 @@ pub const SEGMENT: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-/// A volume, and the names leading down from its root: none for the root
-/// itself.
+/// A volume, and the names on the path down from its root. The root itself
+/// has no names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     volume: VolumeName,
@@ -48,7 +50,7 @@ pub struct Place {
 }
 
 impl Place {
-    /// The node `names` lead to on `volume`.
+    /// The node at the end of `names` on `volume`.
     pub fn new(volume: VolumeName, names: Vec<Name>) -> Self {
         Self { volume, names }
     }
@@ -62,22 +64,23 @@ impl Place {
         &self.volume
     }
 
-    /// The names leading here from the volume's root.
+    /// The names on the path from the root of the volume to this place.
     pub fn names(&self) -> &[Name] {
         &self.names
     }
 
-    /// Whether this is the volume's root rather than something in it.
+    /// Whether this is the root of the volume, and not a node in it.
     pub fn is_root(&self) -> bool {
         self.names.is_empty()
     }
 
-    /// The URL the page about this place is at.
+    /// The URL of the page about this place.
     pub fn url(&self) -> String {
         self.under(PAGE_PREFIX)
     }
 
-    /// The URL the contents of the file here are fetched from.
+    /// The URL from which the browser gets the contents of the file at this
+    /// place.
     pub fn raw_url(&self) -> String {
         self.under(RAW_PREFIX)
     }
@@ -90,28 +93,28 @@ impl Place {
             })
     }
 
-    /// One level down, at `name`.
+    /// The place one level down, at `name`.
     pub fn child(&self, name: Name) -> Self {
         let names = self.names.iter().cloned().chain([name]).collect();
         Self::new(self.volume.clone(), names)
     }
 
-    /// The directory this is in, and the name it has there; `None` at the
-    /// volume's root.
+    /// The directory that contains this place, and the name of this place
+    /// in it. `None` at the root of the volume.
     pub fn split(&self) -> Option<(Self, &Name)> {
         self.names
             .split_last()
             .map(|(name, leading)| (Self::new(self.volume.clone(), leading.to_vec()), name))
     }
 
-    /// The way here: the volume's root, then one place per name, ending on
-    /// this one.
+    /// The path to this place: the root of the volume, then one place for
+    /// each name. The last place is this one.
     pub fn crumbs(&self) -> impl Iterator<Item = Place> + '_ {
         (0..=self.names.len()).map(|len| Self::new(self.volume.clone(), self.names[..len].to_vec()))
     }
 
-    /// The last step here, as a crumb reads: the final name, or the volume
-    /// at its root.
+    /// The label of this place as a crumb: the last name, or the volume name
+    /// at the root.
     pub fn name(&self) -> &str {
         self.names
             .last()
@@ -120,7 +123,7 @@ impl Place {
 }
 
 impl fmt::Display for Place {
-    /// The volume, then the path as `lotusfs` takes one.
+    /// The volume, then the path in the format that `lotusfs` accepts.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:/", self.volume)?;
         self.names.iter().enumerate().try_for_each(|(i, name)| {
@@ -133,8 +136,8 @@ impl fmt::Display for Place {
 impl<S: Send + Sync> FromRequestParts<S> for Place {
     type Rejection = Error;
 
-    /// Read from the `{volume}` and optional `{*path}` route captures.
-    /// Empty segments are skipped, as `lotusfs` skips them.
+    /// Reads the place from the `{volume}` capture and the optional `{*path}`
+    /// capture of the route. Skips empty segments, as `lotusfs` does.
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let Path(captures) = Path::<Vec<(String, String)>>::from_request_parts(parts, state)
             .await

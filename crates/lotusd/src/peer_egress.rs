@@ -1,26 +1,30 @@
-//! The peer-egress actor: keeps a connection open to every other node the
-//! ledger lists, and follows the list as it changes.
+//! The peer-egress actor. It keeps a connection open to each other node
+//! that the ledger lists, and updates the connections when the list changes.
 //!
-//! Outbound only — the counterpart of [`peer_ingress`](crate::peer_ingress).
-//! It does not yet pull over the connections it keeps; it keeps them.
+//! This actor handles outbound connections only. It is the counterpart of
+//! [`peer_ingress`](crate::peer_ingress).
 //!
-//! Level-triggered rather than edge-triggered. A subscription on the
-//! `cluster-nodes` namespace says *that* the set moved, not what each
-//! entry was before and after, and a subscriber that fell behind is woken
-//! once for several movements merged. So every wake re-reads the whole
-//! namespace and reconciles the set it describes against the connection
-//! table: entries not yet in the table are dialled, entries no longer in
-//! it are closed, and an entry whose address changed is told about it.
-//! Reorgs, merged wakes, and bursts of edits all collapse to the same step.
+//! The actor is level-triggered, not edge-triggered. A subscription on the
+//! `cluster-nodes` namespace tells *that* the set changed. It does not tell
+//! the value of each entry before and after. A subscriber that is late is
+//! woken one time for many merged movements. Thus each wake reads the full
+//! namespace again and compares the set with the connection table:
+//!  - The actor dials entries that are not in the table.
+//!  - The actor closes connections for entries that are no longer in the set.
+//!  - The actor sends the new address to an entry whose address changed.
 //!
-//! One task per peer, owning that peer's connection and redialling it with
-//! backoff. Over each connection it announces this node's head as it
-//! moves — a second subscription, fanned out to the peer tasks — and
-//! serves whatever pull the peer opens in answer. The actor never awaits
-//! the mainloop — not its loop, and not the subscribing it does before
-//! that loop: on shutdown, and for a status query, the mainloop awaits
-//! *this*, so a read of the ledger runs on a task of its own and posts
-//! its result back here.
+//! Reorgs, merged wakes and many fast edits all use this same step.
+//!
+//! There is one task for each peer. The task owns the connection to that
+//! peer and dials it again with backoff. Over each connection, the task
+//! announces the head of this node when the head moves. A second
+//! subscription gives the head to all peer tasks. The task also serves
+//! the pulls that the peer opens in reply.
+//!
+//! The actor never awaits the mainloop, in its loop or in the subscriptions
+//! before the loop, because the mainloop awaits *this actor* on shutdown
+//! and for a status query. Thus a read of the ledger runs on its own task
+//! and sends its result back to the actor.
 
 use std::{collections::BTreeMap, fmt, net::SocketAddr, ops::ControlFlow, time::Duration};
 
@@ -44,15 +48,16 @@ use crate::{
     peer_ingress::CloseReason, peer_link::Link, server::WeakServerHandle,
 };
 
-/// The first wait after a dial fails; each failure after doubles it.
+/// The first wait after a dial fails. Each subsequent failure doubles it.
 pub const BACKOFF_BASE: Duration = Duration::from_secs(1);
 
-/// The longest wait between dials of a peer that has been unreachable for
-/// less than the first of [`BACKOFF_SLOW`]'s thresholds.
+/// The maximum wait between dials of a peer that has been unreachable for
+/// less than the first threshold in [`BACKOFF_SLOW`].
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-/// The wait between dials of a peer unreachable for long, by how long:
-/// past each threshold, its wait. Ascending in both.
+/// The wait between dials of a peer that has been unreachable for a long
+/// time. Each pair is a threshold and the wait after that threshold. Both
+/// values increase through the list.
 pub const BACKOFF_SLOW: [(Duration, Duration); 3] = [
     (Duration::from_secs(30 * 60), Duration::from_secs(5 * 60)),
     (Duration::from_secs(60 * 60), Duration::from_secs(10 * 60)),
@@ -62,24 +67,24 @@ pub const BACKOFF_SLOW: [(Duration, Duration); 3] = [
     ),
 ];
 
-/// How long peer tasks get to close their connections on shutdown before
-/// they are aborted.
+/// The time that peer tasks have to close their connections on shutdown.
+/// After this time, they are aborted.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Where a peer's connection stands.
+/// The status of the connection to a peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerState {
-    /// A dial is in progress; `attempt` counts the failures before it.
+    /// A dial is in progress. `attempt` is the number of failures before it.
     Dialing { attempt: u32 },
-    /// The connection is up. `software` is the version the peer's
-    /// `Hello` named: `None` until a session hears it, or when the peer
-    /// does not say. `route` is the path iroh has selected for it: `None`
-    /// while none is.
+    /// The connection is up. `software` is the version in the `Hello` of
+    /// the peer. It is `None` until a session receives it, or if the peer
+    /// does not send it. `route` is the path that iroh selected. It is
+    /// `None` if iroh has not selected a path.
     Connected {
         software: Option<String>,
         route: Option<Route>,
     },
-    /// The last dial failed; waiting before the next one.
+    /// The last dial failed. The task waits before the next dial.
     Backoff { attempt: u32 },
 }
 
@@ -103,21 +108,22 @@ impl fmt::Display for PeerState {
     }
 }
 
-/// The path a connection's traffic takes to its peer.
+/// The path that the traffic of a connection uses to get to its peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// Straight to the peer's address, holepunched or not.
+    /// Directly to the address of the peer, with or without holepunching.
     Direct(SocketAddr),
     /// Through a relay server.
     Relay(RelayUrl),
-    /// Over a custom transport — one lotusd itself never binds, but an
-    /// endpoint handed to it (as in tests) may. The address as iroh
-    /// renders it: its type is not public outside an unstable feature.
+    /// Over a custom transport. lotusd never binds one, but an endpoint
+    /// that a caller gives to lotusd (for example, in tests) can. The value
+    /// is the address as iroh formats it: its type is public only with an
+    /// unstable feature.
     Custom(String),
 }
 
 impl Route {
-    /// The route of the path `paths` has selected, if any.
+    /// The route of the selected path in `paths`, if there is one.
     fn selected(paths: &PathList<'_>) -> Option<Self> {
         paths
             .iter()
@@ -126,8 +132,8 @@ impl Route {
                 TransportAddr::Ip(addr) => Some(Route::Direct(*addr)),
                 TransportAddr::Relay(url) => Some(Route::Relay(url.clone())),
                 TransportAddr::Custom(addr) => Some(Route::Custom(addr.to_string())),
-                // `TransportAddr` is non-exhaustive; a kind this build
-                // cannot name is no route it can describe.
+                // `TransportAddr` is non-exhaustive. This build cannot
+                // describe a route of an unknown kind.
                 _ => None,
             })
     }
@@ -143,12 +149,12 @@ impl fmt::Display for Route {
     }
 }
 
-/// One peer as the egress sees it.
+/// One peer, as known to the egress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerStatus {
-    /// The node's id in the cluster — its key in `cluster-nodes`.
+    /// The id of the node in the cluster. This is its key in `cluster-nodes`.
     pub node: KeyId,
-    /// Where the ledger says to reach it.
+    /// The address of the node in the ledger.
     pub addr: EndpointAddr,
     pub state: PeerState,
 }
@@ -157,7 +163,7 @@ pub struct PeerStatus {
 enum EgressMsg {
     Shutdown(Responder<(), ()>),
     Peers(Responder<Vec<PeerStatus>, ()>),
-    /// The refresh task's read of the ledger came back.
+    /// The result of the ledger read by the refresh task.
     Desired(Result<BTreeMap<KeyId, EndpointAddr>, RequestError>),
 }
 
@@ -166,21 +172,21 @@ enum EgressMsg {
 pub(crate) struct PeerEgress {
     endpoint: Endpoint,
     server: WeakServerHandle,
-    /// This node's own id, so its own entry is never dialled.
+    /// The id of this node. The actor never dials the entry of this node.
     node: KeyId,
 }
 
-/// A peer in the table: the task keeping its connection, and the channels
-/// the actor reaches it through.
+/// A peer in the table: the task that keeps its connection, and the
+/// channels that the actor uses to communicate with the task.
 #[derive(Debug)]
 struct Peer {
-    /// The address to dial. The task reads it fresh at every dial.
+    /// The address to dial. The task reads the current value at each dial.
     addr: watch::Sender<EndpointAddr>,
     state: watch::Receiver<PeerState>,
     cancel: CancellationToken,
-    /// Which task in the set is this peer's. A peer replaced under the same
-    /// node id gets a new task, and the old one's exit must not be read as
-    /// the new one's.
+    /// The task in the set for this peer. If a peer is replaced under the
+    /// same node id, it gets a new task. The exit of the old task must not
+    /// be taken as the exit of the new task.
     task: Id,
 }
 
@@ -193,15 +199,15 @@ impl PeerEgress {
         }
     }
 
-    /// Starts the actor on its own task, returning the handle the server
-    /// drives it by.
+    /// Starts the actor on its own task. Returns the handle that the server
+    /// uses to control it.
     ///
-    /// Registers the subscriptions here, off the core the caller still
-    /// holds, rather than asking the mainloop for them once running: an
-    /// actor that awaits the mainloop before it serves its own channel
-    /// deadlocks against a mainloop that reaches for it first. It also
-    /// puts the subscriptions in place before the mainloop takes its
-    /// first message, so nothing can move underneath them.
+    /// The subscriptions are registered here, on the core that the caller
+    /// still holds. The actor does not ask the mainloop for them after the
+    /// start: if the actor awaits the mainloop before it serves its own
+    /// channel, and the mainloop calls the actor first, they deadlock. Also,
+    /// the subscriptions are in place before the mainloop receives its
+    /// first message, so no change can be missed.
     pub(crate) fn spawn(self, core: &Core) -> PeerEgressHandle {
         let key = NamespaceKey::try_new(CLUSTER_NODES_KEY).expect("the reserved key is static");
         let nodes = core.subscribe(ChangeFilter::namespace(key));
@@ -218,8 +224,9 @@ impl PeerEgress {
         mut nodes: SubscriptionHandle,
         mut heads: SubscriptionHandle,
     ) {
-        // Seeded from where the subscription opened: every later movement
-        // arrives as a notification, so nothing is announced stale.
+        // The initial value is the head when the subscription opened. Each
+        // later movement arrives as a notification, so no stale head is
+        // announced.
         let (head, _) = watch::channel(heads.opened_at());
 
         let mut peer_table: BTreeMap<KeyId, Peer> = BTreeMap::new();
@@ -230,8 +237,8 @@ impl PeerEgress {
 
         loop {
             tokio::select! {
-                // Commands win over wakes, so a shutdown is not held off by
-                // a namespace that keeps changing.
+                // Commands have priority over wakes, so a namespace that
+                // changes continuously does not delay a shutdown.
                 biased;
 
                 msg = cmd.recv() => match msg {
@@ -249,17 +256,17 @@ impl PeerEgress {
                         return Self::stop(peer_conn_tasks, cancel).await;
                     }
                     Some(EgressMsg::Desired(Err(RequestError::Chain(e)))) => {
-                        // Keep what we have: the last set read is the best
-                        // guess until the ledger can be read again.
+                        // Keep the current table: the last set that was read
+                        // is the best estimate until the ledger can be read.
                         tracing::warn!(error = %e, "reading cluster nodes");
                         refresh.landed(&self.server, &tx);
                     }
-                    // The server dropped us: it is on its way out.
+                    // The server dropped this actor: the server is stopping.
                     None => return Self::stop(peer_conn_tasks, cancel).await,
                 },
                 changed = nodes.next() => match changed {
                     Some(_) => refresh.request(&self.server, &tx),
-                    // The core is gone; nothing will move the set again.
+                    // The core is gone. The set cannot change again.
                     None => return Self::stop(peer_conn_tasks, cancel).await,
                 },
                 moved = heads.next() => match moved {
@@ -268,8 +275,9 @@ impl PeerEgress {
                     }
                     None => return Self::stop(peer_conn_tasks, cancel).await,
                 },
-                // Reap finished peer tasks. One ends only when told to, so
-                // a table entry still pointing at it was replaced, not lost.
+                // Remove finished peer tasks. A peer task ends only when the actor
+                // stops it. If the table entry names a different task, the peer was
+                // replaced, and the entry belongs to the new task: keep it.
                 Some(res) = peer_conn_tasks.join_next_with_id() => match res {
                     Ok((id, node)) => {
                         if peer_table.get(&node).is_some_and(|peer| peer.task == id) {
@@ -285,13 +293,13 @@ impl PeerEgress {
         }
     }
 
-    /// Brings the table in line with `desired`.
+    /// Makes the table agree with `desired`.
     ///
-    /// A peer whose endpoint id changed is a different machine under the
-    /// same node id: the old task is cancelled and a fresh one spawned. A
-    /// peer whose transport addresses changed is the same machine moved,
-    /// and keeps its connection; the new addresses are used at its next
-    /// dial.
+    /// If the endpoint id of a peer changed, the peer is a different machine
+    /// under the same node id. The old task is cancelled and a new task is
+    /// spawned. If the transport addresses of a peer changed, the peer is
+    /// the same machine at a new location. It keeps its connection, and the
+    /// next dial uses the new addresses.
     fn reconcile(
         &self,
         desired: BTreeMap<KeyId, EndpointAddr>,
@@ -347,7 +355,7 @@ impl PeerEgress {
         }
     }
 
-    /// Starts the task that keeps `node` connected.
+    /// Starts the task that keeps the connection to `node`.
     fn spawn_peer(
         &self,
         node: KeyId,
@@ -393,7 +401,7 @@ impl PeerEgress {
             .collect()
     }
 
-    /// Ends every peer task, aborting what lingers.
+    /// Ends all peer tasks. Aborts the tasks that do not stop in time.
     async fn stop(mut tasks: JoinSet<KeyId>, cancel: CancellationToken) {
         cancel.cancel();
         let drained = timeout(SHUTDOWN_GRACE, async {
@@ -410,8 +418,9 @@ impl PeerEgress {
     }
 }
 
-/// Coalesces reads of the ledger: one in flight at a time, and wakes that
-/// arrive meanwhile fold into one more read once it lands.
+/// Merges reads of the ledger. Only one read is in progress at a time. All
+/// wakes that arrive during a read cause only one more read, after the
+/// current read completes.
 #[derive(Debug, Default)]
 struct Refresh {
     in_flight: bool,
@@ -419,8 +428,8 @@ struct Refresh {
 }
 
 impl Refresh {
-    /// Asks for a read, or notes that one is wanted once the current one
-    /// lands.
+    /// Starts a read. If a read is in progress, records that one more read
+    /// is necessary after it completes.
     fn request(&mut self, server: &WeakServerHandle, tx: &mpsc::Sender<EgressMsg>) {
         if self.in_flight {
             self.again = true;
@@ -434,13 +443,14 @@ impl Refresh {
                 Some(server) => server.peer_addresses().await,
                 None => Err(RequestError::ServerGone),
             };
-            // The actor going away is the only way this fails, and then
-            // nobody is waiting for the answer.
+            // This fails only if the actor is gone. Then no caller waits
+            // for the answer.
             let _ = tx.send(EgressMsg::Desired(desired)).await;
         });
     }
 
-    /// The read landed; issues the one that was waiting on it, if any.
+    /// Records that the read completed. Starts the next read, if one is
+    /// necessary.
     fn landed(&mut self, server: &WeakServerHandle, tx: &mpsc::Sender<EgressMsg>) {
         self.in_flight = false;
         if std::mem::take(&mut self.again) {
@@ -449,8 +459,8 @@ impl Refresh {
     }
 }
 
-/// Keeps one peer connected until cancelled: dials, holds the connection
-/// until it drops, and dials again with backoff.
+/// Keeps the connection to one peer until cancelled. It dials, holds the
+/// connection until it drops, and dials again with backoff.
 async fn maintain(
     endpoint: Endpoint,
     server: WeakServerHandle,
@@ -461,7 +471,8 @@ async fn maintain(
     cancel: CancellationToken,
 ) -> KeyId {
     let mut attempt: u32 = 0;
-    // Last seen reachable: when the task started, or a connection ended.
+    // The last time that the peer was reachable: when the task started, or
+    // when a connection ended.
     let mut last_up = Instant::now();
     loop {
         let target = addr.borrow_and_update().clone();
@@ -479,7 +490,7 @@ async fn maintain(
                     route: None,
                 });
                 tracing::info!("connected to peer");
-                // Server about to be garbage collected.
+                // The server is about to be dropped.
                 let Some(server) = server.upgrade() else {
                     return node;
                 };
@@ -496,13 +507,13 @@ async fn maintain(
             }
         }
 
-        // A lost connection waits like a failed dial: a peer that accepts
-        // and drops us is otherwise a hot loop.
+        // A lost connection waits as a failed dial does. Otherwise, a peer
+        // that accepts and then drops the connection causes a busy loop.
         attempt = attempt.saturating_add(1);
         state.send_replace(PeerState::Backoff { attempt });
         tokio::select! {
             () = sleep(backoff(attempt, last_up.elapsed())) => {}
-            // A new address is worth trying at once.
+            // Try a new address immediately.
             changed = addr.changed() => if changed.is_err() {
                 return node;
             },
@@ -511,14 +522,15 @@ async fn maintain(
     }
 }
 
-/// Holds `conn` until it closes or the peer is cancelled — the latter is
-/// a `Break`, and the connection is closed here to say why.
+/// Holds `conn` until it closes or the peer is cancelled. A cancel returns
+/// `Break`, and this function closes the connection with the reason.
 ///
-/// Announces this node's head as it moves, starting with where it stands
-/// now so a peer that was apart catches up at once, and serves the pulls
-/// the peer opens in answer. Pulls once on connect too: that catches this
-/// node up, and its `Hello`s are where `state` learns what the peer runs —
-/// a peer already at our head would otherwise never open a session.
+/// Announces the head of this node when it moves. The first announce is
+/// the current head, so a peer that was disconnected gets current
+/// immediately. Serves the pulls that the peer opens in reply. Also pulls
+/// one time on connect. This pull makes this node current, and from its
+/// `Hello`s, `state` gets the software version of the peer. Without it, a
+/// peer that is already at the head of this node never opens a session.
 async fn hold(
     conn: Connection,
     server: ServerHandle,
@@ -527,7 +539,7 @@ async fn hold(
     cancel: &CancellationToken,
 ) -> ControlFlow<()> {
     let mut link = Link::new(conn.clone(), server);
-    // Copied out first: the watch guard must not be held across the await.
+    // Copy the value first: do not hold the watch guard across the await.
     let current = *head.borrow_and_update();
     if let Err(e) = link.announce(current).await {
         tracing::debug!(error = %e, "announcing head on connect");
@@ -554,7 +566,7 @@ async fn hold(
                     }
                     ControlFlow::Continue(())
                 }
-                // The egress is gone; so are we.
+                // The egress is gone, so this task stops too.
                 Err(_) => ControlFlow::Break(CloseReason::ShuttingDown),
             },
             Some(session) = link.next_session() => {
@@ -569,7 +581,8 @@ async fn hold(
                 });
                 flow
             }
-            // Ends with the connection; `closed` below sees to that.
+            // This stream ends with the connection. The `closed` arm below
+            // handles that.
             Some(paths) = paths.next() => {
                 let selected = Route::selected(&paths);
                 state.send_if_modified(|state| match state {
@@ -591,7 +604,7 @@ async fn hold(
         if let ControlFlow::Break(reason) = flow {
             reason.close(&conn);
             return match reason {
-                // Closed over a session gone wrong: dial again.
+                // Closed because a session failed: dial again.
                 CloseReason::Breach | CloseReason::Local => ControlFlow::Continue(()),
                 _ => ControlFlow::Break(()),
             };
@@ -599,11 +612,12 @@ async fn hold(
     }
 }
 
-/// How long to wait before dial number `attempt + 1` of a peer last
+/// The wait before dial number `attempt + 1` of a peer that was last
 /// reachable `down_for` ago.
 ///
-/// Doubles from [`BACKOFF_BASE`] up to [`BACKOFF_MAX`]; once the peer has
-/// been down past a [`BACKOFF_SLOW`] threshold, that tier's wait instead.
+/// The wait doubles from [`BACKOFF_BASE`] up to [`BACKOFF_MAX`]. If the
+/// peer has been down for longer than a [`BACKOFF_SLOW`] threshold, the
+/// wait is the wait for that threshold.
 fn backoff(attempt: u32, down_for: Duration) -> Duration {
     BACKOFF_SLOW
         .iter()
@@ -611,7 +625,7 @@ fn backoff(attempt: u32, down_for: Duration) -> Duration {
         .find(|(threshold, _)| down_for >= *threshold)
         .map_or_else(
             || {
-                // Doubling past the cap only overflows, so stop doubling there.
+                // More doublings after the cap only cause overflow, so stop there.
                 let doublings = attempt.saturating_sub(1).min(16);
                 BACKOFF_BASE.saturating_mul(1 << doublings).min(BACKOFF_MAX)
             },
@@ -641,7 +655,7 @@ mod tests {
     }
 }
 
-/// The server's handle on its egress actor.
+/// The handle that the server uses for its egress actor.
 #[derive(Debug)]
 pub(crate) struct PeerEgressHandle {
     tx: mpsc::Sender<EgressMsg>,
@@ -649,9 +663,9 @@ pub(crate) struct PeerEgressHandle {
 }
 
 impl PeerEgressHandle {
-    /// Closes every peer connection and waits for the actor to exit. An
-    /// actor already gone is not an error: it stopped for a reason of its
-    /// own, and the outcome is the same.
+    /// Closes all peer connections and waits for the actor to exit. If the
+    /// actor is already gone, this is not an error: the actor stopped for
+    /// its own reason, and the outcome is the same.
     pub(crate) async fn shutdown(self) {
         let (send, recv) = Responder::channel();
         let _ = self.tx.send(EgressMsg::Shutdown(send)).await;
@@ -663,7 +677,7 @@ impl PeerEgressHandle {
         }
     }
 
-    /// Every peer in the table and where its connection stands.
+    /// All peers in the table, with the status of each connection.
     pub(crate) async fn peers(&self) -> Result<Vec<PeerStatus>, ()> {
         let (send, recv) = Responder::channel();
         let _ = self.tx.send(EgressMsg::Peers(send)).await;

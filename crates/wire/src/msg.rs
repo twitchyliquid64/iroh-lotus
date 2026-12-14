@@ -1,8 +1,8 @@
 //! Specific message types.
 //!
-//! [`Msg`] is re-exported at the crate root; the payload types it wraps
-//! are reached through this module, which keeps names as general as
-//! [`Value`] and [`Namespace`] qualified at the use site.
+//! The crate root re-exports [`Msg`]. The payload types in [`Msg`] are only
+//! in this module. Thus general names such as [`Value`] and [`Namespace`]
+//! are qualified where they are used.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +16,7 @@ use crate::{
     subkey::{Subkey, SubkeyPath},
 };
 
-/// The name a namespace is stored under in the ledger.
+/// The name of a namespace in the ledger.
 #[nutype(
     validate(not_empty),
     derive(
@@ -38,18 +38,18 @@ pub struct NamespaceKey(String);
 
 /// A specific message in the ledger.
 ///
-/// `dual_repr!` below defines the serde representations: integer wire
-/// tags, adjacently tagged full names in JSON.
+/// `dual_repr!` below defines the serde representations: integer tags on
+/// the wire, and adjacently tagged full names in JSON.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum Msg {
-    /// The first message, establishes the initial data of the ledger and
-    /// shared parameters.
+    /// The first message. It sets the initial data and the shared parameters
+    /// of the ledger.
     Init(InitMsg),
-    /// Sets the value of a namespace entirely.
+    /// Sets the whole value of a namespace.
     SetNamespace(SetNamespace),
     /// Sets or clears a single value nested inside a namespace.
     SetNamespaceKey(SetNamespaceKey),
-    /// Amends a single value nested inside a namespace in place.
+    /// Changes a single value nested inside a namespace, in place.
     AmendNamespaceKey(AmendNamespaceKey),
     /// Deletes an entire namespace.
     DeleteNamespace(DeleteNamespace),
@@ -81,7 +81,7 @@ impl Msg {
     ///
     /// # Panics
     ///
-    /// Will panic if the message is of variant `Init`.
+    /// Panics if the message is of variant `Init`.
     pub fn must_prev_digest(&self) -> &EnvelopeDigest {
         match self {
             Msg::Init(_) => panic!("must_prev_digest called on Msg::Init"),
@@ -100,7 +100,7 @@ pub struct InitMsg {
     pub state: FullCheckpoint,
 }
 
-/// A complete encoding of the data contained in the ledger.
+/// A complete encoding of the data in the ledger.
 #[derive(Debug, Default, Clone, Cbor, Hash, PartialEq, Eq)]
 pub struct FullCheckpoint {
     #[cbor(key = 1)]
@@ -120,57 +120,58 @@ pub struct SetNamespace {
 
 /// Sets or clears a single value nested inside a namespace.
 ///
-/// Lets a large namespace be amended without republishing the whole of it.
+/// This lets a writer change a large namespace without a new copy of all of it.
 #[derive(Debug, Clone, Cbor, Hash, PartialEq, Eq)]
 pub struct SetNamespaceKey {
     #[cbor(key = 1)]
     pub prev: EnvelopeDigest,
     #[cbor(key = 2)]
     pub key: NamespaceKey,
-    /// The path to walk from the namespace's value to the value being set.
+    /// The path from the value of the namespace to the value to set.
     #[cbor(key = 3)]
     pub path: SubkeyPath,
-    /// The value to write, or `None` to clear what the path addresses.
+    /// The value to write, or `None` to clear the value at the path.
     #[cbor(key = 4)]
     pub value: Option<Value>,
 }
 
-/// Amends a single value nested inside a namespace in place.
+/// Changes a single value nested inside a namespace, in place.
 ///
-/// Where [`SetNamespaceKey`] replaces what a path addresses, this describes
-/// a mutation of the existing value. This is more space-efficient than
-/// setting a whole large value when only a small tweak is needed.
+/// [`SetNamespaceKey`] replaces the value at a path. This message describes a
+/// change to the existing value. When the change is small, this uses less
+/// space than a set of a whole large value.
 #[derive(Debug, Clone, Cbor, Hash, PartialEq, Eq)]
 pub struct AmendNamespaceKey {
     #[cbor(key = 1)]
     pub prev: EnvelopeDigest,
     #[cbor(key = 2)]
     pub key: NamespaceKey,
-    /// The path to walk from the namespace's value to the value being
-    /// amended, or `None` to amend the namespace's value as a whole —
-    /// a namespace that is one array or one integer.
+    /// The path from the value of the namespace to the value to change. It
+    /// is `None` to change the whole value of the namespace, for a namespace
+    /// that is one array or one integer.
     #[cbor(key = 3)]
     pub path: Option<SubkeyPath>,
     #[cbor(key = 4)]
     pub op: AmendOp,
 }
 
-/// How an [`AmendNamespaceKey`] transforms the value its path addresses.
+/// How an [`AmendNamespaceKey`] changes the value at its path.
 ///
-/// `dual_repr!` below defines the serde representations: integer wire
-/// tags, adjacently tagged full names in JSON.
+/// `dual_repr!` below defines the serde representations: integer tags on
+/// the wire, and adjacently tagged full names in JSON.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum AmendOp {
-    /// Appends the entry to the array at the path. A path addressing
-    /// nothing creates a one-entry array — as a fresh key under an
-    /// existing map only.
+    /// Appends the entry to the array at the path. If there is no value at
+    /// the path, this creates an array with one entry. It does this only for
+    /// a new key in an existing map.
     AppendEntry(Value),
-    /// Adds a delta to the integer at the path, which must exist,
-    /// clamping the sum to the bounds that are set.
+    /// Adds a delta to the integer at the path, and clamps the sum to the
+    /// bounds that are set. The integer must exist.
     IncrementDecrement(IncrementDecrement),
-    /// Removes every entry of the map or array at the path — which must
-    /// exist — that the predicate matches. Later array indices shift
-    /// down. Idempotent: matching nothing removes nothing.
+    /// Removes each entry that the predicate matches from the map or array
+    /// at the path. The map or array must exist. The indices of later array
+    /// entries decrease. This is idempotent: if no entry matches, nothing is
+    /// removed.
     DeleteMatching(Predicate),
 }
 
@@ -182,11 +183,11 @@ dual_repr! {
     }
 }
 
-/// The conditions an entry must meet, every one of them, for
+/// The conditions that an entry must meet, all of them, for
 /// [`AmendOp::DeleteMatching`] to remove it.
 ///
-/// Never empty: with no condition every entry would match, and emptying
-/// a container is [`SetNamespaceKey`]'s job, said outright.
+/// Never empty. With no condition, all entries match. To empty a container,
+/// use [`SetNamespaceKey`], which states the change explicitly.
 #[nutype(
     validate(predicate = |matches| !matches.is_empty()),
     derive(Debug, Clone, PartialEq, Eq, Hash, AsRef, Serialize, Deserialize)
@@ -194,18 +195,19 @@ dual_repr! {
 pub struct Predicate(Vec<Match>);
 
 impl Predicate {
-    /// Whether `entry` meets every condition.
+    /// Whether `entry` meets all conditions.
     pub fn matches(&self, entry: &Value) -> bool {
         self.as_ref().iter().all(|m| m.matches(entry))
     }
 }
 
 /// One condition of a [`Predicate`]: the value at `path` inside an entry
-/// equals `value`. An entry the path does not reach — a leaf where a map
-/// is expected, a key it lacks, an index past its end — does not match.
+/// equals `value`. If the path does not reach a value in the entry, the
+/// entry does not match. For example: a leaf where the path expects a map,
+/// a missing key, or an index past the end.
 #[derive(Debug, Clone, Cbor, Hash, PartialEq, Eq)]
 pub struct Match {
-    /// Where to look inside the entry, or `None` for the entry itself.
+    /// The path inside the entry, or `None` for the entry itself.
     #[cbor(key = 1)]
     pub path: Option<SubkeyPath>,
     #[cbor(key = 2)]
@@ -218,7 +220,7 @@ impl Match {
         Self { path: None, value }
     }
 
-    /// Matches what `path` addresses inside the entry against `value`.
+    /// Matches the value at `path` inside the entry against `value`.
     pub fn at(path: SubkeyPath, value: Value) -> Self {
         Self {
             path: Some(path),
@@ -241,22 +243,22 @@ impl Match {
     }
 }
 
-/// Adds a delta — possibly negative — to an integer, then clamps the sum
-/// to whichever of `min` and `max` are set.
+/// Adds a delta to an integer, then clamps the sum to `min` and `max`, if
+/// they are set. The delta can be negative.
 #[derive(Debug, Clone, Cbor, Hash, PartialEq, Eq)]
 pub struct IncrementDecrement {
     #[cbor(key = 1)]
     pub delta: i64,
-    /// The floor the sum is clamped up to, when set.
+    /// The lower bound of the sum, if set.
     #[cbor(key = 2)]
     pub min: Option<i64>,
-    /// The ceiling the sum is clamped down to, when set.
+    /// The upper bound of the sum, if set.
     #[cbor(key = 3)]
     pub max: Option<i64>,
 }
 
 impl IncrementDecrement {
-    /// An unclamped increment of `delta`.
+    /// An increment of `delta` with no bounds.
     pub fn new(delta: i64) -> Self {
         Self {
             delta,
@@ -277,20 +279,20 @@ impl IncrementDecrement {
         self
     }
 
-    /// The integer `n` becomes: the delta added, then clamped to the
-    /// bounds that are set. `None` when the sum leaves `i64` with no
-    /// bound on that side to pull it back.
+    /// Returns the new value of `n`: the sum with the delta, clamped to the
+    /// bounds that are set. Returns `None` when the sum is outside `i64` and
+    /// there is no bound on that side.
     ///
-    /// Callers must have refused a `min` above `max`; on such bounds the
-    /// max wins, deterministically, rather than panicking.
+    /// Callers must refuse a `min` above `max`. With such bounds, `max` wins,
+    /// deterministically. The function does not panic.
     pub fn apply(&self, n: i64) -> Option<i64> {
         match n.checked_add(self.delta) {
             Some(sum) => {
                 let floored = self.min.map_or(sum, |min| sum.max(min));
                 Some(self.max.map_or(floored, |max| floored.min(max)))
             }
-            // The true sum is beyond i64 on the delta's side; only a
-            // bound on that side can represent the clamped result.
+            // The true sum is outside i64 on the side of the delta. Only a
+            // bound on that side can give the clamped result.
             None if self.delta > 0 => self.max,
             None => self.min,
         }
@@ -306,7 +308,7 @@ pub struct DeleteNamespace {
     pub key: NamespaceKey,
 }
 
-/// A complete representation of the data & configuration of a namespace.
+/// A complete representation of the data and configuration of a namespace.
 #[derive(Debug, Clone, Cbor, Hash, PartialEq, Eq)]
 pub struct Namespace {
     #[cbor(key = 1)]
@@ -315,9 +317,9 @@ pub struct Namespace {
 
 /// A data value.
 ///
-/// `dual_repr!` below defines the serde representations: integer wire
-/// tags (`{2: 7}`), adjacently tagged full names in JSON
-/// (`{"type": "int", "value": 7}`) — the latter pinned by `tests/json.rs`.
+/// `dual_repr!` below defines the serde representations: integer tags on the
+/// wire (`{2: 7}`), and adjacently tagged full names in JSON
+/// (`{"type": "int", "value": 7}`). `tests/json.rs` pins the JSON form.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum Value {
     String(String),
@@ -325,9 +327,9 @@ pub enum Value {
     Bool(bool),
     Array(Vec<Value>),
     Map(BTreeMap<String, Value>),
-    /// A key in the ledger's trusted key set. A leaf: subkey paths do not
-    /// reach inside one, so a key is replaced whole rather than amended
-    /// field by field.
+    /// A key in the trusted key set of the ledger. It is a leaf. Subkey
+    /// paths do not go inside a key, so a key is replaced as a whole. Its
+    /// fields cannot be changed one at a time.
     Key(Key),
 }
 
@@ -403,9 +405,9 @@ impl<K: Into<String>, V: Into<Value>> FromIterator<(K, V)> for Value {
     }
 }
 
-/// The field holding the transport addresses, as an array. Public so a
-/// writer can amend that array entry by entry rather than rewriting the
-/// whole address around it.
+/// The field that contains the transport addresses, as an array. It is
+/// public, so a writer can change the array one entry at a time and does not
+/// have to write the whole address again.
 pub const ADDRS: &str = "addrs";
 
 #[cfg(feature = "iroh")]
@@ -434,9 +436,9 @@ mod tests {
         NamespaceKey::try_new(k).unwrap()
     }
 
-    /// Each variant is a one-pair map keyed by the variant's integer tag —
-    /// the same shape integer-keyed struct fields use: `a1` (map, 1 pair),
-    /// the tag (`01`…), then the payload.
+    /// Each variant is a one-pair map, with the integer tag of the variant
+    /// as key. Struct fields with integer keys use the same shape: `a1` (map,
+    /// 1 pair), the tag (`01`…), then the payload.
     #[test]
     fn value_variants() {
         assert_wire(&Value::String("hi".into()), "a101626869");
@@ -449,10 +451,10 @@ mod tests {
         assert_wire(&Value::Array(vec![]), "a10480");
     }
 
-    /// `a1 06` wraps the key, which carries its own three-pair map:
-    /// the public key under `01`, the weight under `02`, metadata under
-    /// `03`. A key is a value like any other, so the trusted key set is
-    /// ordinary namespace data.
+    /// `a1 06` wraps the key. The key has its own three-pair map: the public
+    /// key at `01`, the weight at `02`, and the metadata at `03`. A key is a
+    /// value like all other values, so the trusted key set is ordinary
+    /// namespace data.
     #[test]
     fn value_holds_a_key() {
         assert_wire(
@@ -496,10 +498,10 @@ mod tests {
         );
     }
 
-    /// Map keys must be sorted the way RFC 8949 §4.2.1 requires — bytewise
-    /// over the *encoded* key, which is length-first for text strings. That
-    /// disagrees with `BTreeMap`'s plain lexicographic ordering: the map
-    /// iterates `"aa"` before `"z"`, the wire format must put `"z"` first.
+    /// Map keys must be sorted as RFC 8949 §4.2.1 requires: bytewise over
+    /// the *encoded* key. For text strings, this sorts by length first. This
+    /// is different from the plain lexicographic order of `BTreeMap`. The map
+    /// gives `"aa"` before `"z"`, but the wire format must put `"z"` first.
     #[test]
     fn checkpoint_sorts_keys_canonically() {
         assert_wire(
@@ -510,7 +512,7 @@ mod tests {
         );
     }
 
-    /// Insertion order must not reach the wire.
+    /// Insertion order must not change the wire bytes.
     #[test]
     fn checkpoint_encoding_depends_only_on_content() {
         let forwards = FullCheckpoint {
@@ -536,7 +538,7 @@ mod tests {
         assert_wire(&msg, "a101a101a101a0");
     }
 
-    /// `Value::Map` sorts its keys the same canonical way a checkpoint does.
+    /// `Value::Map` sorts its keys in the same canonical order as a checkpoint.
     #[test]
     fn value_maps_nest() {
         assert_wire(&Value::Map(BTreeMap::new()), "a105a0");
@@ -553,8 +555,8 @@ mod tests {
         );
     }
 
-    /// `a3` (map, 3 pairs): the digest as a byte string under `01`, the
-    /// namespace name under `02`, the namespace itself under `03`.
+    /// `a3` (map, 3 pairs): the digest as a byte string at `01`, the
+    /// namespace name at `02`, and the namespace at `03`.
     #[test]
     fn set_namespace_carries_prev_digest() {
         let msg = Msg::SetNamespace(SetNamespace {
@@ -568,8 +570,8 @@ mod tests {
         );
     }
 
-    /// Only `SetNamespace` chains; `Init` starts the ledger and has nothing
-    /// to point back at.
+    /// Only `SetNamespace` has a previous envelope. `Init` starts the ledger
+    /// and has no previous envelope.
     #[test]
     fn prev_digest_is_absent_only_for_init() {
         let init = Msg::Init(InitMsg {
@@ -600,8 +602,8 @@ mod tests {
         SubkeyPath::try_new(segments.into_iter().collect()).unwrap()
     }
 
-    /// `a4` (map, 4 pairs): prev, namespace key, path, then the value —
-    /// `f6` (null) when the message clears rather than sets.
+    /// `a4` (map, 4 pairs): prev, namespace key, path, then the value. The
+    /// value is `f6` (null) when the message clears and does not set.
     #[test]
     fn set_namespace_key_carries_a_path_and_optional_value() {
         let set = |value| {
@@ -626,9 +628,9 @@ mod tests {
         );
     }
 
-    /// Same one-pair integer-tag shape as `Value`. An increment's payload
-    /// is an `a3` (map, 3 pairs) of delta, min, max — the unset bounds
-    /// encode as `f6` (null), not omitted.
+    /// The same one-pair integer-tag shape as `Value`. The payload of an
+    /// increment is an `a3` (map, 3 pairs) of delta, min and max. The unset
+    /// bounds encode as `f6` (null). They are not omitted.
     #[test]
     fn amend_op_variants() {
         assert_wire(&AmendOp::AppendEntry(Value::Int(7)), "a101a10207");
@@ -657,8 +659,8 @@ mod tests {
             &AmendOp::IncrementDecrement(IncrementDecrement::new(-2).with_min(-3)),
             "a102a30121022203f6",
         );
-        // A predicate is an array of conditions, each an `a2` of path
-        // (`f6` for the entry itself) and value.
+        // A predicate is an array of conditions. Each condition is an `a2`
+        // of path (`f6` for the entry itself) and value.
         assert_wire(
             &AmendOp::DeleteMatching(predicate([Match::entry(Value::Int(7))])),
             "a10381a201f602a10207",
@@ -681,8 +683,9 @@ mod tests {
         assert!(Predicate::try_new(vec![]).is_err());
     }
 
-    /// A condition looks at the entry itself, or at a path inside it; an
-    /// entry the path does not reach never matches, whatever the value.
+    /// A condition checks the entry itself, or a path inside it. If the path
+    /// does not reach a value in the entry, the entry never matches, for all
+    /// values.
     #[test]
     fn match_compares_what_its_path_reaches() {
         let entry = Value::Map(BTreeMap::from([
@@ -716,7 +719,7 @@ mod tests {
                 .matches(&entry)
         );
 
-        // Every condition must hold.
+        // All conditions must be true.
         assert!(
             predicate([
                 Match::at(id(), val("x")),
@@ -735,21 +738,21 @@ mod tests {
 
     #[test]
     fn increment_decrement_adds_then_clamps() {
-        // Unclamped: plain addition, overflow on either side is None.
+        // No bounds: plain addition. Overflow on either side gives None.
         assert_eq!(IncrementDecrement::new(3).apply(5), Some(8));
         assert_eq!(IncrementDecrement::new(-10).apply(5), Some(-5));
         assert_eq!(IncrementDecrement::new(i64::MAX).apply(5), None);
         assert_eq!(IncrementDecrement::new(i64::MIN).apply(-5), None);
 
-        // Bounds only bind when the sum crosses them.
+        // Bounds have an effect only when the sum is past them.
         let clamped = IncrementDecrement::new(7).with_min(0).with_max(10);
         assert_eq!(clamped.apply(1), Some(8));
         assert_eq!(clamped.apply(9), Some(10));
         assert_eq!(IncrementDecrement::new(-9).with_min(0).apply(5), Some(0));
         assert_eq!(IncrementDecrement::new(-9).with_max(10).apply(5), Some(-4));
 
-        // A bound on the overflowing side catches the sum; a bound on
-        // the other side does not.
+        // A bound on the overflow side clamps the sum. A bound on the
+        // other side does not.
         assert_eq!(
             IncrementDecrement::new(i64::MAX).with_max(10).apply(5),
             Some(10)
@@ -765,7 +768,7 @@ mod tests {
         );
     }
 
-    /// `a4` (map, 4 pairs): prev, namespace key, path, then the amend op.
+    /// `a4` (map, 4 pairs): prev, namespace key, path, then the amend operation.
     #[test]
     fn amend_namespace_key_carries_a_path_and_op() {
         let amend = |path, op| {
@@ -795,15 +798,15 @@ mod tests {
                 "ab".repeat(32)
             ),
         );
-        // No path — the namespace's whole value — is `f6` (null).
+        // No path (the whole value of the namespace) is `f6` (null).
         assert_wire(
             &amend(None, AmendOp::AppendEntry(val("1"))),
             &format!("a104a4015820{}02616103f604a101a1016131", "ab".repeat(32)),
         );
     }
 
-    /// The newtype validates on the way in, so an empty key never reaches
-    /// state — a peer can't smuggle one past by hand-rolling the CBOR.
+    /// The newtype validates when it decodes, so an empty key never gets
+    /// into the state. A peer cannot insert one with CBOR written by hand.
     #[test]
     fn namespace_key_rejects_empty() {
         assert!(NamespaceKey::try_new("").is_err());

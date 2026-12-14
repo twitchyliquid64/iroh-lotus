@@ -1,4 +1,4 @@
-//! A link's streams over real endpoints, in every framing.
+//! Tests the streams of a link over real endpoints, in each framing.
 
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ async fn endpoint(network: &TestNetwork, seed: u8) -> Endpoint {
         .unwrap()
 }
 
-/// What keeps a connection standing: both endpoints and both ends' links.
+/// The objects that keep a connection open: both endpoints and the links at both ends.
 type Held = ([Endpoint; 2], [Link; 2]);
 
 /// A stream opened in `framing`, as each end holds it.
@@ -53,7 +53,7 @@ async fn stream(framing: Framing) -> (Outbound, Inbound, Held) {
     let link = Link::new(conn).unwrap();
     assert_eq!(link.framing(), framing);
     let (mut outbound, _) = link.open().await.unwrap();
-    // A stream reaches the far side only once something is sent on it.
+    // The other side gets a stream only after data is sent on it.
     outbound.write_all(b"opened ").await.unwrap();
     outbound.flush().await.unwrap();
     let (accepted, inbound) = timeout(GRACE, accepting).await.unwrap().unwrap();

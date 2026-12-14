@@ -1,9 +1,9 @@
-//! The ledger as the filer last read it, kept current by a watch.
+//! The ledger data from the last read by the filer. A watch keeps it current.
 //!
-//! One task follows the `filers` namespace on the local daemon and
-//! publishes what it says about this filer's volumes. Everything else
-//! reads that: the gate judges connections by it, and the publisher wakes
-//! on it.
+//! One task follows the `filers` namespace on the local daemon. It publishes
+//! the data about the volumes of this filer. All other parts read that data:
+//! the gate uses it to judge connections, and the publisher wakes when it
+//! changes.
 
 use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration};
 
@@ -14,16 +14,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ledger::{self, Entry};
 
-/// How long to wait before following the ledger again after losing it.
+/// The time to wait before the task follows the ledger again after a failure.
 const RETRY: Duration = Duration::from_secs(2);
 
-/// What the ledger says about this filer's volumes.
+/// The ledger data about the volumes of this filer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum View {
-    /// The ledger cannot be read right now. Nothing is known, so nothing
-    /// new is permitted.
+    /// The ledger cannot be read now. No data is known, so no new
+    /// permission is given.
     Unreadable,
-    /// The entries of the volumes the ledger lists, as of the last read.
+    /// The entries of the volumes that the ledger lists, from the last read.
     Read(Arc<BTreeMap<VolumeName, Entry>>),
 }
 
@@ -35,7 +35,7 @@ enum FollowError {
     Ended,
 }
 
-/// Follows the ledger until cancelled, publishing each reading on `view`.
+/// Follows the ledger until it is cancelled, and publishes each read on `view`.
 pub(crate) async fn run(
     client: Client,
     volumes: Arc<[VolumeName]>,
@@ -63,15 +63,15 @@ pub(crate) async fn run(
     }
 }
 
-/// Publishes a reading for every movement of the namespace, until the
-/// daemon stops answering.
+/// Publishes a read for each change of the namespace, until the daemon stops
+/// replying.
 async fn follow(
     client: &Client,
     volumes: &[VolumeName],
     view: &watch::Sender<View>,
 ) -> Result<Infallible, FollowError> {
-    // Opened before the first read, so a change between the two arrives
-    // as an event rather than going unseen.
+    // Open the watch before the first read. Thus a change between the two
+    // arrives as an event and is not missed.
     let mut watch = client
         .watch(WatchSelector::Namespace(ledger::namespace()))
         .await?;

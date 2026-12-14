@@ -1,5 +1,5 @@
-//! What `Core::create_in_state_dir` lays down must be what
-//! `Core::init_with_state_dir` picks up on the next start.
+//! `Core::init_with_state_dir` must read, on the next start, the same state
+//! that `Core::create_in_state_dir` wrote.
 
 use std::path::{Path, PathBuf};
 
@@ -19,23 +19,23 @@ async fn create(dir: &TempDir, if_initialized: IfInitialized) -> Result<Core, In
     Core::create_in_state_dir(dir.path().to_path_buf(), if_initialized).await
 }
 
-/// The one signing key `create_in_state_dir` leaves in `dir`.
+/// The one signing key that `create_in_state_dir` writes in `dir`.
 fn signing_key_file(dir: &Path) -> PathBuf {
     dir.join(lotusd::SIGNING_KEY_FILENAME)
 }
 
-/// The key held in `dir`'s signing key file.
+/// The key in the signing key file of `dir`.
 fn stored_signing_key(dir: &Path) -> SigningKey {
     let bytes = std::fs::read(signing_key_file(dir)).expect("init writes a signing key");
     SigningKey::from(<[u8; 32]>::try_from(bytes.as_slice()).unwrap())
 }
 
-/// The one iroh secret `create_in_state_dir` leaves in `dir`.
+/// The one iroh secret that `create_in_state_dir` writes in `dir`.
 fn iroh_secret_file(dir: &Path) -> PathBuf {
     dir.join(lotusd::IROH_SECRET_FILENAME)
 }
 
-/// The key held in `dir`'s iroh secret file.
+/// The key in the iroh secret file of `dir`.
 fn stored_iroh_secret(dir: &Path) -> SecretKey {
     let bytes = std::fs::read(iroh_secret_file(dir)).expect("init writes an iroh secret");
     SecretKey::from_bytes(&<[u8; 32]>::try_from(bytes.as_slice()).unwrap())
@@ -100,9 +100,9 @@ async fn the_keys_are_written_unreadable_to_anyone_else() {
     }
 }
 
-/// Genesis is verified against the key set genesis installs itself, so a
-/// weight above zero says both halves lined up: the signature checked out,
-/// and the key that made it is in the set the same envelope carries.
+/// Genesis is verified against the key set that genesis itself installs.
+/// Thus a weight above zero shows two things: the signature is valid, and
+/// the key that made it is in the key set of the same envelope.
 #[tokio::test]
 async fn genesis_is_signed_by_the_key_it_trusts() {
     let dir = TempDir::new().unwrap();
@@ -144,8 +144,8 @@ async fn reopening_loads_the_signing_key_on_disk() {
     );
 }
 
-/// A node has exactly one key of each kind: re-initializing replaces them
-/// rather than leaving the old ones beside them.
+/// A node has exactly one key of each kind. A new initialization replaces the
+/// keys, and does not keep the old keys next to the new keys.
 #[tokio::test]
 async fn reinitializing_replaces_the_one_key() {
     let dir = TempDir::new().unwrap();
@@ -168,8 +168,9 @@ async fn reinitializing_replaces_the_one_key() {
     );
 }
 
-/// The endpoint a node is dialled at outlives a restart: a node that drew
-/// a new iroh secret on every start would be a new peer each time.
+/// The endpoint at which peers dial a node stays the same after a restart. A
+/// node that made a new iroh secret at each start would be a new peer each
+/// time.
 #[tokio::test]
 async fn reopening_loads_the_iroh_secret_on_disk() {
     let dir = TempDir::new().unwrap();
@@ -188,7 +189,8 @@ async fn reopening_loads_the_iroh_secret_on_disk() {
     );
 }
 
-/// The two keys are drawn separately: one file must never be the other.
+/// The two keys are generated separately. One file must never contain the
+/// key of the other file.
 #[tokio::test]
 async fn the_iroh_secret_is_not_the_signing_key() {
     let dir = TempDir::new().unwrap();
@@ -226,10 +228,11 @@ async fn a_truncated_iroh_secret_is_refused() {
     ));
 }
 
-/// The stored verification status is a cache `Chain::init` wrote at creation
-/// time; this re-derives it from what actually persisted, so it fails if the
-/// trusted key set did not survive the round trip through storage even
-/// though the cached status still claims genesis verified.
+/// The stored verification status is a cache that `Chain::init` wrote at
+/// creation time. This test calculates the status again from the persisted
+/// data. Thus it fails if the trusted key set was lost in the round trip
+/// through storage, even if the cached status still shows that genesis
+/// verified.
 #[tokio::test]
 async fn genesis_reverifies_against_the_state_at_head() {
     let dir = TempDir::new().unwrap();
@@ -245,8 +248,8 @@ async fn genesis_reverifies_against_the_state_at_head() {
         .unwrap()
         .expect("the root is in the log");
 
-    // Genesis is its own parent for verification, so a ledger at head is the
-    // position its signatures are scored from.
+    // For verification, genesis is its own parent. Thus the signatures are
+    // scored from a ledger at the head.
     let ledger = Ledger::open(&storage, core.head()).unwrap();
     let trusted = ledger.trusted_keys(&storage).unwrap();
 
@@ -273,7 +276,7 @@ async fn genesis_reverifies_against_the_state_at_head() {
     );
 }
 
-/// A fresh cluster's chain is exactly its genesis.
+/// The chain of a new cluster contains only its genesis.
 #[tokio::test]
 async fn a_fresh_chain_holds_only_genesis() {
     let dir = TempDir::new().unwrap();
@@ -285,8 +288,8 @@ async fn a_fresh_chain_holds_only_genesis() {
     assert_eq!(chain[0].0, core.head());
 }
 
-/// Ordering is oldest-first, which a one-envelope chain cannot tell apart
-/// from newest-first.
+/// The order is oldest first. A chain with one envelope cannot show the
+/// difference from newest first.
 #[tokio::test]
 async fn the_chain_is_walked_back_to_the_root_and_returned_oldest_first() {
     let dir = TempDir::new().unwrap();
@@ -294,7 +297,8 @@ async fn the_chain_is_walked_back_to_the_root_and_returned_oldest_first() {
     let (root, signing_key) = (core.root(), *core.signing_key());
     drop(core);
 
-    // Appended behind lotusd's back: nothing but `init` writes envelopes yet.
+    // Appended directly to storage, not through lotusd. Only `init` writes
+    // envelopes at this point.
     let mut storage = SqliteStorage::open(dir.path().join(lotusd::SQLITE_DB_FILENAME)).unwrap();
     let mut chain = Chain::open(&mut storage, root).unwrap();
 

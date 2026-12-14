@@ -1,4 +1,4 @@
-//! What a request can fail with, and the status each failure answers with.
+//! The errors of a request, and the HTTP status of each error.
 
 use axum::{
     http::StatusCode,
@@ -10,21 +10,21 @@ use crate::view;
 /// Why a request could not be served.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The URL names no ledger location: a malformed namespace or path.
+    /// The URL does not name a ledger location: the namespace or path is malformed.
     #[error("{0}")]
     BadRequest(String),
-    /// The request was understood and its content refused — text that is
-    /// not a value, or a write the chain rejected.
+    /// The request was valid, but its content was refused. The text is not a
+    /// value, or the chain rejected the write.
     #[error("{0}")]
     Invalid(String),
-    /// The daemon could not be reached, or broke serving the request.
+    /// The daemon could not be reached, or it failed while it served the request.
     #[error(transparent)]
     Daemon(lotus_sdk::Error),
     /// A password could not be hashed.
     #[error("hashing the password")]
     Hash(#[source] argon2::password_hash::Error),
-    /// A request of several writes stopped part way: what `done` says
-    /// stands on the chain, and the rest failed as `source` says.
+    /// A request of several writes stopped part way. The writes that `done`
+    /// describes are on the chain. The rest failed with `source`.
     #[error("{done}, but then")]
     Halfway {
         done: String,
@@ -34,7 +34,7 @@ pub enum Error {
 }
 
 impl From<lotus_sdk::Error> for Error {
-    /// A refusal by the chain is the request's fault, not the daemon's.
+    /// If the chain refuses a write, the request is at fault, not the daemon.
     fn from(err: lotus_sdk::Error) -> Self {
         if err.is_rejected() {
             Error::Invalid(describe(&err))
@@ -45,7 +45,7 @@ impl From<lotus_sdk::Error> for Error {
 }
 
 impl Error {
-    /// The status this failure is answered with.
+    /// Returns the HTTP status for this failure.
     pub fn status(&self) -> StatusCode {
         match self {
             Error::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -56,8 +56,9 @@ impl Error {
         }
     }
 
-    /// The failure as a person reads it: the whole source chain, since the
-    /// top of it alone ("could not connect") says nothing actionable.
+    /// Returns the failure as text for a person. It contains the whole source
+    /// chain, because the top error alone ("could not connect") does not tell
+    /// the person what to do.
     pub fn describe(&self) -> String {
         describe(self)
     }
@@ -72,9 +73,9 @@ fn describe(err: &dyn std::error::Error) -> String {
 }
 
 impl IntoResponse for Error {
-    /// The bare failure, for when it happens before a handler runs — an
-    /// unreadable URL — and there is no daemon in hand to draw the
-    /// sidebar from.
+    /// Returns the failure without a sidebar. It is for a failure before a
+    /// handler runs (for example, an unreadable URL), when no daemon is
+    /// available to supply the sidebar.
     fn into_response(self) -> Response {
         let status = self.status();
         (status, view::bare(status, &self.describe())).into_response()

@@ -1,11 +1,12 @@
-//! Which IP families an iroh endpoint uses.
+//! The IP families that an iroh endpoint uses.
 //!
-//! iroh binds an IPv4 and an IPv6 socket by default. An endpoint bound to
-//! one family only has no socket of the other, so it learns, advertises
-//! and sends to no address of it, which keeps it off QAD, the portmapper
-//! and peers' direct addresses. Relays are dialled over TCP outside those
-//! sockets, so the resolver is narrowed too: it answers lookups of the
-//! other family with nothing.
+//! By default, iroh binds an IPv4 socket and an IPv6 socket. An endpoint
+//! that is bound to one family only has no socket for the other family.
+//! Thus it does not learn, advertise or send to addresses of the other
+//! family. This keeps the other family out of QAD, the portmapper and the
+//! direct addresses of peers. The endpoint dials relays over TCP outside
+//! those sockets, so the resolver is also narrowed: it returns no results
+//! for lookups of the other family.
 
 use std::{
     future::Future,
@@ -21,10 +22,10 @@ use iroh::{
     tls::{CaTlsConfig, default_provider},
 };
 
-/// Why `bind` refused a builder.
+/// The reason that `bind` refused a builder.
 #[derive(Debug, thiserror::Error)]
 pub enum BindError {
-    /// Two `addrs` of one family.
+    /// Two `addrs` are of the same family.
     #[error(transparent)]
     Addr(InvalidSocketAddr),
     /// The CA roots could not be loaded for the resolver.
@@ -40,13 +41,17 @@ pub enum IpFamily {
     Ipv4,
 }
 
-/// Bind returns `builder` trusting `ca_tls` for the TLS it speaks to relays,
-/// pkarr servers and DNS-over-HTTPS resolvers, bound to exactly `addrs` in
-/// place of iroh's `0.0.0.0:0` and `[::]:0`, and kept off any family `addrs`
-/// leaves out. Empty `addrs` leaves the sockets as they are.
+/// Bind returns `builder` with these changes:
+///  - It trusts `ca_tls` for its TLS connections to relays, pkarr servers
+///    and DNS-over-HTTPS resolvers.
+///  - It binds to exactly `addrs`, in place of the iroh defaults `0.0.0.0:0`
+///    and `[::]:0`.
+///  - It does not use a family that is not in `addrs`.
 ///
-/// Fails on two addresses of one family: iroh routes each family through
-/// one socket.
+/// If `addrs` is empty, the sockets do not change.
+///
+/// Fails if two addresses are of the same family: iroh routes each family
+/// through one socket.
 pub fn bind(
     builder: Builder,
     ca_tls: CaTlsConfig,
@@ -63,9 +68,9 @@ pub fn bind(
         })
         .map_err(BindError::Addr)?;
     let narrowed = |builder: Builder| {
-        // A custom resolver replaces the one iroh would have built from
-        // `ca_tls_config`, roots included: without these the narrowed
-        // resolver's DNS-over-HTTPS would trust webpki-roots instead.
+        // A custom resolver replaces the resolver that iroh builds from
+        // `ca_tls_config`, and its roots too. Without these roots, the
+        // DNS-over-HTTPS of the narrowed resolver trusts webpki-roots instead.
         let tls = ca_tls
             .client_config(default_provider())
             .map_err(BindError::CaRoots)?;
@@ -86,7 +91,7 @@ pub fn bind(
 }
 
 impl IpFamily {
-    /// OfAddrs returns the families `addrs` span, or `None` when empty.
+    /// OfAddrs returns the families of `addrs`, or `None` if `addrs` is empty.
     fn of_addrs(addrs: &[SocketAddr]) -> Option<Self> {
         match (
             addrs.iter().any(SocketAddr::is_ipv4),
@@ -99,8 +104,8 @@ impl IpFamily {
         }
     }
 
-    /// Of returns the family `endpoint` has IP sockets bound for, or `None`
-    /// when it has none.
+    /// Of returns the family that `endpoint` has bound IP sockets for, or
+    /// `None` if `endpoint` has no IP sockets.
     pub fn of(endpoint: &Endpoint) -> Option<Self> {
         Self::of_addrs(&endpoint.bound_sockets())
     }
@@ -115,11 +120,11 @@ impl IpFamily {
     }
 }
 
-/// Reachable returns `addr` without the IP addresses `endpoint` has no
-/// socket of the family for, so a listing written by a node of another
-/// family is never dialled where it cannot go. Relay and custom
-/// transports pass, and so does everything when `endpoint` has no IP
-/// sockets at all.
+/// Reachable returns `addr` without the IP addresses whose family has no
+/// socket on `endpoint`. Thus the endpoint never dials an address that it
+/// cannot reach, if a node of another family wrote the listing. Relay and
+/// custom transports are kept. If `endpoint` has no IP sockets, all
+/// addresses are kept.
 pub fn reachable(endpoint: &Endpoint, mut addr: EndpointAddr) -> EndpointAddr {
     if let Some(family) = IpFamily::of(endpoint) {
         addr.addrs.retain(|transport| match transport {
@@ -130,8 +135,8 @@ pub fn reachable(endpoint: &Endpoint, mut addr: EndpointAddr) -> EndpointAddr {
     addr
 }
 
-/// A resolver that answers only for one family's addresses, deferring to
-/// `inner` for the rest.
+/// A resolver that returns addresses of one family only. It uses `inner`
+/// for all other lookups.
 #[derive(Debug)]
 struct OneFamily {
     inner: DnsResolver,
@@ -141,8 +146,8 @@ struct OneFamily {
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 impl OneFamily {
-    /// Lookup resolves `host` through `inner` when this family covers
-    /// the record type, and to nothing otherwise.
+    /// Lookup resolves `host` through `inner` if this family includes the
+    /// record type. Otherwise it returns no results.
     fn lookup<A, F>(
         &self,
         wanted: bool,

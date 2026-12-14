@@ -1,4 +1,4 @@
-//! What a request can fail with, and the status each failure answers with.
+//! The failures of a request, and the HTTP status of each failure.
 
 use std::io;
 
@@ -10,28 +10,30 @@ use filer_client::proto::{Close, VolumeName, fs::Errno};
 
 use crate::view;
 
-/// Why a request could not be served.
+/// The reason that the server could not serve a request.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The URL names no place on a volume, or the body is no form.
+    /// The URL does not name a place on a volume, or the body is not a form.
     #[error("{0}")]
     BadRequest(String),
-    /// The request was understood and what it asks for refused.
+    /// The server understood the request and refused the operation.
     #[error("{0}")]
     Invalid(String),
-    /// A write that another site's page had the browser send.
+    /// A write that the browser sent from a page of another site.
     #[error("a write from another site's page is refused")]
     CrossSite,
     #[error("no volume named `{0}` is served here")]
     NoSuchVolume(VolumeName),
-    /// The filer refused the operation, or could not be reached for it.
+    /// The filer refused the operation, or the server could not connect to
+    /// the filer.
     #[error(transparent)]
     Filer(#[from] filer_client::Error),
-    /// The browser stopped sending a file part way, or sent no form.
+    /// The browser stopped before it sent all of a file, or sent no form.
     #[error("reading the upload")]
     Upload(#[source] io::Error),
-    /// A request of several writes stopped part way: what `done` says
-    /// stands on the volume, and the rest failed as `source` says.
+    /// A request with several writes stopped before it completed. The
+    /// writes in `done` are on the volume. The other writes failed with
+    /// `source`.
     #[error("{done}, but then")]
     Halfway {
         done: String,
@@ -41,7 +43,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// The status this failure is answered with.
+    /// The HTTP status for this failure.
     pub fn status(&self) -> StatusCode {
         match self {
             Error::BadRequest(_) | Error::Upload(_) => StatusCode::BAD_REQUEST,
@@ -69,8 +71,8 @@ impl Error {
         }
     }
 
-    /// Whether the filer turned this client away from the volume: what
-    /// listing its endpoint id in the ledger fixes.
+    /// Whether the filer refused this client access to the volume. To fix
+    /// this, list the endpoint id of the client in the ledger.
     pub fn is_not_permitted(&self) -> bool {
         match self {
             Error::Filer(filer_client::Error::Refused(Close::NotPermitted | Close::Revoked)) => {
@@ -81,13 +83,15 @@ impl Error {
         }
     }
 
-    /// The failure as a person reads it: the whole source chain, since the
-    /// top of it alone ("connecting to the filer") says nothing actionable.
+    /// The failure as text for a person. It contains the full source chain,
+    /// because the top error alone ("connecting to the filer") does not tell
+    /// the person what to do.
     pub fn describe(&self) -> String {
         match self {
             Error::Filer(filer_client::Error::Op(errno)) => refusal(*errno).to_owned(),
             Error::Halfway { done, source } => format!("{done}, but then: {}", source.describe()),
-            // A wrapper that already quotes its source is not said twice.
+            // If a wrapper already contains the text of its source, do not
+            // write the source two times.
             _ => std::iter::successors(Some(self as &dyn std::error::Error), |err| err.source())
                 .map(ToString::to_string)
                 .fold(Vec::<String>::new(), |mut said, next| {
@@ -101,7 +105,7 @@ impl Error {
     }
 }
 
-/// What the filer's refusal of an operation means, for a person.
+/// Explains to a person the refusal of an operation by the filer.
 fn refusal(errno: Errno) -> &'static str {
     match errno {
         Errno::NotFound => "nothing is there under that name",
@@ -122,8 +126,9 @@ fn refusal(errno: Errno) -> &'static str {
 }
 
 impl IntoResponse for Error {
-    /// The bare failure, for when it happens before a handler runs — an
-    /// unreadable URL — and there is no page to draw it in.
+    /// The failure without a page. This is for a failure before a handler
+    /// runs, for example a URL that cannot be read. Then there is no page
+    /// in which to show the failure.
     fn into_response(self) -> Response {
         let status = self.status();
         (status, view::bare(status, &self.describe())).into_response()

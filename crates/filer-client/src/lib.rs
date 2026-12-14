@@ -1,10 +1,12 @@
-//! A filer, from the side that mounts it.
+//! The client side of a filer: the side that mounts a volume.
 //!
-//! A client needs three things and no ledger: a key of its own, which is
-//! all a filer knows it by ([`key`]); something to say where a volume's
-//! filer is ([`Locate`]) — a [`Ticket`]'s address, or a ledger read by
-//! whoever has one; and a [`Session`], which keeps a connection to that
-//! filer and carries operations over it.
+//! A client does not need a ledger. It needs these three things:
+//!  - Its own key ([`key`]). The filer identifies the client only by this key.
+//!  - A locator ([`Locate`]) that gives the address of the filer of a volume.
+//!    This is the address in a [`Ticket`], or a ledger read by a program that
+//!    has a ledger.
+//!  - A [`Session`], which keeps a connection to that filer and sends
+//!    operations over it.
 
 pub mod key;
 

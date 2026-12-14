@@ -1,5 +1,5 @@
-//! How a command names a volume: by name, found through the ledger, or by
-//! ticket, found nowhere but in the ticket.
+//! How a command names a volume: by a name, which the ledger resolves, or by
+//! a ticket, which contains all the data itself.
 
 use core::{fmt, str::FromStr};
 
@@ -9,18 +9,18 @@ use iroh::Endpoint;
 
 use crate::{Error, Ledger};
 
-/// A volume as a command is given it.
+/// A volume, as a command gets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Volume {
-    /// By name: the filer is looked up in the local lotusd's ledger before
-    /// every dial, so the session follows it wherever it moves.
+    /// By name. Before each dial, the session finds the filer in the ledger
+    /// of the local lotusd. Thus the session finds the filer when it moves.
     Named(VolumeName),
-    /// By ticket: the filer is wherever it was when the ticket was made.
+    /// By ticket. The filer address is the address when the ticket was made.
     Ticket(Ticket),
 }
 
 impl Volume {
-    /// The volume's name.
+    /// The name of the volume.
     pub fn name(&self) -> &VolumeName {
         match self {
             Volume::Named(name) => name,
@@ -28,9 +28,9 @@ impl Volume {
         }
     }
 
-    /// A session for the volume, dialling from `endpoint`. `ledger` is
-    /// asked for only when the volume is named, so a ticket needs no
-    /// lotusd.
+    /// A session for the volume, which dials from `endpoint`. It calls
+    /// `ledger` only for a volume given by name. Thus a ticket does not need
+    /// a lotusd.
     pub fn session(
         self,
         endpoint: Endpoint,
@@ -43,7 +43,7 @@ impl Volume {
     }
 }
 
-/// Why text names no volume.
+/// The reason why text does not name a volume.
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
     #[error(transparent)]
@@ -54,7 +54,7 @@ pub enum ParseError {
     Name(String),
 }
 
-/// Text starting with the ticket prefix is a ticket; anything else, a
+/// Text that starts with the ticket prefix is a ticket. All other text is a
 /// name.
 impl FromStr for Volume {
     type Err = ParseError;

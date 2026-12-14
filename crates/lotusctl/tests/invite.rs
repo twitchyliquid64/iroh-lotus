@@ -1,5 +1,5 @@
-//! `lotusctl invite`, driven end to end: the real CLI binary, over a real
-//! control socket, against a real daemon on an in-memory iroh network.
+//! End-to-end tests of `lotusctl invite`. They run the real CLI binary over a
+//! real control socket, against a real daemon on an in-memory iroh network.
 
 use std::{process::Stdio, time::Duration};
 
@@ -9,11 +9,11 @@ use tempfile::TempDir;
 use tokio::{net::UnixListener, process::Command, task::JoinHandle, time::timeout};
 use wire::{EnvelopeDigest, KeyId};
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The time limit for a step, after which the step is hung. The limit is
+/// large because it only bounds a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(20);
 
-/// What `lotusctl --state-dir dir <args>` printed, and whether it succeeded.
+/// The output of `lotusctl --state-dir dir <args>`, and whether it succeeded.
 async fn run(dir: &TempDir, args: &[&str]) -> (bool, String, String) {
     let out = timeout(
         GRACE,
@@ -38,7 +38,7 @@ async fn run(dir: &TempDir, args: &[&str]) -> (bool, String, String) {
     )
 }
 
-/// A running node, on the socket `lotusctl --state-dir dir` looks for.
+/// A running node, on the socket that `lotusctl --state-dir dir` uses.
 struct Node {
     dir: TempDir,
     _handle: ServerHandle,
@@ -90,7 +90,7 @@ impl Node {
     }
 }
 
-/// The one invite word in `text`, wherever it sits.
+/// The one invite word in `text`, at any position.
 fn word(text: &str) -> &str {
     text.split_whitespace()
         .find(|w| w.starts_with("lotus1"))

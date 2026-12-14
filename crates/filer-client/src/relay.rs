@@ -1,15 +1,15 @@
-//! Which relays an endpoint binds with, as a command line or environment
-//! names them.
+//! The relays that an endpoint binds with, as given on a command line or in
+//! the environment.
 
 use std::{fmt, str::FromStr};
 
 use iroh::{RelayMode, RelayUrl, endpoint::default_relay_mode};
 
-/// The relay infrastructure an endpoint binds with: `none`, `n0`, or the
-/// URL of one relay server of the operator's own.
+/// The relay infrastructure that an endpoint binds with: `none`, `n0`, or the
+/// URL of one relay server that the operator runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Relay {
-    /// No relays: direct connections only.
+    /// No relays. Only direct connections.
     None,
     /// The n0 public relay network.
     N0,
@@ -28,7 +28,7 @@ impl Relay {
     }
 }
 
-/// Why a relay setting could not be read.
+/// The reason why a relay setting could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum RelayError {
     #[error("`{0}` is not `none`, `n0` or an http(s) relay URL")]

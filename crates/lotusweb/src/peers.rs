@@ -1,10 +1,15 @@
-//! The peers page: who this node is on the network, and how it stands with
-//! every other node the cluster lists — what `lotusctl status` prints.
+//! The peers page. It shows the identity of this node on the network, and its
+//! connection to each other node that the cluster lists. It shows the same
+//! data that `lotusctl status` prints.
 //!
-//! Each peer, and the node's own listing, wears a dot coloured by where it
-//! stands: green when up, amber while it is being worked on, red when the
-//! last try failed, grey when there is nothing to try. The page polls
-//! itself, so the dots move without a reload.
+//! Each peer, and the listing of this node, has a dot. The colour of the dot
+//! shows the state:
+//!  - Green: up.
+//!  - Amber: in progress.
+//!  - Red: the last attempt failed.
+//!  - Grey: there is nothing to attempt.
+//!
+//! The page polls itself, so the dots change without a reload.
 
 use lotus_sdk::{
     KeyId, NamespaceKey, NodeStatus, Subkey,
@@ -17,28 +22,28 @@ use maud::{Markup, html};
 
 use crate::{Location, chain, view};
 
-/// Where the peers are shown.
+/// The URL of the peers page.
 pub const PEERS_URL: &str = "/peers";
 
-/// How often the page asks for itself again.
+/// The interval at which the page fetches itself again.
 const POLL: &str = "every 5s";
 
-/// The namespace the cluster lists its nodes in, as `state` reserves it.
+/// The namespace that lists the nodes of the cluster. `state` reserves this name.
 const CLUSTER_NODES_KEY: &str = "_lotus_nodes";
 
-/// How much of an endpoint id is shown; the rest is a hover away.
+/// The number of characters of an endpoint id to show. A hover shows the full id.
 const SHORT_ENDPOINT: usize = 12;
 
-/// Where something stands, as its dot shows it.
+/// A state, as its dot shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Health {
-    /// Up: connected, or published.
+    /// Up: connected or published.
     Up,
-    /// Being worked on: a dial in flight, an update about to land.
+    /// In progress: a dial is in progress, or an update is pending.
     Pending,
-    /// The last try failed.
+    /// The last attempt failed.
     Down,
-    /// Nothing to try.
+    /// There is nothing to attempt.
     Idle,
 }
 
@@ -74,9 +79,9 @@ impl From<&Published> for Health {
     }
 }
 
-/// `inner`, inside the element that polls for the page again. The poll
-/// swaps the whole pane, so it survives a failure and picks back up when
-/// the daemon does.
+/// Puts `inner` inside the element that polls for the page again. The poll
+/// swaps the whole pane. Thus polling continues after a failure, and the page
+/// recovers when the daemon recovers.
 pub fn polling(inner: Markup) -> Markup {
     html! {
         section.peers hx-get=(PEERS_URL) hx-trigger=(POLL) {
@@ -85,7 +90,7 @@ pub fn polling(inner: Markup) -> Markup {
     }
 }
 
-/// The peers page: this node, then every peer it keeps a connection to.
+/// The peers page: this node, then each peer that it keeps a connection to.
 pub fn pane(status: &NodeStatus) -> Markup {
     let connected = status
         .peers
@@ -109,8 +114,8 @@ pub fn pane(status: &NodeStatus) -> Markup {
     }
 }
 
-/// Who this node is, where it can be reached, and whether the cluster's
-/// listing of it says so.
+/// The identity of this node, its addresses, and whether the listing of the
+/// node in the cluster shows these addresses.
 fn this_node(status: &NodeStatus) -> Markup {
     html! {
         h2 { "This node" }
@@ -161,7 +166,7 @@ fn endpoint_rows(endpoint: &EndpointInfo, published: Option<&Published>) -> Mark
     }
 }
 
-/// The node's own listing, in words.
+/// The listing of this node, in words.
 fn listing(published: &Published) -> Markup {
     html! {
         @match published {
@@ -180,7 +185,7 @@ fn listing(published: &Published) -> Markup {
     }
 }
 
-/// The table of peers, or why there are none.
+/// The table of peers, or the reason that there are none.
 fn peers(status: &NodeStatus) -> Markup {
     html! {
         @if status.endpoint.is_none() {
@@ -224,7 +229,7 @@ fn row(peer: &PeerInfo) -> Markup {
     }
 }
 
-/// A peer's connection, in words.
+/// The connection to a peer, in words.
 fn state(state: &PeerState) -> String {
     match state {
         PeerState::Connected(_) => "connected".into(),
@@ -237,7 +242,7 @@ fn state(state: &PeerState) -> String {
     }
 }
 
-/// The path a connection takes: whether it is direct, and where to.
+/// The path of a connection: direct, relay or custom, and the address it uses.
 fn route(route: &Route) -> Markup {
     html! {
         @match route {
@@ -252,8 +257,8 @@ fn dot(health: Health) -> Markup {
     html! { span class=(health.class()) aria-hidden="true" {} }
 }
 
-/// A node id in short, the whole a hover away, linking to its entry in the
-/// cluster's listing.
+/// A short node id that links to its entry in the cluster listing. A hover
+/// shows the full id.
 fn node(id: &KeyId) -> Markup {
     let hex = id.to_hex();
     let short: String = hex.as_ref().chars().take(SHORT_ENDPOINT).collect();

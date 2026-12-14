@@ -9,8 +9,9 @@ use crate::{SchemaSetError, Violation};
 
 /// An error produced while working with a ledger.
 ///
-/// Generic over the storage backend's error `E`; a backend that cannot
-/// fail declares `Infallible` and the impossibility shows in the type.
+/// The type is generic over the error `E` of the storage backend. A backend
+/// that cannot fail declares `Infallible`, so the type shows that no error
+/// can occur.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error<E> {
@@ -20,16 +21,17 @@ pub enum Error<E> {
     NotInit,
     /// A chain was replayed from nothing.
     EmptyChain,
-    /// A ledger was opened at a head the store holds no version for, or
-    /// a chain at a root the log holds no envelope for.
+    /// A ledger was opened at a head that has no version in the store, or
+    /// a chain was opened at a root that has no envelope in the log.
     UnknownHead(EnvelopeDigest),
-    /// An envelope chains onto a parent whose version the store does not
-    /// hold — never seen, or pruned. Sync delivers parent-first, so this
-    /// is a protocol breach, not a gap to buffer around.
+    /// An envelope chains onto a parent that has no version in the store.
+    /// The parent was never seen, or it was pruned. Sync delivers parents
+    /// first, so this error is a protocol violation. It is not a gap for
+    /// the receiver to buffer until the parent arrives.
     UnknownParent(EnvelopeDigest),
-    /// Two heads share no ancestor the log still holds, so what lies
-    /// between them cannot be determined — they belong to different
-    /// chains, or the log has been compacted past where they last agreed.
+    /// Two heads have no common ancestor in the log, so the envelopes
+    /// between them cannot be found. The heads are on different chains, or
+    /// compaction pruned the log past their last common ancestor.
     Diverged {
         /// The head the walk started from.
         from: EnvelopeDigest,
@@ -44,9 +46,10 @@ pub enum Error<E> {
 
 /// An error produced while applying an envelope to a ledger.
 ///
-/// Distinct from [`Error`] so that [`Ledger::apply`](crate::Ledger::apply)
-/// admits only the failures that can actually happen mid-chain — opening a
-/// ledger is not one of them.
+/// This type is separate from [`Error`], so that
+/// [`Ledger::apply`](crate::Ledger::apply) returns only the failures that
+/// can occur in the middle of a chain. A failure to open a ledger cannot
+/// occur there.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ApplyError<E> {
@@ -58,37 +61,37 @@ pub enum ApplyError<E> {
     ChainMismatch {
         /// The current head of the ledger.
         expected: EnvelopeDigest,
-        /// The envelope the message actually points back at.
+        /// The parent envelope that the message points to.
         found: EnvelopeDigest,
     },
-    /// A namespace was manipulated that the ledger does not hold.
+    /// A message changed a namespace that is not in the ledger.
     UnknownNamespace(NamespaceKey),
-    /// A path addressed something the namespace does not hold.
+    /// A path addressed a value that is not in the namespace.
     UnknownPath {
         /// The namespace the path was walked from.
         key: NamespaceKey,
         /// The path that was walked.
         path: SubkeyPath,
     },
-    /// A path addressed a value of the wrong shape — a key into something
-    /// that is not a map, or an index into something that is not an array.
+    /// A path addressed a value of the wrong shape: a key into a value
+    /// that is not a map, or an index into a value that is not an array.
     PathTypeMismatch {
         /// The namespace the path was walked from.
         key: NamespaceKey,
         /// The path that was walked.
         path: SubkeyPath,
     },
-    /// An amend addressed a value it cannot transform — an append onto
-    /// something that is not an array, or an increment of something that
-    /// is not an integer.
+    /// An amend addressed a value that it cannot change: an append to a
+    /// value that is not an array, or an increment of a value that is not
+    /// an integer.
     AmendTypeMismatch {
         /// The namespace the path was walked from.
         key: NamespaceKey,
         /// The path that was walked, or `None` for the namespace's root.
         path: Option<SubkeyPath>,
     },
-    /// An increment would take the integer at the path outside `i64`,
-    /// with no bound on that side to clamp it back.
+    /// An increment would move the integer at the path outside the range
+    /// of `i64`, and the increment has no bound on that side to clamp it.
     Overflow {
         /// The namespace the path was walked from.
         key: NamespaceKey,
@@ -104,21 +107,21 @@ pub enum ApplyError<E> {
         /// namespace's root.
         path: Option<SubkeyPath>,
     },
-    /// The value the namespace would hold after the write violates the
-    /// baked-in rules for that reserved `_lotus_` namespace.
+    /// After the write, the value of the namespace would break the
+    /// built-in rules for that reserved `_lotus_` namespace.
     InvalidValue {
-        /// The namespace whose rules refused the value.
+        /// The namespace that has the rules that refused the value.
         key: NamespaceKey,
-        /// Which rule refused it, and why.
+        /// The rule that refused the value, and the reason.
         reason: ValueError,
     },
-    /// The value the namespace would hold after the write — or holds
-    /// now, when the write is to its schema — breaks the schema the
-    /// ledger holds for it.
+    /// The value of the namespace breaks the schema for the namespace in
+    /// the ledger. The value is the value after the write. If the write is
+    /// to the schema, the value is the current value.
     SchemaViolation {
-        /// The namespace whose value breaks its schema.
+        /// The namespace that has the value that breaks its schema.
         key: NamespaceKey,
-        /// Where, and how.
+        /// The location and the type of the violation.
         violation: Violation,
     },
     /// The envelope's verified signature weight is below the minimum the
@@ -126,7 +129,7 @@ pub enum ApplyError<E> {
     InsufficientWeight {
         /// The minimum in force.
         required: u32,
-        /// What the envelope's signatures are verified to be worth.
+        /// The verified weight of the signatures on the envelope.
         found: u32,
     },
     /// Fewer distinct keys have verifiably signed the envelope than the
@@ -147,8 +150,8 @@ pub enum ApplyError<E> {
     Storage(E),
 }
 
-/// Why a reserved namespace refused the value a write would leave it
-/// holding.
+/// The reason that a reserved namespace refused the value that a write
+/// would give it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ValueError {
@@ -200,11 +203,11 @@ impl core::error::Error for ValueError {
     }
 }
 
-/// Why a trusted key set could not be read.
+/// The reason that a trusted key set could not be read.
 ///
-/// Every variant is refused at validation, so reading one back out of a
-/// ledger means the set was written by something that did not enforce
-/// these rules — an older or foreign implementation, or a corrupt store.
+/// Validation refuses every variant. Thus, if a ledger read returns one of
+/// these errors, the writer of the set did not enforce these rules. The
+/// writer was an older or different implementation, or the store is corrupt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TrustedKeysError {
@@ -215,8 +218,8 @@ pub enum TrustedKeysError {
         /// The id the entry is filed under.
         id: String,
     },
-    /// The key filed under `id` derives to a different id — so the
-    /// signatures naming it could never find it.
+    /// The key filed under `id` derives to a different id. Thus the
+    /// signatures that name the key can never find it.
     IdMismatch {
         /// The id the key is filed under.
         id: String,
@@ -336,7 +339,7 @@ impl<E> fmt::Display for ApplyError<E> {
     }
 }
 
-/// Displays an amend's target: its path, or the namespace's root.
+/// Displays the target of an amend: its path, or the root of the namespace.
 struct Target<'a>(&'a Option<SubkeyPath>);
 
 impl fmt::Display for Target<'_> {

@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-/// An error produced while moving a value on or off the wire.
+/// An error when a value is encoded for the wire or decoded from it.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {

@@ -1,76 +1,76 @@
-//! The messages peers exchange, in the order a pull session speaks them.
+//! The messages that peers send, in the order of a pull session.
 //!
-//! Everything here is canonical CBOR with integer keys, moved through
-//! [`wire::encode`] and [`wire::decode`] like the ledger wire itself.
-//! Envelopes travel as their canonical encoding and nothing else: a
-//! receiver re-derives digests and re-verifies signatures, and neither
-//! the verification status (`#[serde(skip)]` in [`wire`]) nor a node's
-//! `StoredAt` ever crosses the wire.
+//! All messages are canonical CBOR with integer keys. They use
+//! [`wire::encode`] and [`wire::decode`], as the ledger wire does.
+//! Envelopes are sent only as their canonical encoding. A receiver
+//! calculates the digests and verifies the signatures again. The
+//! verification status (`#[serde(skip)]` in [`wire`]) and the `StoredAt`
+//! of a node are never sent.
 
 use core::fmt;
 
 use cbor2::Cbor;
 use wire::{Envelope, EnvelopeDigest};
 
-/// Each side's first frame: protocol version and the current HEAD.
+/// The first frame of each side: the protocol version and the current HEAD.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Hello {
     /// Must equal [`PROTOCOL_VERSION`](crate::PROTOCOL_VERSION) exactly.
     #[cbor(key = 1)]
     pub version: u32,
-    /// The canonical head this node stands at.
+    /// The current canonical head of this node.
     #[cbor(key = 2)]
     pub head: EnvelopeDigest,
-    /// The software version the node runs, for people: shown, never
-    /// compared. `None` from a node too old to say — which also ignores
-    /// it, so adding it needed no protocol bump.
+    /// The software version of the node, for people. It is shown, but never
+    /// compared. It is `None` from a node that is too old to send it. Such a
+    /// node also ignores it, so this field did not need a protocol bump.
     #[cbor(key = 3)]
     pub software: Option<String>,
 }
 
-/// The puller's canonical path sampled newest-first — see
-/// [`locator::sample`](crate::locator::sample) — asking the server where
-/// the paths part.
+/// A sample of the canonical path of the puller, newest first (see
+/// [`locator::sample`](crate::locator::sample)). It asks the server where
+/// the paths diverge.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct FindSplit {
     #[cbor(key = 1)]
     pub locator: Vec<EnvelopeDigest>,
 }
 
-/// The newest locator entry on the server's canonical path; the stream
-/// that follows starts just after it.
+/// The newest locator entry on the canonical path of the server. The
+/// stream that follows starts immediately after it.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct Split {
     #[cbor(key = 1)]
     pub at: EnvelopeDigest,
 }
 
-/// No locator entry is in the server's log: the chains share nothing,
-/// and only checkpoint sync (unbuilt) could go further.
+/// No locator entry is in the log of the server. The chains have no common
+/// entry. Only checkpoint sync could continue, and it is not built yet.
 #[derive(Debug, Copy, Clone, Default, Cbor, PartialEq, Eq)]
 pub struct NoSplit {}
 
-/// One parent-first run of the server's canonical path. Never empty,
-/// never more than [`MAX_BATCH_ENVELOPES`](crate::MAX_BATCH_ENVELOPES).
+/// One parent-first run of the canonical path of the server. It is never
+/// empty, and never more than [`MAX_BATCH_ENVELOPES`](crate::MAX_BATCH_ENVELOPES).
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Envelopes {
     #[cbor(key = 1)]
     pub batch: Vec<Envelope>,
 }
 
-/// Ends the stream cleanly. Carries nothing: the puller computed every
-/// digest it ingested, so it already knows the head it was caught up
-/// to — this marker's whole job is distinguishing a finished stream from
-/// a connection that died mid-way.
+/// Ends the stream cleanly. It contains no data. The puller calculated the
+/// digest of each envelope that it ingested, so it already knows its new
+/// head. This marker only shows the difference between a finished stream
+/// and a connection that failed before the end.
 #[derive(Debug, Copy, Clone, Default, Cbor, PartialEq, Eq)]
 pub struct CaughtUp {}
 
-/// A node telling a peer its canonical head moved. Not part of a pull
-/// session: it travels alone on a stream of its own, and a peer that finds
-/// the head differs from its own opens a session to catch up.
+/// A node tells a peer that its canonical head moved. This is not part of a
+/// pull session. It is sent alone on a separate stream. If the head is
+/// different from the head of the peer, the peer opens a session to catch up.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq)]
 pub struct Announce {
-    /// The canonical head the announcing node now stands at.
+    /// The new canonical head of the announcing node.
     #[cbor(key = 1)]
     pub head: EnvelopeDigest,
 }
@@ -87,10 +87,11 @@ pub enum Message {
     Announce(Announce),
 }
 
-/// Implements the wire representation of an all-newtype-variant enum: a
-/// one-pair map under an integer tag (`{1: …}`), the shape [`wire`] gives
-/// its message enums. Unlike `wire`'s `dual_repr!` there is no
-/// human-readable dual — these messages exist only on the peer wire.
+/// Implements the wire representation of an enum with only newtype variants.
+/// The representation is a one-pair map with an integer tag (`{1: …}`).
+/// [`wire`] uses the same shape for its message enums. Unlike `dual_repr!`
+/// in `wire`, there is no human-readable form, because these messages occur
+/// only on the peer wire.
 macro_rules! wire_tags {
     ($name:ident { $($variant:ident($ty:ty) = $tag:literal),+ $(,)? }) => {
         impl ::serde::Serialize for $name {
@@ -162,7 +163,7 @@ wire_tags! {
 }
 
 impl Message {
-    /// Which message this is, for breach diagnostics.
+    /// The kind of this message, for breach diagnostics.
     pub fn kind(&self) -> MessageKind {
         match self {
             Message::Hello(_) => MessageKind::Hello,
@@ -176,7 +177,7 @@ impl Message {
     }
 }
 
-/// A [`Message`]'s name without its payload.
+/// The name of a [`Message`], without its payload.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum MessageKind {
     Hello,
@@ -211,8 +212,8 @@ mod tests {
         EnvelopeDigest::from_bytes([byte; 32])
     }
 
-    /// `a3` (map, 3 pairs): version, the head as a bare byte string,
-    /// exactly as `wire` encodes digests, then the software version.
+    /// `a3` (map, 3 pairs): the version, then the head as a bare byte string
+    /// (the same encoding that `wire` uses for digests), then the software version.
     #[test]
     fn hello_pins_its_encoding() {
         let hello = Hello {
@@ -236,8 +237,8 @@ mod tests {
         assert_wire(&unsaid, &format!("a30101025820{}03f6", "cd".repeat(32)));
     }
 
-    /// A `Hello` from a node too old to send its software version decodes,
-    /// saying none.
+    /// A `Hello` from a node that is too old to send its software version
+    /// decodes, with no software version.
     #[test]
     fn a_hello_without_software_decodes() {
         let hello: Hello =
@@ -252,8 +253,8 @@ mod tests {
         );
     }
 
-    /// A node too old to know the software version decodes a `Hello` that
-    /// carries one, so adding it needed no protocol bump.
+    /// A node that is too old to know the software version decodes a `Hello`
+    /// that contains it. Thus this field did not need a protocol bump.
     #[test]
     fn a_hello_with_software_decodes_as_one_from_before() {
         #[derive(Debug, Cbor, PartialEq)]
@@ -278,8 +279,8 @@ mod tests {
         );
     }
 
-    /// `a1` (map, 1 pair): the head as a bare byte string, under tag 7 on
-    /// the wire.
+    /// `a1` (map, 1 pair): the head as a bare byte string. On the wire, the
+    /// message has tag 7.
     #[test]
     fn announce_pins_its_encoding() {
         let announce = Announce { head: d(0xab) };
@@ -290,7 +291,7 @@ mod tests {
         );
     }
 
-    /// Every variant wraps as a one-pair map under its integer tag.
+    /// Each variant is encoded as a one-pair map with its integer tag.
     #[test]
     fn message_variants_pin_their_tags() {
         assert_wire(
@@ -307,8 +308,8 @@ mod tests {
         assert_wire(&Message::CaughtUp(CaughtUp {}), "a106a0");
     }
 
-    /// An envelope inside a batch is byte-for-byte the ledger-wire
-    /// envelope encoding — nothing sync-specific wraps it.
+    /// An envelope in a batch has exactly the same bytes as the ledger-wire
+    /// envelope encoding. Sync adds no wrapper.
     #[test]
     fn envelopes_carry_ledger_wire_encodings() {
         let envelope = set(d(0xab), "a", "1");
@@ -324,8 +325,8 @@ mod tests {
         );
     }
 
-    /// The batch round-trip is what strips local state: a decoded copy is
-    /// `Unchecked` however its sender had verified it.
+    /// The batch round-trip removes local state. A decoded copy is
+    /// `Unchecked`, also if its sender verified it.
     #[test]
     fn a_round_tripped_envelope_arrives_unchecked() {
         let mut envelope = set(d(0xab), "a", "1");
@@ -346,16 +347,16 @@ mod tests {
 
     #[test]
     fn unknown_tags_and_padded_maps_are_rejected() {
-        // Tag 7 names no message.
-        assert!(wire::decode::<Message>(&unhex("a107a0")).is_err());
+        // Tag 99 names no message.
+        assert!(wire::decode::<Message>(&unhex("a11863a0")).is_err());
         // A two-pair map is not a tagged message, even with a valid first
         // pair: {4: {}, 4: {}}.
         assert!(wire::decode::<Message>(&unhex("a204a004a0")).is_err());
-        // The empty map carries no tag at all.
+        // The empty map has no tag.
         assert!(wire::decode::<Message>(&unhex("a0")).is_err());
     }
 
-    /// `MessageKind` names every variant, which breach diagnostics print.
+    /// `MessageKind` has a name for each variant. Breach diagnostics print these names.
     #[test]
     fn message_kinds_name_their_variants() {
         assert_eq!(Message::NoSplit(NoSplit {}).kind(), MessageKind::NoSplit);
@@ -366,8 +367,8 @@ mod tests {
         );
     }
 
-    /// Guards the helper the other tests lean on: `digest_of` matches
-    /// `Envelope::digest`.
+    /// Checks a helper that the other tests use: `digest_of` gives the same
+    /// result as `Envelope::digest`.
     #[test]
     fn testutil_digest_matches_wire() {
         let envelope = set(d(0xab), "a", "1");

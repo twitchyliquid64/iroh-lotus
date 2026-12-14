@@ -1,42 +1,47 @@
-//! A web view onto a running lotusd: browse and edit what the ledger holds.
+//! A web view onto a running lotusd. It shows and edits the values in the ledger.
 //!
-//! One page, a sidebar of namespaces beside a main pane, walked like a file
-//! browser: a namespace opens at its root, every map key and array index is
-//! a link one level down, and breadcrumbs lead back up. Leaves are edited as
-//! JSON in place; containers take new entries, can be replaced whole, and
-//! can be deleted. Any entry of a map can be renamed — moved to a sibling
-//! key with its value untouched — which the page knows from the location
-//! alone: a path's last step is a key or an index. A user's entry in a
-//! namespace's `auth.users` map (`auth.users.<user>`) also takes a
-//! password, written beside the rest of it as its argon2id hash,
-//! `auth.users.<user>.password`.
+//! The page has a sidebar of namespaces and a main pane. The user moves through
+//! the main pane as in a file browser:
+//!  - A namespace opens at its root.
+//!  - Each map key and array index is a link to the level below.
+//!  - Breadcrumbs link back to the levels above.
 //!
-//! Where the ledger holds a schema for the namespace, in `_lotus_schema`,
-//! the pages read by it: a location says what its schema says of it —
-//! type, restrictions, description — a struct lists the fields it
-//! declares whether or not they are set, and the forms are typed, an
-//! input per value in place of JSON. The ledger still judges every write.
+//! The user edits a leaf as JSON in place. The user can add entries to a
+//! container, replace it whole, or delete it. The user can rename any entry of
+//! a map: the entry moves to a sibling key and its value does not change. The
+//! page knows from the location alone if this is possible, because the last
+//! step of a path is a key or an index. An entry of a user in the `auth.users`
+//! map of a namespace (`auth.users.<user>`) also has a password form. The page
+//! writes the argon2id hash of the password to `auth.users.<user>.password`.
 //!
-//! The pages are plain HTML over [htmx](https://htmx.org) 4: every link and
-//! form fetches the main pane alone and swaps it in, the sidebar riding
-//! along out of band so the namespace list and head never go stale. The
-//! same URLs answer a plain navigation with a whole document — which is
-//! also what htmx asks for when it restores history — so every link is a
-//! real one, fit to copy or open in a new tab; the forms need htmx, HTML
-//! alone having no `PUT` or `DELETE`.
+//! If `_lotus_schema` contains a schema for the namespace, the pages use it:
+//!  - A location shows what its schema declares for it: type, restrictions
+//!    and description.
+//!  - A struct lists all the fields that it declares, set or not set.
+//!  - The forms are typed: they show one input per value, not a JSON editor.
 //!
-//! A ledger location is spelled in the URL as `lotusctl` spells it on the
-//! command line, `/ns/<namespace>/<path>` with the path written
-//! `servers[0].host`, so a path copied from one reads in the other.
+//! The ledger still checks every write.
 //!
-//! Beside the values sits the chain they fold down from, at `/chain`: the
-//! canonical chain as `lotusctl chain` prints it, one stanza per envelope,
-//! newest first, bounded by the query string as that command is bounded
-//! by its flags. And at `/peers`, how the node stands with the rest of the
-//! cluster, as `lotusctl status` prints it: a dot per peer, green when
-//! connected, the page polling itself so the dots keep up.
+//! The pages are plain HTML over [htmx](https://htmx.org) 4. Each link and
+//! form fetches only the main pane and swaps it in. The sidebar is sent out of
+//! band with it, so the namespace list and the head are always current. For a
+//! plain navigation, the same URLs return a whole document. htmx also requests
+//! the whole document when it restores history. Thus each link is a real link
+//! that the user can copy or open in a new tab. The forms need htmx, because
+//! HTML alone has no `PUT` or `DELETE`.
 //!
-//! Every read and write goes through [`lotus_sdk`]; [`router`] is the whole
+//! The URL spells a ledger location as `lotusctl` spells it on the command
+//! line: `/ns/<namespace>/<path>`, with the path written `servers[0].host`.
+//! Thus a path copied from one works in the other.
+//!
+//! `/chain` shows the chain that the values fold down from. It shows the
+//! canonical chain as `lotusctl chain` prints it: one stanza per envelope,
+//! newest first. The query string limits it as the flags of that command do.
+//! `/peers` shows the state of the node in the cluster, as `lotusctl status`
+//! prints it. It shows a dot per peer, green when connected. The page polls
+//! itself, so the dots stay current.
+//!
+//! Every read and write goes through [`lotus_sdk`]. [`router`] is the whole
 //! server, over a [`Client`](lotus_sdk::Client).
 
 mod app;

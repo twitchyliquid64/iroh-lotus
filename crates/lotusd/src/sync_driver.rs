@@ -1,17 +1,18 @@
 //! Drives the sans-io sync session machines over a real transport.
 //!
-//! The [`sync`] crate's machines emit effects; this module is the thin
-//! async edge that resolves them: `Send` goes out the transport through
-//! the framing codec, `Ask` and `Ingest` round-trip through whatever
-//! [`SyncCore`] the session runs against — the server actor via a
-//! [`ServerHandle`] in the daemon, a bare [`Core`] while bootstrapping —
-//! and the next frame is read only once the effect queue is drained: the
-//! driver contract the machines panic on.
+//! The machines of the [`sync`] crate emit effects. This module is the thin
+//! async layer that resolves them:
+//!  - `Send` writes the message to the transport through the framing codec.
+//!  - `Ask` and `Ingest` go to the [`SyncCore`] of the session and return
+//!    its result. In the daemon, this is the server actor through a
+//!    [`ServerHandle`]. During bootstrap, it is a bare [`Core`].
+//!  - The driver reads the next frame only after the effect queue is empty.
+//!    This is the driver contract. The machines panic if it is broken.
 //!
-//! The transport is anything `AsyncRead + AsyncWrite`: a duplex pipe in
-//! tests, an iroh stream between machines later. Time lives here too — a
-//! peer silent for longer than [`FRAME_TIMEOUT`] fails the session rather
-//! than holding it open.
+//! The transport is any `AsyncRead + AsyncWrite`: a duplex pipe in tests,
+//! or an iroh stream between machines. This module also controls time: if
+//! a peer sends nothing for longer than [`FRAME_TIMEOUT`], the session
+//! fails. The session does not stay open.
 
 use std::{collections::VecDeque, time::Duration};
 
@@ -28,35 +29,37 @@ use wire::{Envelope, EnvelopeDigest};
 
 use crate::{ChainError, Core, RequestError, ServerHandle, VERSION};
 
-/// How long a quiet peer gets between frames before the session fails.
+/// The maximum time between frames from a peer. After this time, the
+/// session fails.
 pub const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Why a sync session ended without an outcome.
+/// The reason that a sync session ended without an outcome.
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
-    /// The server actor is gone; nothing local can be asked.
+    /// The server actor is gone. No local query is possible.
     #[error("the server is shutting down")]
     ServerGone,
     /// A frame could not be read, written, or decoded.
     #[error("framing")]
     Frame(#[from] sync::Error),
-    /// The peer broke the protocol: close and score it down.
+    /// The peer broke the protocol. Close the connection and lower the
+    /// score of the peer.
     #[error("peer breach")]
     Breach(#[source] sync::Breach),
-    /// Answering a query against our own chain failed — a local fault,
-    /// never the peer's.
+    /// A query against the local chain failed. This is a local fault,
+    /// never a fault of the peer.
     #[error("answering a sync query")]
     Answer(#[source] ChainError),
-    /// The chain refused the peer's envelopes. The peer's fault, unless
-    /// the source bottoms out in a storage error.
+    /// The chain refused the envelopes of the peer. This is a fault of the
+    /// peer, unless the root cause is a storage error.
     #[error("ingesting the peer's envelopes")]
     Ingest(#[source] ChainError),
-    /// The peer hung up between frames. On a serve this is routine: a
-    /// puller that learned from `Hello` it needed nothing closes without
-    /// another frame.
+    /// The peer closed the stream between frames. This is normal for a
+    /// served session: if `Hello` shows the puller that it needs nothing,
+    /// the puller closes without another frame.
     #[error("peer closed the stream mid-session")]
     PeerClosed,
-    /// The peer hung up inside a frame.
+    /// The peer closed the stream inside a frame.
     #[error("the stream ended mid-frame")]
     Truncated,
     /// The peer sent nothing for longer than [`FRAME_TIMEOUT`].
@@ -64,15 +67,16 @@ pub enum SyncError {
     TimedOut,
 }
 
-/// The chain a session runs against: what resolves its `Ask` and
-/// `Ingest` effects.
+/// The chain that a session uses. It resolves the `Ask` and `Ingest`
+/// effects of the session.
 ///
-/// Implemented on `&ServerHandle` — every session in the running daemon
-/// goes through the mainloop — and on `&mut Core`, for a node with no
-/// server yet: bootstrap pulls the chain before there is anything to
-/// serve.
+/// Implemented on:
+///  - `&ServerHandle`. Every session in the running daemon goes through
+///    the mainloop.
+///  - `&mut Core`, for a node that has no server yet. Bootstrap pulls the
+///    chain before the node can serve.
 pub trait SyncCore {
-    /// The canonical head this side stands at.
+    /// The canonical head of this side.
     fn head(&mut self) -> impl Future<Output = Result<EnvelopeDigest, SyncError>>;
 
     /// Answers one machine query against the chain.
@@ -81,7 +85,7 @@ pub trait SyncCore {
         query: sync::Query,
     ) -> impl Future<Output = Result<sync::Answer, SyncError>>;
 
-    /// Inserts a parent-first run through the chain.
+    /// Inserts a run of envelopes, parents first, into the chain.
     fn ingest(&mut self, run: Vec<Envelope>) -> impl Future<Output = Result<(), SyncError>>;
 }
 
@@ -121,14 +125,15 @@ impl SyncCore for &mut Core {
     }
 }
 
-/// How a session ended, and the software version the peer said it runs —
-/// kept whatever the outcome, since a served session the puller found
-/// current ends in [`SyncError::PeerClosed`] after the `Hello`s crossed.
+/// The result of a session, and the software version that the peer
+/// reported. The version is kept for all outcomes: if the puller is
+/// already current, a served session ends in [`SyncError::PeerClosed`]
+/// after both sides sent `Hello`.
 #[derive(Debug)]
 pub struct Finished<O> {
     pub outcome: Result<O, SyncError>,
-    /// `None` when the peer did not say, or the session ended before its
-    /// `Hello`.
+    /// `None` if the peer did not send a version, or if the session ended
+    /// before the `Hello` of the peer.
     pub peer_software: Option<String>,
 }
 
@@ -177,8 +182,8 @@ impl<O> Finished<O> {
     }
 }
 
-/// The effect loop both sessions share: resolve every pending effect in
-/// order, and only then read the peer's next frame.
+/// The effect loop for both session types. It resolves all pending effects
+/// in order, and then reads the next frame from the peer.
 async fn drive<T, C, O>(
     mut transport: T,
     mut core: C,
@@ -234,9 +239,9 @@ where
 }
 
 impl RequestError {
-    /// Sorts an actor error into a session error: a gone server is its
-    /// own case, a chain error takes whichever variant fits the effect
-    /// that hit it.
+    /// Converts an actor error into a session error. A gone server has its
+    /// own variant. A chain error uses the variant that `chain` gives for
+    /// the effect that caused it.
     fn classify(self, chain: impl FnOnce(ChainError) -> SyncError) -> SyncError {
         match self {
             RequestError::ServerGone => SyncError::ServerGone,
@@ -245,8 +250,8 @@ impl RequestError {
     }
 }
 
-/// Reads one frame off the transport, or `None` where the peer closed
-/// cleanly between frames.
+/// Reads one frame from the transport. Returns `None` if the peer closed
+/// the stream cleanly between frames.
 async fn next_frame<T>(
     transport: &mut T,
     codec: &mut Codec,

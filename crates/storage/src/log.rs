@@ -1,4 +1,4 @@
-//! What the envelope log records beside an envelope.
+//! The data that the envelope log records with an envelope.
 
 use core::fmt;
 use std::time::Duration;
@@ -6,34 +6,33 @@ use std::time::Duration;
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use wire::Envelope;
 
-/// When a node's log first stored an envelope, read off that node's own
-/// clock.
+/// The time when the log of a node first stored an envelope. The node reads
+/// this time from its own clock.
 ///
-/// Local bookkeeping for whoever is inspecting a log, and nothing else. It
-/// is not in the envelope, not in any digest, never gossiped, and nothing
-/// relevant to consensus may use this value.
+/// This value is local bookkeeping for a person who inspects a log. It has
+/// no other use. It is not in the envelope or in a digest, and nodes do not
+/// gossip it. Nothing that is relevant to consensus may use this value.
 ///
-/// Naive UTC to the millisecond: no zone travels with it, and it is only
-/// ever compared against another reading of the same node's clock. The
-/// resolution is part of the type so that every backend stores a reading
-/// exactly — one that kept nanoseconds in memory and milliseconds on disk
-/// would hand back a different reading depending on where it had been.
+/// The value is naive UTC to the millisecond. It has no time zone. Code
+/// compares it only with another reading of the clock of the same node. The
+/// resolution is part of the type, so every backend stores a reading
+/// exactly. If a backend kept nanoseconds in memory and milliseconds on
+/// disk, it would return a different reading for each location.
 ///
 /// [`SignedTimestamp`]: wire::SignedTimestamp
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StoredAt(NaiveDateTime);
 
 impl StoredAt {
-    /// The clock as it reads now — what a backend stamps a new envelope
-    /// with.
+    /// The current reading of the clock. A backend stamps a new envelope
+    /// with this value.
     pub fn now() -> Self {
         Self::truncated(Utc::now().naive_utc())
             .expect("a reading of the system clock is a time a datetime holds")
     }
 
-    /// The reading `ago` before now, or `None` when that lands outside the
-    /// range a datetime holds — a window so wide it means "everything"
-    /// anyway.
+    /// The reading `ago` before now. Returns `None` if that time is outside
+    /// the range of a datetime. A window that wide means "everything".
     pub fn ago(ago: Duration) -> Option<Self> {
         TimeDelta::from_std(ago)
             .ok()
@@ -47,40 +46,41 @@ impl StoredAt {
     }
 
     /// The reading as milliseconds since the unix epoch, for a backend or
-    /// a protocol that carries it as a number. Lossless, which is the
-    /// point of the resolution.
+    /// a protocol that stores it as a number. The conversion loses no
+    /// data. The resolution of the type makes sure of this.
     pub fn timestamp_millis(self) -> i64 {
         self.0.and_utc().timestamp_millis()
     }
 
-    /// Reads back what [`timestamp_millis`](Self::timestamp_millis) wrote,
-    /// or `None` for a number no datetime can hold.
+    /// Converts the output of [`timestamp_millis`](Self::timestamp_millis)
+    /// back to a reading. Returns `None` for a number that is outside the
+    /// range of a datetime.
     pub fn from_timestamp_millis(millis: i64) -> Option<Self> {
         DateTime::from_timestamp_millis(millis).map(|at| Self(at.naive_utc()))
     }
 
-    /// `at` at this type's resolution, or `None` for a datetime outside
-    /// the range milliseconds address. The one place a reading is taken
-    /// down to milliseconds, so no constructor can forget to.
+    /// Returns `at` at the resolution of this type. Returns `None` for a
+    /// datetime outside the range of milliseconds. This is the only place
+    /// that truncates a reading to milliseconds, so no constructor can
+    /// forget to do it.
     fn truncated(at: NaiveDateTime) -> Option<Self> {
         Self::from_timestamp_millis(at.and_utc().timestamp_millis())
     }
 }
 
 impl fmt::Display for StoredAt {
-    /// Seconds and milliseconds, with no zone on the end: there is none,
-    /// and writing one would invite a reader to compare it with a clock
-    /// that is not this node's.
+    /// Seconds and milliseconds, with no time zone. The reading has no
+    /// zone. If the output showed a zone, a reader could compare it with
+    /// the clock of a different node.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0.format("%Y-%m-%d %H:%M:%S%.3f"))
     }
 }
 
-/// An envelope as the log holds it.
+/// An envelope as the log stores it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
-    /// The envelope itself, exactly as stored — verification status
-    /// included.
+    /// The envelope exactly as stored, with its verification status.
     pub envelope: Envelope,
     /// When this node first stored it.
     pub stored_at: StoredAt,
@@ -90,9 +90,9 @@ pub struct LogEntry {
 mod tests {
     use super::*;
 
-    /// A backend writes the number and reads it back, so the number has
-    /// to be the whole reading — anything the round trip drops is a
-    /// reading that changes by being stored.
+    /// A backend writes the number and reads it back. Thus the number must
+    /// contain the whole reading. If the round trip loses data, storage
+    /// changes the reading.
     #[test]
     fn a_reading_survives_the_number_it_is_stored_as() {
         for at in [
@@ -110,16 +110,16 @@ mod tests {
         }
     }
 
-    /// Nothing sensible is a hundred thousand years wide, and a window
-    /// that big means "everything" regardless.
+    /// No sensible window is a hundred thousand years wide. A window that
+    /// wide means "everything".
     #[test]
     fn an_absurd_window_has_no_cutoff() {
         assert!(StoredAt::ago(Duration::from_secs(60)).is_some());
         assert_eq!(StoredAt::ago(Duration::from_secs(u64::MAX)), None);
     }
 
-    /// Ordering is what a `since` walk stops on, so it has to follow the
-    /// clock rather than the encoding.
+    /// A `since` walk stops on the ordering. Thus the ordering must follow
+    /// the clock, not the encoding.
     #[test]
     fn readings_order_by_the_clock() {
         let early = StoredAt::from_timestamp_millis(1_000).unwrap();

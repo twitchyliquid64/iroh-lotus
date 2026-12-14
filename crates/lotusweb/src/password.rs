@@ -1,15 +1,15 @@
-//! Password hashes, as written under a namespace's `auth.users` map.
+//! Password hashes, as written in the `auth.users` map of a namespace.
 
 use argon2::{Argon2, PasswordHasher};
 
 use crate::Error;
 
-/// The key a user's password hash is held under, inside their entry.
+/// The key of the password hash inside the entry of a user.
 pub const PASSWORD_KEY: &str = "password";
 
-/// The argon2id hash of `password` at the default cost, with a fresh salt,
-/// as a PHC string. Off the async runtime: a hash takes tens of
-/// milliseconds of CPU by design.
+/// Returns the argon2id hash of `password` as a PHC string, at the default cost
+/// and with a fresh salt. It runs off the async runtime, because by design a
+/// hash uses tens of milliseconds of CPU.
 pub async fn hash(password: String) -> Result<String, Error> {
     if password.is_empty() {
         return Err(Error::Invalid("a password cannot be empty".into()));

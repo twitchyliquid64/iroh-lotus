@@ -1,4 +1,4 @@
-//! The client: a socket path, and a request on a fresh connection each time.
+//! The client: a socket path. Each request uses a new connection.
 
 use std::{
     path::{Path, PathBuf},
@@ -19,42 +19,42 @@ use wire::{
 
 use crate::{Error, Streaming, find_state_dir, socket_in};
 
-/// A lotusd daemon, by its control socket.
+/// A lotusd daemon, identified by its control socket.
 ///
-/// Holds only the path: every request opens its own connection, as the
-/// protocol asks, so a client is cheap to make, clone and keep, and is never
-/// stale. Nothing is checked until a request is made — see
-/// [`Error::is_daemon_unreachable`] for what a daemon that is not there
-/// looks like.
+/// The client holds only the path. Each request opens its own connection, as
+/// the protocol requires. Thus a client is cheap to make, clone and keep, and
+/// it is never stale. The client checks nothing until it sends a request. See
+/// [`Error::is_daemon_unreachable`] for the error when no daemon is there.
 #[derive(Debug, Clone)]
 pub struct Client {
     socket: PathBuf,
 }
 
 impl Client {
-    /// The daemon at the control socket `socket`.
+    /// Returns a client for the daemon at the control socket `socket`.
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
         }
     }
 
-    /// The daemon running with `--state-dir dir`.
+    /// Returns a client for the daemon that runs with `--state-dir dir`.
     pub fn in_state_dir(dir: impl AsRef<Path>) -> Self {
         Self::new(socket_in(dir.as_ref()))
     }
 
-    /// The daemon this machine runs by default: in `$LOTUS_STATE_DIR`, or
-    /// the first of the user's own state directory and the machine's
-    /// ([`SYSTEM_STATE_DIR`](crate::SYSTEM_STATE_DIR)) that exists — see
-    /// [`find_state_dir`].
+    /// Returns a client for the default daemon of this machine. The state
+    /// directory is `$LOTUS_STATE_DIR`. If it is not set, the state directory
+    /// is the first that exists of the state directory of the user and the
+    /// state directory of the machine ([`SYSTEM_STATE_DIR`](crate::SYSTEM_STATE_DIR)).
+    /// See [`find_state_dir`].
     pub fn discover() -> Result<Self, Error> {
         find_state_dir()
             .map(Self::in_state_dir)
             .ok_or(Error::NoStateDir)
     }
 
-    /// The control socket this client connects to.
+    /// Returns the control socket to which this client connects.
     pub fn socket_path(&self) -> &Path {
         &self.socket
     }
@@ -68,18 +68,18 @@ impl Client {
             })
     }
 
-    /// Sends `method` and reads back its one answer.
+    /// Sends `method` and reads its one response.
     ///
-    /// For the methods that answer exactly once. One whose answer streams —
-    /// [`Watch`], [`GetEnvelopes`] — is not [`AnsweredOnce`] and needs
-    /// [`stream`](Self::stream).
+    /// Use this for the methods that the daemon answers exactly once. A method
+    /// that streams its responses (for example, [`Watch`] or [`GetEnvelopes`])
+    /// is not [`AnsweredOnce`]. Use [`stream`](Self::stream) for it.
     pub async fn call<M: AnsweredOnce>(&self, method: M) -> Result<M::Response, Error> {
         lotusd_rpc::call(self.connect().await?, method)
             .await
             .map_err(Error::Rpc)
     }
 
-    /// Sends `method` and returns its answers as they arrive.
+    /// Sends `method` and returns its responses as they arrive.
     pub async fn stream<M: Method>(&self, method: M) -> Result<Streaming<M>, Error> {
         Call::send(self.connect().await?, method)
             .await
@@ -87,29 +87,29 @@ impl Client {
             .map_err(Error::Rpc)
     }
 
-    /// The daemon's version.
+    /// Returns the version of the daemon.
     pub async fn version(&self) -> Result<String, Error> {
         self.call(GetVersion {}).await
     }
 
-    /// Who the daemon is, how much of the chain it holds, and how it stands
-    /// with its peers.
+    /// Returns the identity of the daemon, the part of the chain that it
+    /// holds, and the state of its peers.
     pub async fn status(&self) -> Result<NodeStatus, Error> {
         self.call(GetStatus {}).await
     }
 
-    /// How much of the chain the daemon holds.
+    /// Returns the part of the chain that the daemon holds.
     pub async fn chain_range(&self) -> Result<ChainRange, Error> {
         self.call(GetChainRange {}).await
     }
 
-    /// Every namespace the ledger holds and the shape of each.
+    /// Returns all namespaces in the ledger and the shape of each namespace.
     pub async fn list_namespaces(&self) -> Result<NamespaceList, Error> {
         self.call(ListNamespaces {}).await
     }
 
-    /// The value `path` addresses in `key` — the whole namespace for
-    /// `None` — and the head it was read at.
+    /// Returns the value at `path` in `key`, and the head at which the daemon
+    /// read it. If `path` is `None`, the value is the whole namespace.
     pub async fn read(
         &self,
         key: NamespaceKey,
@@ -122,8 +122,8 @@ impl Client {
         .await
     }
 
-    /// What `path` holds in `key` — its shape, how many entries, the keys of
-    /// a map — without carrying the values back.
+    /// Returns the structure at `path` in `key`: its shape, the number of
+    /// entries, and the keys of a map. It does not return the values.
     pub async fn query(
         &self,
         key: NamespaceKey,
@@ -138,12 +138,14 @@ impl Client {
         .await
     }
 
-    /// Writes `value` where `path` addresses in `key`, or as the whole
-    /// namespace for `None` — creating it if the ledger does not hold it.
+    /// Writes `value` at `path` in `key`. If `path` is `None`, `value` is the
+    /// whole namespace. If the ledger does not hold the namespace, this
+    /// creates it.
     ///
-    /// A weak write, like the rest here: signed by the daemon alone and
-    /// chained onto whatever head it stands at, with no precondition. What
-    /// the ledger's rules refuse comes back [rejected](Error::is_rejected).
+    /// This is a weak write, as are the other writes here. Only the daemon
+    /// signs it, and the daemon chains it onto its current head, with no
+    /// precondition. If the rules of the ledger refuse the write, the error is
+    /// [rejected](Error::is_rejected).
     pub async fn set(
         &self,
         key: NamespaceKey,
@@ -158,7 +160,7 @@ impl Client {
         .await
     }
 
-    /// Appends `value` to the array `path` addresses in `key`.
+    /// Appends `value` to the array at `path` in `key`.
     pub async fn push(
         &self,
         key: NamespaceKey,
@@ -173,8 +175,8 @@ impl Client {
         .await
     }
 
-    /// Clears what `path` addresses in `key`, or deletes the whole
-    /// namespace for `None`. Clearing what is not there is rejected.
+    /// Clears the value at `path` in `key`. If `path` is `None`, deletes the
+    /// whole namespace. A clear of a value that does not exist is rejected.
     pub async fn delete(
         &self,
         key: NamespaceKey,
@@ -187,8 +189,8 @@ impl Client {
         .await
     }
 
-    /// Adds `delta` to the integer `path` addresses in `key`; negative to
-    /// decrement. To clamp the sum, [`call`](Self::call) a [`WeakIncrement`]
+    /// Adds `delta` to the integer at `path` in `key`. A negative `delta`
+    /// decrements. To clamp the sum, [`call`](Self::call) a [`WeakIncrement`]
     /// with its bounds set.
     pub async fn increment(
         &self,
@@ -206,8 +208,8 @@ impl Client {
         .await
     }
 
-    /// Removes every entry of the container `path` addresses in `key` that
-    /// `predicate` matches. Matching nothing is fine.
+    /// Removes each entry that `predicate` matches from the container at
+    /// `path` in `key`. It is not an error if no entry matches.
     pub async fn delete_matching(
         &self,
         key: NamespaceKey,
@@ -222,8 +224,9 @@ impl Client {
         .await
     }
 
-    /// An invite a blank node joins the cluster by, trusting its key at
-    /// `weight`, good for `ttl` on the daemon's clock — which caps it.
+    /// Returns an invite that a blank node uses to join the cluster. The
+    /// cluster trusts the key of the node at `weight`. The invite is valid
+    /// for `ttl` on the clock of the daemon. The daemon sets a maximum on `ttl`.
     pub async fn invite(&self, weight: u32, ttl: Duration) -> Result<InviteCode, Error> {
         self.call(CreateInvite {
             weight,
@@ -232,20 +235,23 @@ impl Client {
         .await
     }
 
-    /// Prunes what the daemon's retention policy no longer keeps, now.
+    /// Prunes, now, the envelopes that the retention policy of the daemon
+    /// no longer keeps.
     pub async fn compact(&self) -> Result<Compacted, Error> {
         self.call(Compact {}).await
     }
 
-    /// The envelopes `select` picks out, one frame each, oldest first for a
-    /// chain walk. Asking for what the daemon does not hold ends the stream
-    /// early rather than failing it.
+    /// Returns the envelopes that `select` selects, one frame for each. For a
+    /// chain walk, the oldest envelope is first. If the request asks for
+    /// envelopes that the daemon does not hold, the stream ends early and
+    /// does not fail.
     pub async fn envelopes(&self, select: GetEnvelopes) -> Result<Streaming<GetEnvelopes>, Error> {
         self.stream(select).await
     }
 
-    /// Every movement of the chain `selector` picks out, until the stream
-    /// is dropped. See the crate docs for reading alongside a watch.
+    /// Returns each movement of the chain that `selector` selects, until the
+    /// stream is dropped. See the crate docs for how to read values with a
+    /// watch.
     pub async fn watch(&self, selector: WatchSelector) -> Result<Streaming<Watch>, Error> {
         self.stream(Watch { selector }).await
     }

@@ -1,8 +1,12 @@
-//! A daemon following the `cluster-nodes` namespace: dialling what the
-//! ledger lists, dropping what it stops listing, and surviving what it
-//! changes — and, over the connections it keeps, announcing its head so
-//! listed peers pull it. All over real iroh endpoints, on an in-memory
-//! network or, where the transport is the point, real loopback sockets.
+//! Tests of a daemon that follows the `cluster-nodes` namespace. The daemon:
+//!  - dials the nodes that the ledger lists,
+//!  - drops the nodes that the ledger stops listing,
+//!  - continues to work when the ledger changes them,
+//!  - announces its head over the connections that it keeps, so listed peers
+//!    pull it.
+//!
+//! All tests use real iroh endpoints, on an in-memory network. Tests of the
+//! transport use real loopback sockets.
 
 use std::{
     collections::BTreeMap,
@@ -28,16 +32,17 @@ use wire::{
     msg::{Namespace, NamespaceKey, SetNamespace, Value},
 };
 
-/// How long a step gets before we call it hung. Generous: this bounds a
-/// test failure, it does not measure anything.
+/// The maximum time for a step before the test fails as hung. The value is
+/// large because it only limits a test failure. It does not measure anything.
 const GRACE: Duration = Duration::from_secs(10);
 
-/// How long to let the actor act on something it should ignore before
-/// concluding it did.
+/// The time that a test gives the actor to act on an input that it must
+/// ignore. If the actor does nothing in this time, the test concludes that
+/// it ignored the input.
 const SETTLE: Duration = Duration::from_millis(300);
 
-/// Copies every regular file in `from` into `to` — how a second node
-/// comes to share a genesis before any join mechanism exists.
+/// Copies each regular file in `from` into `to`. A second node gets the same
+/// genesis in this way, without a join mechanism.
 fn copy_state_dir(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -45,11 +50,11 @@ fn copy_state_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Where a test's endpoints talk.
+/// The network on which the endpoints of a test communicate.
 enum Net {
-    /// An in-memory network, dialled by id alone.
+    /// An in-memory network. Nodes dial by id only.
     Memory(TestNetwork),
-    /// UDP on 127.0.0.1, dialled at the address an endpoint reports.
+    /// UDP on 127.0.0.1. Nodes dial the address that an endpoint reports.
     Loopback,
 }
 
@@ -72,7 +77,7 @@ impl Net {
     }
 }
 
-/// An envelope that writes `v` under `k`, chaining onto `prev`.
+/// An envelope that writes `v` under `k`, chained onto `prev`.
 fn set_ns(prev: EnvelopeDigest, k: &str, v: &str) -> Envelope {
     Envelope::new(Msg::SetNamespace(SetNamespace {
         prev,
@@ -83,13 +88,13 @@ fn set_ns(prev: EnvelopeDigest, k: &str, v: &str) -> Envelope {
     }))
 }
 
-/// A node id that is nobody's key: the ledger keys `cluster-nodes` by
-/// node id, and the copied state dirs all share one real one.
+/// A node id that is not the key of a node. The ledger keys `cluster-nodes`
+/// by node id, and all copied state dirs share one real node id.
 fn node_id(n: u8) -> KeyId {
     KeyId::from_bytes([n; 32])
 }
 
-/// The `cluster-nodes` value listing `entries`.
+/// The `cluster-nodes` value that lists `entries`.
 fn cluster_nodes(entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) -> Value {
     Value::Map(
         entries
@@ -107,28 +112,28 @@ fn cluster_nodes(entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) -> Va
     )
 }
 
-/// A running node: its server, and the endpoint peers reach it on.
+/// A running node: its server, and the endpoint on which peers connect to it.
 struct Node {
     handle: ServerHandle,
     join: JoinHandle<()>,
     endpoint: Endpoint,
-    /// Its real node id — the key its own genesis entry sits under.
+    /// The real node id of the node. This is the key of its own genesis entry.
     id: KeyId,
-    /// The key it signs the envelopes these tests write with.
+    /// The key with which the node signs the envelopes that these tests write.
     keys: NodeKeys,
     _dir: TempDir,
 }
 
 impl Node {
-    /// Starts a server over the cluster state in `dir`, on `secret`'s
-    /// endpoint on `net`.
+    /// Starts a server over the cluster state in `dir`, on the endpoint of
+    /// `secret` on `net`.
     async fn start(dir: TempDir, net: &Net, secret: Option<SecretKey>) -> Self {
         let core = Core::init_with_state_dir(dir.path().to_path_buf())
             .await
             .unwrap();
         let id = core.key_id();
         let keys = core.keys().clone();
-        // Short name on purpose: a unix socket path has to fit in SUN_LEN.
+        // The name is short because a unix socket path must fit in SUN_LEN.
         let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
         let secret = secret.unwrap_or_else(|| core.iroh_secret().clone());
         let endpoint = net.endpoint(secret).await;
@@ -147,13 +152,13 @@ impl Node {
         }
     }
 
-    /// This node's address as the ledger would carry it: id only, since
-    /// the test network resolves ids itself.
+    /// The address of this node, as the ledger contains it. It is the id only,
+    /// because the test network resolves ids.
     fn addr(&self) -> EndpointAddr {
         EndpointAddr::new(self.endpoint.id())
     }
 
-    /// Replaces this node's `cluster-nodes` with `entries`.
+    /// Replaces the `cluster-nodes` of this node with `entries`.
     async fn list(&self, entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) {
         let prev = self.handle.head().await.unwrap();
         let envelope = self
@@ -169,7 +174,7 @@ impl Node {
         self.handle.insert([envelope]).await.unwrap();
     }
 
-    /// Waits until `accept` is true of this node's peer table.
+    /// Waits until `accept` is true for the peer table of this node.
     async fn wait_for_peers(&self, what: &str, accept: impl Fn(&[PeerStatus]) -> bool) {
         timeout(GRACE, async {
             loop {
@@ -183,7 +188,7 @@ impl Node {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
-    /// Extends this node's chain by one envelope, returning the new head.
+    /// Extends the chain of this node by one envelope, and returns the new head.
     async fn extend(&self, label: &str) -> EnvelopeDigest {
         let prev = self.handle.head().await.unwrap();
         let envelope = self.keys.sign(set_ns(prev, label, "v")).unwrap();
@@ -192,7 +197,7 @@ impl Node {
         head
     }
 
-    /// Waits until this node stands at `head`.
+    /// Waits until the head of this node is `head`.
     async fn wait_for_head(&self, head: EnvelopeDigest) {
         timeout(GRACE, async {
             while self.handle.head().await.unwrap() != head {
@@ -203,11 +208,11 @@ impl Node {
         .unwrap_or_else(|_| panic!("timed out waiting for head {}", head.to_hex().as_ref()));
     }
 
-    /// Waits until this node is serving at least `n` inbound connections.
+    /// Waits until this node serves at least `n` inbound connections.
     ///
-    /// For a node its own peers dial too: once the list naming them is
-    /// gossiped they connect to each other, so an exact count is a
-    /// moving target.
+    /// Use this for a node that its peers also dial. After the gossip sends
+    /// the list of the peers, the peers connect to each other. Thus the exact
+    /// count changes.
     async fn wait_for_at_least_connections(&self, n: usize) {
         timeout(GRACE, async {
             while self.handle.peer_connections().await.unwrap() < n {
@@ -218,7 +223,7 @@ impl Node {
         .unwrap_or_else(|_| panic!("expected at least {n} inbound connections"));
     }
 
-    /// Waits until this node is serving `n` inbound connections.
+    /// Waits until this node serves `n` inbound connections.
     async fn wait_for_connections(&self, n: usize) {
         timeout(GRACE, async {
             while self.handle.peer_connections().await.unwrap() != n {
@@ -230,14 +235,14 @@ impl Node {
     }
 }
 
-/// `n` nodes of one cluster on one network. None lists any other yet.
+/// `n` nodes of one cluster on one network. No node lists another node yet.
 ///
-/// The first runs on the endpoint the genesis names, so it is the one
-/// node every copy of that genesis already lists — and the only one that
-/// can open a connection before any listing is written, since a node
-/// serves only the peers its own ledger names. The rest take fresh keys:
-/// the copied state dirs share the genesis one, and two endpoints under
-/// one id cannot tell each other apart.
+/// The first node runs on the endpoint that the genesis names. Thus all copies
+/// of that genesis already list it. It is also the only node that can open a
+/// connection before a listing is written, because a node serves only the
+/// peers that its own ledger names. The other nodes get new keys. The copied
+/// state dirs share the genesis key, and two endpoints with one id cannot
+/// identify each other.
 async fn cluster(n: usize) -> Vec<Node> {
     cluster_on(n, Net::Memory(TestNetwork::new())).await
 }
@@ -246,7 +251,7 @@ async fn cluster(n: usize) -> Vec<Node> {
 async fn cluster_on(n: usize, net: Net) -> Vec<Node> {
     let dirs: Vec<TempDir> = (0..n).map(|_| TempDir::new().unwrap()).collect();
     {
-        // The core drops here, closing its store before the copies.
+        // The core drops here. This closes its store before the copies.
         Core::create_in_state_dir(dirs[0].path().to_path_buf(), IfInitialized::Fail)
             .await
             .unwrap();
@@ -284,12 +289,12 @@ async fn a_node_listed_in_the_ledger_is_dialled() {
     })
     .await;
     b.wait_for_connections(1).await;
-    // Listing is one-way: b lists nobody, so b dials nobody.
+    // A listing has one direction. b lists no node, so b dials no node.
     assert!(b.handle.peers().await.unwrap().is_empty());
 }
 
-/// Two endpoints on one host reach each other straight over UDP, and the
-/// peer's state says so.
+/// Two endpoints on one host connect directly over UDP, and the peer state
+/// shows a direct route.
 #[tokio::test]
 async fn a_peer_reached_over_ip_is_routed_direct() {
     let nodes = cluster_on(2, Net::Loopback).await;
@@ -328,8 +333,8 @@ async fn a_nodes_own_entries_are_never_dialled() {
     let nodes = cluster(2).await;
     let (a, b) = (&nodes[0], &nodes[1]);
 
-    // Both ways a node can be listed as itself: under its own node id, or
-    // under another id but at its own endpoint.
+    // The two ways in which a node can be listed as itself: under its own node
+    // id, or under a different id but at its own endpoint.
     a.list([(a.id, b.addr()), (node_id(1), a.addr())]).await;
 
     tokio::time::sleep(SETTLE).await;
@@ -338,8 +343,8 @@ async fn a_nodes_own_entries_are_never_dialled() {
     assert_eq!(b.handle.peer_connections().await.unwrap(), 0);
 }
 
-/// Same endpoint, new transport addresses: the node moved, and the
-/// connection to it is kept rather than redialled.
+/// Same endpoint, new transport addresses: the node moved. The connection to
+/// it is kept, and is not dialled again.
 #[tokio::test]
 async fn changed_addresses_keep_the_connection() {
     let nodes = cluster(2).await;
@@ -363,8 +368,8 @@ async fn changed_addresses_keep_the_connection() {
     assert_eq!(b.handle.peer_connections().await.unwrap(), 1);
 }
 
-/// Same node id, different endpoint: a different machine, so the old
-/// connection goes and the new one is dialled.
+/// Same node id, different endpoint: this is a different machine. The old
+/// connection closes and the daemon dials the new endpoint.
 #[tokio::test]
 async fn a_rekeyed_node_is_redialled() {
     let nodes = cluster(3).await;
@@ -396,11 +401,11 @@ async fn a_node_added_later_is_dialled_alongside() {
         connected_to(peers, node_id(2), &c.endpoint)
     })
     .await;
-    // Read straight after c connects, so a redial of b — a second of
-    // backoff at least — would still be pending and show as anything but
-    // connected. Counting inbound connections at b would not say: b and c
-    // dial each other as soon as they pull the list a has just written,
-    // so b's count is on its way to two whatever a does.
+    // Read immediately after c connects. A new dial of b has a backoff of at
+    // least one second, so it would still be pending and would not show as
+    // connected. A count of inbound connections at b does not show this: b
+    // and c dial each other when they pull the list that a wrote. Thus the
+    // count of b goes to two, whatever a does.
     assert!(
         connected_to(&a.handle.peers().await.unwrap(), node_id(1), &b.endpoint),
         "a dropped the connection it had to b when c was added"
@@ -437,29 +442,30 @@ async fn a_node_without_an_endpoint_keeps_no_peers() {
     assert!(handle.peers().await.unwrap().is_empty());
 }
 
-/// The gossip path end to end: a listed peer hears the new head over the
-/// connection kept to it, finds it differs from its own, and pulls it
-/// back over that same connection.
+/// The full gossip path. A listed peer receives the new head over the
+/// connection to it. The peer finds that the head is different from its own
+/// head, and pulls it over the same connection.
 #[tokio::test]
 async fn a_new_head_is_announced_and_pulled_by_the_listed_peer() {
     let nodes = cluster(2).await;
     let (a, b) = (&nodes[0], &nodes[1]);
     a.list([(node_id(1), b.addr())]).await;
     b.wait_for_connections(1).await;
-    // Listing moved a's head; let b catch that up before measuring.
+    // The listing moved the head of a. Wait until b has that head before the
+    // measurement.
     b.wait_for_head(a.handle.head().await.unwrap()).await;
 
     let head = a.extend("cfg").await;
 
     b.wait_for_head(head).await;
-    // The pull went the other way over a's dialled connection: b dialled
-    // nobody, and a serves nothing inbound.
+    // The pull went in the other direction over the connection that a
+    // dialled. b dialled no node, and a serves no inbound connection.
     assert!(b.handle.peers().await.unwrap().is_empty());
     assert_eq!(a.handle.peer_connections().await.unwrap(), 0);
 }
 
-/// A peer that connects late is announced the current head on connect,
-/// so it does not have to wait for the next change.
+/// A peer that connects late receives the current head when it connects. Thus
+/// it does not wait for the next change.
 #[tokio::test]
 async fn a_peer_is_caught_up_on_connect() {
     let nodes = cluster(2).await;
@@ -472,15 +478,15 @@ async fn a_peer_is_caught_up_on_connect() {
     b.wait_for_head(a.handle.head().await.unwrap()).await;
 }
 
-/// One list, shared by gossip, makes a full mesh: every node dials every
-/// other, so a change made at any of them reaches all of them.
+/// One list, shared by gossip, makes a full mesh. Each node dials all other
+/// nodes, so a change on one node gets to all nodes.
 #[tokio::test]
 async fn a_change_anywhere_in_the_mesh_reaches_everyone() {
     let nodes = cluster(3).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
 
-    // Listed under ids that are nobody's: each node skips its own entry
-    // by endpoint id and dials the other two.
+    // The nodes are listed under ids that are not the key of a node. Each node
+    // finds its own entry by endpoint id, skips it, and dials the other two.
     a.list([
         (node_id(0), a.addr()),
         (node_id(1), b.addr()),
@@ -509,8 +515,8 @@ async fn a_change_anywhere_in_the_mesh_reaches_everyone() {
     b.wait_for_head(from_c).await;
 }
 
-/// Several changes in quick succession collapse into however many pulls
-/// it takes, not one per change, and the peer still lands on the last.
+/// Many fast changes need only the necessary number of pulls, not one pull
+/// for each change. The peer still gets the last change.
 #[tokio::test]
 async fn a_burst_of_changes_lands_the_peer_on_the_last() {
     let nodes = cluster(2).await;

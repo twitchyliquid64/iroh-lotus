@@ -1,17 +1,19 @@
-//! The out-of-band half of joining a cluster: one string an operator
-//! carries from a running node to a blank one.
+//! The out-of-band part of joining a cluster: one string that an operator
+//! copies from a running node to a blank node.
 //!
-//! An invite names the sponsor — its node id and the endpoint to dial —
-//! pins the root the joiner will build on, and carries the bearer token
-//! the sponsor admits it by. The endpoint id is what iroh authenticates
-//! the connection against and the root digest is what the joiner checks
-//! the first envelope against, so between them the joiner knows it has
-//! reached the cluster it was invited to before it trusts a single key
-//! the chain installs.
+//! An invite contains:
+//!  - The sponsor: its node id and the endpoint to dial.
+//!  - The root that the joiner builds on.
+//!  - The bearer token that the sponsor uses to admit the joiner.
 //!
-//! The text form is a fixed prefix over the invite's canonical CBOR in
-//! unpadded base32, lower case: one word that survives a chat message, a
-//! terminal, and a double-click.
+//! iroh authenticates the connection against the endpoint id. The joiner
+//! checks the first envelope against the root digest. With these two
+//! checks, the joiner knows that it reached the correct cluster before it
+//! trusts a key that the chain installs.
+//!
+//! The text form is a fixed prefix, followed by the canonical CBOR of the
+//! invite in unpadded lower-case base32. The result is one word, which
+//! stays intact in a chat message, in a terminal and after a double-click.
 
 use core::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,15 +24,16 @@ use iroh::EndpointAddr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use wire::{EnvelopeDigest, KeyId};
 
-/// What every invite text starts with. The digit is the format version:
-/// a text this build cannot read fails on the prefix, not on the CBOR.
+/// The prefix of every invite text. The digit is the format version. If this
+/// build cannot read a text, decoding fails on the prefix, not on the CBOR.
 pub const PREFIX: &str = "lotus1";
 
-/// The invite format spoken by this build. Exact match required.
+/// The invite format that this build supports. An invite must match it exactly.
 pub const VERSION: u32 = 1;
 
-/// The bearer token a sponsor admits a joiner by: 32 random bytes, drawn
-/// once per invite and forgotten once redeemed.
+/// The bearer token that a sponsor uses to admit a joiner. It is 32 random
+/// bytes. The sponsor makes a new token for each invite and deletes it
+/// when it is redeemed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Token([u8; 32]);
 
@@ -43,9 +46,10 @@ impl Token {
         &self.0
     }
 
-    /// Whether `other` is this token, taking the same time whichever byte
-    /// differs first: a redeem is an attacker's one chance to compare
-    /// against a token it never saw, and must learn nothing from it.
+    /// Whether `other` is this token. The comparison takes the same time,
+    /// whichever byte is different first. A redeem gives an attacker one
+    /// chance to compare against a token that it did not see, and the
+    /// attacker must learn nothing from it.
     pub fn matches(&self, other: &Token) -> bool {
         self.0
             .iter()
@@ -56,7 +60,7 @@ impl Token {
 }
 
 impl fmt::Debug for Token {
-    /// Never the bytes: a token in a log is a token leaked.
+    /// Never shows the bytes: a token in a log is a leaked token.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Token(..)")
     }
@@ -90,37 +94,38 @@ impl<'de> Deserialize<'de> for Token {
     }
 }
 
-/// Everything a blank node needs to join: who to dial, what to expect
-/// from them, and the token that gets it admitted.
+/// All the data that a blank node needs to join: the node to dial, the
+/// data to expect from that node, and the token that admits the blank node.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Invite {
     /// Must equal [`VERSION`] exactly.
     #[cbor(key = 1)]
     pub version: u32,
-    /// The node id of the sponsor — the key that will sign the admission.
-    /// The joiner checks it is among the keys the chain it pulled trusts.
+    /// The node id of the sponsor. This is the key that signs the admission.
+    /// The joiner checks that the pulled chain trusts this key.
     #[cbor(key = 2)]
     pub sponsor: KeyId,
-    /// Where to reach the sponsor. The endpoint id in it is the trust
-    /// anchor: iroh refuses a connection to anyone else under it.
+    /// The address of the sponsor. Its endpoint id is the trust anchor:
+    /// iroh refuses a connection to a different peer under this address.
     #[cbor(key = 3)]
     pub endpoint: EndpointAddr,
-    /// The oldest envelope the sponsor holds, which the joiner roots its
-    /// chain at. Pinned here so the sponsor cannot hand over a different
-    /// one than the operator saw invited.
+    /// The oldest envelope that the sponsor holds. The joiner uses it as the
+    /// root of its chain. The invite pins it, so the sponsor cannot send a
+    /// different root from the root that the operator saw in the invite.
     #[cbor(key = 4)]
     pub root: EnvelopeDigest,
     #[cbor(key = 5)]
     pub token: Token,
-    /// When the sponsor stops honouring the token, in milliseconds since
-    /// the unix epoch on the sponsor's clock. Informational: the sponsor
-    /// enforces it, this only lets a joiner say why it was refused.
+    /// The time when the sponsor stops accepting the token, in milliseconds
+    /// since the unix epoch, by the sponsor clock. For information only: the
+    /// sponsor enforces the expiry. This field only lets a joiner report why
+    /// it was refused.
     #[cbor(key = 6)]
     pub expires_at_millis: i64,
 }
 
 impl Invite {
-    /// The invite as one word: [`PREFIX`] over the canonical CBOR in
+    /// The invite as one word: [`PREFIX`], followed by the canonical CBOR in
     /// lower-case unpadded base32.
     pub fn encode(&self) -> Result<String, wire::Error> {
         let body = wire::encode(self)?;
@@ -130,8 +135,8 @@ impl Invite {
         ))
     }
 
-    /// Reads back what [`encode`](Self::encode) wrote. Whitespace around
-    /// the word is forgiven; nothing inside it is.
+    /// Decodes the text that [`encode`](Self::encode) wrote. Whitespace
+    /// around the word is ignored. Any other change to the word is an error.
     pub fn decode(text: &str) -> Result<Self, DecodeError> {
         let body = text
             .trim()
@@ -147,7 +152,8 @@ impl Invite {
         Ok(invite)
     }
 
-    /// How long until the invite expires, by this clock; zero once it has.
+    /// The time until the invite expires, by this clock. It is zero after
+    /// the invite expires.
     pub fn expires_in(&self, now: SystemTime) -> Duration {
         let now = now.duration_since(UNIX_EPOCH).map_or(0, |since| {
             i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
@@ -156,7 +162,7 @@ impl Invite {
     }
 }
 
-/// Why a text is not an invite.
+/// The reason that a text is not an invite.
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
     #[error("not an invite: expected it to start with `{PREFIX}`")]

@@ -1,17 +1,17 @@
-//! The peer-ingress actor: accepts connections from peers on this node's
-//! iroh endpoint and serves whatever protocol each one opened.
+//! The peer-ingress actor. It accepts connections from peers on the iroh
+//! endpoint of this node, and serves the protocol that each connection opened.
 //!
-//! Inbound only — dialling peers and scheduling pulls is other machinery's
-//! business; this only answers. Each protocol a peer may speak has its own
-//! ALPN ([`Protocol`]), so a connection carries exactly one protocol and
-//! dispatch happens once, at accept. Sessions on a connection are served
-//! one at a time, off the mainloop, through the same actor messages any
-//! other caller uses.
+//! This actor handles inbound connections only. Other components dial
+//! peers and schedule pulls. Each protocol that a peer can use has its own
+//! ALPN ([`Protocol`]), so a connection has exactly one protocol. The actor
+//! dispatches the connection once, at accept. Sessions on a connection are
+//! served one at a time, outside the mainloop, through the same actor
+//! messages that all other callers use.
 //!
-//! Spawned and owned by the server actor. It reaches the server through a
-//! [`WeakServerHandle`], upgraded per connection: a strong handle held
-//! here would keep the mainloop alive for as long as the mainloop keeps
-//! this alive, and neither would ever shut down.
+//! The server actor spawns and owns this actor. This actor reaches the
+//! server through a [`WeakServerHandle`], which it upgrades for each
+//! connection. If this actor held a strong handle, the mainloop and this
+//! actor would keep each other alive, and neither would shut down.
 
 use std::{ops::ControlFlow, time::Duration};
 
@@ -29,32 +29,34 @@ use tracing::Instrument;
 
 use crate::{Responder, ServerHandle, bootstrap, peer_link::Link, server::WeakServerHandle};
 
-/// How many peer connections are served at once; further attempts are
-/// refused at the handshake.
+/// The maximum number of peer connections that are served at the same
+/// time. The handshake refuses more connections.
 pub const DEFAULT_CONNECTION_LIMIT: usize = 64;
 
-/// How long open connections get to say goodbye on shutdown before their
-/// tasks are aborted.
+/// The time that open connections have to close cleanly on shutdown. After
+/// this time, their tasks are aborted.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// The protocols a peer may open a connection for, one ALPN each.
+/// The protocols that a peer can open a connection for. Each protocol has
+/// one ALPN.
 ///
-/// The one place the daemon's ALPN set is written: the endpoint is bound
-/// with [`Protocol::alpns`], and an accepted connection is routed by
-/// [`Protocol::from_alpn`]. A new peer RPC is a new variant.
+/// This is the only place where the ALPN set of the daemon is written. The
+/// endpoint is bound with [`Protocol::alpns`], and an accepted connection
+/// is routed by [`Protocol::from_alpn`]. To add a peer RPC, add a variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
-    /// A peer pulling our canonical path: the [`sync`] crate's protocol.
+    /// A peer pulls the canonical path of this node: the protocol of the
+    /// [`sync`] crate.
     Sync,
-    /// A blank node joining by invite: [`bootstrap`](crate::bootstrap).
+    /// A blank node joins by invite: [`bootstrap`](crate::bootstrap).
     Bootstrap,
 }
 
 impl Protocol {
-    /// Every protocol this daemon accepts.
+    /// All protocols that this daemon accepts.
     pub const ALL: [Protocol; 2] = [Protocol::Sync, Protocol::Bootstrap];
 
-    /// The ALPN identifying this protocol at the handshake.
+    /// The ALPN that identifies this protocol at the handshake.
     pub fn alpn(self) -> &'static [u8] {
         match self {
             Protocol::Sync => sync::ALPN,
@@ -62,30 +64,31 @@ impl Protocol {
         }
     }
 
-    /// The ALPN list to bind the endpoint with, in the form
-    /// [`iroh::endpoint::Builder::alpns`] takes.
+    /// The ALPN list to bind the endpoint with, in the form that
+    /// [`iroh::endpoint::Builder::alpns`] accepts.
     pub fn alpns() -> Vec<Vec<u8>> {
         Self::ALL.iter().map(|p| p.alpn().to_vec()).collect()
     }
 
-    /// The protocol an accepted connection negotiated, if it is one of ours.
+    /// The protocol that an accepted connection negotiated, if this daemon
+    /// supports it.
     pub fn from_alpn(alpn: &[u8]) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.alpn() == alpn)
     }
 }
 
-/// Why this side closed a connection, as the QUIC application close code
-/// the peer sees. Shared with the egress, so a code means one thing
-/// whichever side sent it.
+/// The reason that this side closed a connection, as the QUIC application
+/// close code that the peer receives. The egress uses the same codes, so a
+/// code has the same meaning from each side.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum CloseReason {
     ShuttingDown,
     Breach,
     Local,
     UnknownProtocol,
-    /// The ledger no longer lists the node this connection was kept for.
+    /// The ledger no longer lists the node that this connection was kept for.
     Removed,
-    /// The peer that opened the connection is not a node the ledger lists.
+    /// The ledger does not list the peer that opened the connection.
     Unlisted,
 }
 
@@ -140,14 +143,15 @@ impl PeerIngress {
         }
     }
 
-    /// Caps how many peer connections are served at once.
+    /// Sets the maximum number of peer connections that are served at the
+    /// same time.
     pub(crate) fn with_connection_limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
     }
 
-    /// Starts the accept loop on its own task, returning the handle the
-    /// server drives it by.
+    /// Starts the accept loop on its own task. Returns the handle that the
+    /// server uses to control it.
     pub(crate) fn spawn(self) -> PeerIngressHandle {
         let (tx, rx) = mpsc::channel(8);
         let join = tokio::spawn(self.run(rx));
@@ -160,8 +164,8 @@ impl PeerIngress {
 
         loop {
             tokio::select! {
-                // Commands win over new peers, so a shutdown is not held off
-                // by a busy endpoint.
+                // Commands have priority over new peers, so a busy endpoint
+                // does not delay a shutdown.
                 biased;
 
                 msg = cmd.recv() => match msg {
@@ -171,17 +175,18 @@ impl PeerIngress {
                         return;
                     }
                     Some(IngressMsg::Connections(r)) => r.respond(Ok(conns.len())),
-                    // The server dropped us: it is on its way out.
+                    // The server dropped this actor: the server is stopping.
                     None => return Self::stop(conns, cancel).await,
                 },
-                // Reap finished connections so `conns.len()` is the live count.
+                // Remove finished connections, so `conns.len()` is the count
+                // of live connections.
                 Some(res) = conns.join_next() => {
                     if let Err(e) = res && e.is_panic() {
                         tracing::error!(error = %e, "peer connection task panicked");
                     }
                 }
                 incoming = self.endpoint.accept() => {
-                    // The endpoint was closed under us.
+                    // Another component closed the endpoint.
                     let Some(incoming) = incoming else {
                         return Self::stop(conns, cancel).await;
                     };
@@ -191,7 +196,7 @@ impl PeerIngress {
                         continue;
                     }
                     let Some(server) = self.server.upgrade() else {
-                        // Server about to be garbage collected.
+                        // The server is about to be dropped.
                         incoming.refuse();
                         return Self::stop(conns, cancel).await;
                     };
@@ -201,11 +206,12 @@ impl PeerIngress {
         }
     }
 
-    /// Ends every connection and waits for its task, aborting what lingers.
+    /// Ends all connections and waits for their tasks. Aborts the tasks
+    /// that do not stop in time.
     ///
-    /// Tells the tasks to stop rather than waiting for them to finish on
-    /// their own: a session mid-round-trip is waiting on the mainloop, and
-    /// on shutdown the mainloop is waiting on us.
+    /// Tells the tasks to stop, and does not wait for them to finish
+    /// independently: a session in a request waits for the mainloop, and
+    /// on shutdown the mainloop waits for this actor.
     async fn stop(mut conns: JoinSet<()>, cancel: CancellationToken) {
         cancel.cancel();
         let drained = timeout(SHUTDOWN_GRACE, async {
@@ -221,10 +227,12 @@ impl PeerIngress {
         }
     }
 
-    /// Finishes the handshake with one peer and serves the protocol it opened.
+    /// Completes the handshake with one peer and serves the protocol that
+    /// the peer opened.
     ///
-    /// Handshake failures are logged and dropped: the endpoint's UDP socket
-    /// takes whatever the network sends it, solicited or not.
+    /// Handshake failures are logged and dropped: the UDP socket of the
+    /// endpoint receives all data that the network sends to it, requested
+    /// or not.
     async fn handle_incoming(server: ServerHandle, incoming: Incoming, cancel: CancellationToken) {
         let accepting = match incoming.accept() {
             Ok(accepting) => accepting,
@@ -257,10 +265,11 @@ impl PeerIngress {
         .await
     }
 
-    /// Serves one connection until the peer hangs up or this side closes it.
+    /// Serves one connection until the peer closes it or this side closes it.
     async fn serve_connection(server: &ServerHandle, conn: &Connection) {
-        // The endpoint only completes handshakes for ALPNs it was bound
-        // with, so an unknown one here is a bind that disagrees with `ALL`.
+        // The endpoint completes handshakes only for the ALPNs that it was
+        // bound with. Thus an unknown ALPN here means that the bind does
+        // not agree with `ALL`.
         let Some(protocol) = Protocol::from_alpn(conn.alpn()) else {
             tracing::error!(
                 "connection accepted under an ALPN the endpoint should not have offered"
@@ -272,24 +281,26 @@ impl PeerIngress {
                 Ok(()) => Self::serve_sync(server, conn).await,
                 Err(reason) => reason.close(conn),
             },
-            // A joining node is not listed yet — being listed is what the
-            // join is for — so bootstrap answers whoever holds a token.
+            // A joining node is not listed yet: the join adds the listing.
+            // Thus bootstrap serves all peers that have a token.
             Protocol::Bootstrap => bootstrap::serve(server, conn).await,
         }
     }
 
-    /// Checks that the ledger lists an endpoint this connection's peer
-    /// could have dialled from, or gives the reason to close on it.
+    /// Checks that the ledger lists an endpoint with the id of the peer on
+    /// this connection. If not, returns the reason to close the connection.
     ///
-    /// The peer is only ever what its endpoint id says: iroh authenticated
-    /// that at the handshake. Whether that endpoint is a node of this
-    /// cluster is ordinary ledger state, so the answer is only as current
-    /// as this node's head, and is read once — a node delisted mid-
-    /// connection keeps the connection it has until it drops, exactly as
-    /// the far side's own listing decides what it dials.
+    /// The identity of the peer is its endpoint id only: iroh authenticated
+    /// it at the handshake. Whether that endpoint is a node of this cluster
+    /// is ordinary ledger state. Thus the result is only as current as the
+    /// head of this node. The check reads the ledger once: if a node is
+    /// delisted during a connection, it keeps that connection until the
+    /// connection drops. This is the same as on the other side, where the
+    /// listing of that side controls what it dials.
     ///
-    /// A ledger that cannot be read refuses: a membership check that
-    /// passes when it cannot tell is not a membership check.
+    /// If the ledger cannot be read, the check refuses the peer: a
+    /// membership check that passes when it cannot decide is not a
+    /// membership check.
     async fn member(server: &ServerHandle, conn: &Connection) -> Result<(), CloseReason> {
         let remote = conn.remote_id();
         let listed = server.peer_addresses().await.map_err(|e| {
@@ -306,11 +317,12 @@ impl PeerIngress {
             })
     }
 
-    /// Serves the peer's pulls and listens for its announces until the
-    /// connection ends or a session gives grounds to close it.
+    /// Serves the pulls of the peer and receives its announces, until the
+    /// connection ends or a session gives a reason to close it.
     ///
-    /// The peer dialled us, so it is the one announcing; a head we do not
-    /// stand at is pulled back over this same connection.
+    /// The peer dialled this node, so the peer sends the announces. If the
+    /// announced head is not the head of this node, this node pulls it over
+    /// the same connection.
     async fn serve_sync(server: &ServerHandle, conn: &Connection) {
         let mut link = Link::new(conn.clone(), server.clone());
         loop {
@@ -335,7 +347,7 @@ impl PeerIngress {
     }
 }
 
-/// The server's handle on its ingress actor.
+/// The handle that the server uses for its ingress actor.
 #[derive(Debug)]
 pub(crate) struct PeerIngressHandle {
     tx: mpsc::Sender<IngressMsg>,
@@ -344,8 +356,8 @@ pub(crate) struct PeerIngressHandle {
 
 impl PeerIngressHandle {
     /// Stops accepting, closes every connection, and waits for the actor to
-    /// exit. An actor already gone is not an error: it stopped for a reason
-    /// of its own, and the outcome is the same.
+    /// exit. If the actor is already gone, this is not an error: the actor
+    /// stopped for its own reason, and the outcome is the same.
     pub(crate) async fn shutdown(self) {
         let (send, recv) = Responder::channel();
         let _ = self.tx.send(IngressMsg::Shutdown(send)).await;
@@ -357,7 +369,7 @@ impl PeerIngressHandle {
         }
     }
 
-    /// How many peer connections are being served right now.
+    /// The number of peer connections that are served now.
     pub(crate) async fn connections(&self) -> Result<usize, ()> {
         let (send, recv) = Responder::channel();
         let _ = self.tx.send(IngressMsg::Connections(send)).await;

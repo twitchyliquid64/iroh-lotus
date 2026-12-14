@@ -1,12 +1,14 @@
-//! The chain page: the canonical chain the daemon holds, one stanza per
+//! The chain page. It shows the canonical chain of the daemon, one stanza per
 //! envelope, as `lotusctl chain` prints it.
 //!
-//! Newest first, since the page is opened to see what has been happening:
-//! the head at the top, the oldest envelope shown at the bottom, marked
-//! `root` when it is the oldest the node still holds. The walk is bounded
-//! as `lotusctl chain` bounds it — at most so many envelopes, or only what
-//! the node stored within a window — and both bounds ride in the query
-//! string, so a bounded view is a URL like any other.
+//! The newest envelope is first, because a user opens the page to see recent
+//! changes. The head is at the top and the oldest shown envelope is at the
+//! bottom. If that envelope is the oldest that the node still holds, it has
+//! the mark `root`. The walk has the same limits as `lotusctl chain`:
+//!  - a maximum number of envelopes, or
+//!  - only the envelopes that the node stored within a time window.
+//!
+//! Both limits are in the query string, so a limited view has a normal URL.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -22,29 +24,30 @@ use maud::{Markup, html};
 
 use crate::{Error, Location, json, view};
 
-/// Where the chain is shown.
+/// The URL of the chain page.
 pub const CHAIN_URL: &str = "/chain";
 
-/// How many envelopes the page shows when the URL does not say.
+/// The number of envelopes that the page shows if the URL does not specify a limit.
 const DEFAULT_LIMIT: u32 = 100;
 
-/// How many characters of a written value a stanza shows.
+/// The number of characters of a written value that a stanza shows.
 const PREVIEW_WIDTH: usize = 96;
 
-/// How much of the chain the page asks for: the two bounds of a
+/// The part of the chain that the page requests: the two bounds of a
 /// [`ChainWalk`], as the query string spells them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Walk {
-    /// At most this many envelopes back from the head; `None` for all the
-    /// node holds.
+    /// The maximum number of envelopes back from the head. `None` for all the
+    /// envelopes that the node holds.
     limit: Option<u32>,
-    /// Only what the node stored within this window.
+    /// Only the envelopes that the node stored within this window.
     since: Option<Duration>,
 }
 
 impl Walk {
-    /// Reads the bounds off the query string. A `limit` key left out shows
-    /// the newest [`DEFAULT_LIMIT`]; present and empty, it means all.
+    /// Reads the bounds from the query string. If the `limit` key is absent,
+    /// the page shows the newest [`DEFAULT_LIMIT`] envelopes. If the key is
+    /// present and empty, the page shows all envelopes.
     pub fn parse(limit: Option<&str>, since: Option<&str>) -> Result<Self, Error> {
         let limit = match limit.map(str::trim) {
             None => Some(DEFAULT_LIMIT),
@@ -60,7 +63,7 @@ impl Walk {
         Ok(Self { limit, since })
     }
 
-    /// What to ask the daemon for.
+    /// The request to send to the daemon.
     pub fn request(&self) -> ChainWalk {
         let walk = self.limit.map_or_else(ChainWalk::default, |limit| {
             ChainWalk::default().with_limit(limit)
@@ -93,7 +96,7 @@ fn parse_window(text: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("`{text}` is a longer window than any log covers"))
 }
 
-/// A window in its largest whole unit, for the form to show back.
+/// A window in its largest whole unit, for the form to show.
 fn window(duration: Duration) -> String {
     let secs = duration.as_secs();
     [(86_400, "d"), (3_600, "h"), (60, "m")]
@@ -105,8 +108,8 @@ fn window(duration: Duration) -> String {
         )
 }
 
-/// The chain page: `frames`, as the daemon sent them for `walk`, head
-/// first, between the ends `range` names.
+/// The chain page: `frames`, as the daemon sent them for `walk`, head first.
+/// `range` names the ends of the chain.
 pub fn pane(walk: &Walk, range: &ChainRange, frames: &[EnvelopeFrame]) -> Markup {
     let shown: HashSet<_> = frames.iter().map(|frame| frame.digest).collect();
     let count = frames.len();
@@ -130,7 +133,7 @@ pub fn pane(walk: &Walk, range: &ChainRange, frames: &[EnvelopeFrame]) -> Markup
     }
 }
 
-/// The form that bounds the walk, showing the bounds in force.
+/// The form that sets the bounds of the walk. It shows the current bounds.
 fn bounds(walk: &Walk) -> Markup {
     html! {
         form.bounds hx-get=(CHAIN_URL) hx-push-url="true" action=(CHAIN_URL) method="get" {
@@ -148,7 +151,7 @@ fn bounds(walk: &Walk) -> Markup {
     }
 }
 
-/// One envelope: digest and marks, what it does, then a field per line.
+/// One envelope: the digest and marks, a summary, then one field per line.
 fn stanza(frame: &EnvelopeFrame, range: &ChainRange, shown: &HashSet<EnvelopeDigest>) -> Markup {
     let envelope = &frame.envelope;
     let msg = envelope.payload();
@@ -188,13 +191,13 @@ fn stanza(frame: &EnvelopeFrame, range: &ChainRange, shown: &HashSet<EnvelopeDig
     }
 }
 
-/// The id an envelope's stanza sits under, so a `prev` can point at it.
+/// The HTML id of the stanza of an envelope, so that a `prev` can link to it.
 fn anchor(digest: &EnvelopeDigest) -> String {
     format!("e-{}", view::short(digest))
 }
 
-/// A digest in short, the whole a hover away, linking to its stanza when
-/// the page shows one.
+/// A short digest. A hover shows the full digest. It links to its stanza if
+/// the page shows that stanza.
 fn digest(digest: &EnvelopeDigest, shown: &HashSet<EnvelopeDigest>) -> Markup {
     let full = digest.to_hex();
     html! {
@@ -208,7 +211,7 @@ fn digest(digest: &EnvelopeDigest, shown: &HashSet<EnvelopeDigest>) -> Markup {
     }
 }
 
-/// When the log first saw the envelope, on the daemon's clock, in UTC.
+/// The time when the log first saw the envelope, by the clock of the daemon, in UTC.
 fn stored(at: Option<DateTime<Utc>>) -> Markup {
     html! {
         @match at {
@@ -220,7 +223,7 @@ fn stored(at: Option<DateTime<Utc>>) -> Markup {
     }
 }
 
-/// How the daemon scored the signatures.
+/// The result of the signature verification by the daemon.
 fn status(status: &VerificationStatus) -> Markup {
     html! {
         @match status {
@@ -235,8 +238,8 @@ fn status(status: &VerificationStatus) -> Markup {
     }
 }
 
-/// A one-line summary of what the message does, the namespace and path
-/// each a link to where it is browsed.
+/// A one-line summary of what the message does. The namespace and the path
+/// each link to the page that shows them.
 fn describe(msg: &Msg) -> Markup {
     html! {
         @match msg {
@@ -277,9 +280,9 @@ fn inside(key: &NamespaceKey, path: &SubkeyPath) -> Markup {
     html! { (view::link(&to, &path.to_string())) " in " (namespace(key)) }
 }
 
-/// What the message carries beyond its summary: the value it writes, or
-/// the shape of what it removes. Nothing for messages the summary says
-/// all of.
+/// The content of the message that the summary does not show: the value
+/// that it writes, or the shape of what it removes. Empty for messages that
+/// the summary describes completely.
 fn detail(msg: &Msg) -> Markup {
     html! {
         @match msg {
@@ -320,7 +323,7 @@ fn value(label: &str, value: &Value) -> Markup {
     }
 }
 
-/// The bounds an increment clamps to, where it has any.
+/// The bounds that an increment clamps to, if it has bounds.
 fn clamp(op: &IncrementDecrement) -> Markup {
     let bounds: Vec<_> = [
         op.min.map(|min| format!("at least {min}")),
@@ -337,8 +340,8 @@ fn clamp(op: &IncrementDecrement) -> Markup {
     }
 }
 
-/// One condition of a delete predicate: where it looks, and what it must
-/// find there.
+/// One condition of a delete predicate: the path that it examines, and the
+/// value that it must find there.
 fn condition(matches: &Match) -> Markup {
     let at = matches
         .path

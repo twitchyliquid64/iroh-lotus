@@ -1,9 +1,9 @@
 //! The pages, as HTML.
 //!
-//! One document: a sidebar of namespaces beside the main pane. Every link
-//! and form in it asks for the pane alone (`hx-target` is inherited from
-//! `body`, htmx 4 inheriting nothing on its own) and the pane's answer
-//! carries the sidebar out of band, so both are always read at one head.
+//! One document: a sidebar of namespaces beside the main pane. Each link and
+//! form in it requests only the pane. `hx-target` is inherited from `body`,
+//! because htmx 4 inherits nothing implicitly. The response for the pane
+//! contains the sidebar out of band, so both are always read at the same head.
 
 use axum::http::StatusCode;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,39 +19,40 @@ use crate::{
     peers,
 };
 
-/// Where the embedded htmx build is served.
+/// The URL of the embedded htmx build.
 pub const HTMX_URL: &str = "/static/htmx.min.js";
-/// Where the stylesheet is served.
+/// The URL of the stylesheet.
 pub const STYLE_URL: &str = "/static/style.css";
 
-/// Where a namespace is created from the home pane.
+/// The URL that the home pane posts to, to create a namespace.
 pub const CREATE_URL: &str = "/ns";
 
-/// How many characters of a value a listing shows.
+/// The number of characters of a value that a listing shows.
 const PREVIEW_WIDTH: usize = 72;
 
-/// How much of a digest is shown; the rest is a hover away.
+/// The number of characters of a digest to show. A hover shows the full digest.
 const SHORT_DIGEST: usize = 12;
 
-/// What the ledger's own namespaces begin with: hidden until asked for.
+/// The prefix of the internal namespaces of the ledger. The sidebar hides them
+/// until the user asks to see them.
 const INTERNAL_PREFIX: &str = "_lotus";
 
 /// The namespace list beside every page.
 #[derive(Debug)]
 pub enum Sidebar {
-    /// What the ledger holds, at the head it was listed at.
+    /// The namespaces in the ledger, and the head at which they were listed.
     Listed {
         head: EnvelopeDigest,
         namespaces: Vec<NamespaceEntry>,
     },
-    /// The list could not be read; why, for a person.
+    /// The list could not be read. The text tells a person why.
     Unavailable(String),
 }
 
-/// What the pane shows, marked in the sidebar.
+/// The item that the pane shows. The sidebar marks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Active<'a> {
-    /// Nothing the sidebar lists: home, or a failure before any page.
+    /// No item in the sidebar: the home pane, or a failure before any page.
     Nothing,
     /// A location inside this namespace.
     Namespace(&'a NamespaceKey),
@@ -61,7 +62,7 @@ pub enum Active<'a> {
     Peers,
 }
 
-/// One page: what fills each part of the document.
+/// One page: the content of each part of the document.
 #[derive(Debug)]
 pub struct Page<'a> {
     pub sidebar: &'a Sidebar,
@@ -82,12 +83,12 @@ pub fn document(page: Page<'_>) -> Markup {
                 link rel="stylesheet" href=(STYLE_URL);
                 script src=(HTMX_URL) {}
             }
-            // Inherited by every link and form: all of them swap the pane.
+            // All links and forms inherit this, so all of them swap the pane.
             body hx-target:inherited="#main" {
                 div.shell {
-                    // The toggle sits outside the swapped nav, so it keeps
-                    // its state as the pages change; the stylesheet hides
-                    // the internal rows off it.
+                    // The toggle is outside the swapped nav, so it keeps its
+                    // state when the page changes. The stylesheet uses the
+                    // toggle to hide the internal rows.
                     aside.side {
                         a.brand href="/" hx-get="/" hx-push-url="true" { "lotus" }
                         label.toggle {
@@ -103,8 +104,8 @@ pub fn document(page: Page<'_>) -> Markup {
     }
 }
 
-/// The pane alone, for htmx to swap in — the title to take, and the
-/// sidebar to put in place out of band.
+/// Only the pane, for htmx to swap in. It includes the title, and the sidebar
+/// for htmx to replace out of band.
 pub fn fragment(page: Page<'_>) -> Markup {
     html! {
         title { (page.title) }
@@ -140,7 +141,7 @@ fn sidebar(sidebar: &Sidebar, active: Active<'_>, swap_oob: Option<&str>) -> Mar
                     p.error { (why) }
                 }
             }
-            // Apart from the namespaces, at the bottom: what is not one.
+            // Pages that are not namespaces, at the bottom and apart from them.
             ul.tools {
                 li.active[active == Active::Chain] {
                     a href=(chain::CHAIN_URL) hx-get=(chain::CHAIN_URL) hx-push-url="true" { "Chain" }
@@ -156,13 +157,13 @@ fn sidebar(sidebar: &Sidebar, active: Active<'_>, swap_oob: Option<&str>) -> Mar
     }
 }
 
-/// A link that browses to `to`, whether or not script is on.
+/// A link to `to` that works with or without JavaScript.
 pub fn link(to: &Location, label: &str) -> Markup {
     let url = to.url();
     html! { a href=(url) hx-get=(url) hx-push-url="true" { (label) } }
 }
 
-/// The first characters of a digest, enough to tell it apart on a page.
+/// The first characters of a digest. They are sufficient to identify it on a page.
 pub fn short(digest: &EnvelopeDigest) -> String {
     digest
         .to_hex()
@@ -172,7 +173,7 @@ pub fn short(digest: &EnvelopeDigest) -> String {
         .collect()
 }
 
-/// The pane before any namespace is picked.
+/// The pane before the user selects a namespace.
 pub fn home(notice: Option<&str>) -> Markup {
     html! {
         section.home {
@@ -191,7 +192,7 @@ pub fn home(notice: Option<&str>) -> Markup {
     }
 }
 
-/// The way to `location`, each step a link but the last.
+/// The breadcrumb trail to `location`. Each step is a link, except the last.
 fn crumbs(location: &Location) -> Markup {
     let crumbs: Vec<_> = location.crumbs().collect();
     let (here, before) = crumbs
@@ -210,9 +211,9 @@ fn crumbs(location: &Location) -> Markup {
     }
 }
 
-/// What `location` holds, and the forms that change it. Where the
-/// namespace's schema speaks of the location — `known` — the page says
-/// what it says, and the forms are typed by it.
+/// The value at `location`, and the forms that change it. If the schema of the
+/// namespace describes the location (`known`), the page shows the description,
+/// and the schema sets the types of the forms.
 pub fn value_pane(
     location: &Location,
     at: &ValueAt,
@@ -233,8 +234,8 @@ pub fn value_pane(
             None => (missing(location, schema)),
             Some(value @ Value::Map(held)) => {
                 @if let Some(Kind::Struct { fields, required }) = schema.map(Schema::kind) {
-                    // A struct's keys are the schema's: each is listed,
-                    // set or not, and there is none to add.
+                    // The schema sets the keys of a struct. Each key is
+                    // listed, set or not, and the user cannot add keys.
                     (struct_fields(location, held, fields, required))
                     (set_password(location))
                 } @else {
@@ -246,7 +247,7 @@ pub fn value_pane(
                 (moving(location, known))
             }
             Some(value @ Value::Array(items)) => {
-                // An index past `u32` is one no path can address, so no link.
+                // A path cannot address an index above `u32`, so it gets no link.
                 (entries(location, items.iter().enumerate().filter_map(|(i, value)| {
                     u32::try_from(i).ok().map(|i| (Subkey::Index(i), value))
                 })))
@@ -274,12 +275,12 @@ pub fn value_pane(
     }
 }
 
-/// What the schema says of the location: its type and restrictions, what
-/// it is for, and what each entry inside is held to.
+/// What the schema declares for the location: its type and restrictions, its
+/// description, and the schema of each entry inside it.
 fn schema_note(known: &Known<'_>) -> Markup {
     let schema = known.schema;
     let entry = known::entry(schema).filter(|entry| !matches!(entry.kind(), Kind::Any));
-    // An `any` nobody described says nothing worth a line.
+    // An `any` without a description gives no useful information, so it gets no line.
     let silent = matches!(schema.kind(), Kind::Any) && schema.description().is_none();
     html! {
         @if !silent {
@@ -306,8 +307,8 @@ fn schema_note(known: &Known<'_>) -> Markup {
     }
 }
 
-/// A struct's fields as its schema declares them, one row each whether
-/// or not it is set, then whatever else the map holds.
+/// The fields of a struct as its schema declares them, one row each, set or
+/// not set. Then all other entries of the map.
 fn struct_fields(
     location: &Location,
     held: &BTreeMap<String, Value>,
@@ -357,7 +358,7 @@ fn struct_fields(
     }
 }
 
-/// The button that deletes the entry a listing's row shows.
+/// The button that deletes the entry in a row of a listing.
 fn delete_row(child: &Location) -> Markup {
     html! {
         button.danger.small hx-delete=(child.url()) hx-confirm=(format!("Delete {child}?")) {
@@ -366,8 +367,8 @@ fn delete_row(child: &Location) -> Markup {
     }
 }
 
-/// Renaming and deleting, as far as the schema lets the value move: a
-/// struct's field keeps its name, and a required one stays.
+/// The rename and delete controls, as far as the schema permits. A field of a
+/// struct cannot be renamed, and a required field cannot be deleted.
 fn moving(location: &Location, known: Option<&Known<'_>>) -> Markup {
     html! {
         @if known.is_none_or(Known::renamable) { (rename(location)) }
@@ -379,7 +380,7 @@ fn moving(location: &Location, known: Option<&Known<'_>>) -> Markup {
     }
 }
 
-/// A listing of a container's entries, one link each.
+/// A listing of the entries of a container, one link each.
 fn entries<'a>(location: &Location, entries: impl Iterator<Item = (Subkey, &'a Value)>) -> Markup {
     let rows: Vec<_> = entries.collect();
     html! {
@@ -404,7 +405,7 @@ fn entries<'a>(location: &Location, entries: impl Iterator<Item = (Subkey, &'a V
     }
 }
 
-/// The value's kind, and how much of it there is.
+/// The kind of the value, and its size.
 fn kind(value: &Value) -> String {
     match value {
         Value::String(_) => "string".into(),
@@ -416,7 +417,7 @@ fn kind(value: &Value) -> String {
     }
 }
 
-/// The JSON editor every form writes through; `current` prefills it.
+/// The JSON editor that each form uses. `current` is its initial content.
 fn value_field(name: &str, current: Option<&Value>, placeholder: &str) -> Markup {
     let text = current.map(json::pretty).unwrap_or_default();
     let rows = text.lines().count().clamp(3, 24);
@@ -428,9 +429,10 @@ fn value_field(name: &str, current: Option<&Value>, placeholder: &str) -> Markup
     }
 }
 
-/// Adds an entry to a map — `keyed` names the form — or appends to an
-/// array. Where `schema`, the container's, types its entries, the form is
-/// laid out in the page and typed by it; otherwise it is JSON, folded away.
+/// Adds an entry to a map (`keyed` names the form), or appends to an array.
+/// `schema` is the schema of the container. If it sets the type of the
+/// entries, the form is open in the page and typed by it. If not, the form is
+/// a JSON editor in a closed section.
 fn add_entry(location: &Location, schema: Option<&Schema>, keyed: Option<&str>) -> Markup {
     let title = keyed.unwrap_or("Append item");
     let key = html! {
@@ -466,8 +468,8 @@ fn add_entry(location: &Location, schema: Option<&Schema>, keyed: Option<&str>) 
     }
 }
 
-/// Adds to an integer without retyping it — a counter bumped, a quota
-/// eased — negative to take from it.
+/// Adds to an integer without a new value typed in, for example to increase a
+/// counter or a quota. A negative number subtracts.
 fn increment(location: &Location) -> Markup {
     html! {
         details.increment {
@@ -483,9 +485,9 @@ fn increment(location: &Location) -> Markup {
     }
 }
 
-/// Moves a map entry to another key, its value untouched; nothing, where
-/// `location` is not one. The value is carried as the ledger holds it,
-/// so an entry holding a trusted key can be renamed though not edited.
+/// Moves a map entry to another key, and does not change its value. Empty if
+/// `location` is not a map entry. The value is copied as the ledger holds it,
+/// so an entry that contains a trusted key can be renamed but not edited.
 fn rename(location: &Location) -> Markup {
     html! {
         @if let Some(key) = location.map_key() {
@@ -500,15 +502,15 @@ fn rename(location: &Location) -> Markup {
     }
 }
 
-/// Sets the password of the user whose `auth.users` entry `location` is;
-/// nothing, where it is not one. The server hashes it before writing.
+/// Sets the password of the user if `location` is an entry in `auth.users`.
+/// Empty if it is not. The server hashes the password before it writes it.
 fn set_password(location: &Location) -> Markup {
     html! {
         @if let Some(user) = location.auth_user() {
             details.password {
                 summary { "Set password" }
                 form hx-patch=(location.url()) {
-                    // The username lets a password manager file it.
+                    // A password manager uses the username to store the password.
                     input type="hidden" name="username" value=(user) autocomplete="username";
                     label {
                         "New password"
@@ -553,8 +555,9 @@ fn delete(location: &Location) -> Markup {
     }
 }
 
-/// Nothing is held at `location`: say so, and offer to put something
-/// there, typed by `schema` where it types what goes there.
+/// No value exists at `location`. The pane says so, and shows a form to
+/// create a value. If `schema` sets the type of the value, it sets the type
+/// of the form.
 fn missing(location: &Location, schema: Option<&Schema>) -> Markup {
     html! {
         @if location.is_root() {
@@ -572,7 +575,7 @@ fn missing(location: &Location, schema: Option<&Schema>) -> Markup {
     }
 }
 
-/// A failure, in the pane, with the way back where there is one.
+/// A failure in the pane, with breadcrumbs back if there is a location.
 pub fn error_pane(location: Option<&Location>, status: StatusCode, message: &str) -> Markup {
     html! {
         @if let Some(location) = location { (crumbs(location)) }
@@ -583,8 +586,8 @@ pub fn error_pane(location: Option<&Location>, status: StatusCode, message: &str
     }
 }
 
-/// A failure before any page could be drawn: the document around an
-/// error pane, with no ledger to list beside it.
+/// A failure before any page could be drawn: the document with an error
+/// pane, and no ledger list beside it.
 pub fn bare(status: StatusCode, message: &str) -> Markup {
     let sidebar = Sidebar::Unavailable("Not read.".into());
     document(Page {

@@ -1,25 +1,29 @@
-//! The address-publishing actor: keeps this node's own `cluster-nodes`
-//! listing in step with where its endpoint is actually reachable.
+//! The address-publishing actor. It keeps the `cluster-nodes` listing of
+//! this node the same as the address where its endpoint is reachable.
 //!
-//! The counterpart of [`peer_egress`](crate::peer_egress), which reads the
-//! listings; this is the only thing that writes one for the node itself.
+//! [`peer_egress`](crate::peer_egress) reads the listings. This actor is
+//! the only component that writes the listing of this node.
 //!
-//! Level-triggered, like the egress. Every wake — the endpoint's address
-//! moving, the listing moving under us (a reorg, another node rewriting
-//! it), the trusted key set changing so a write that could not carry
-//! before may now — ends in the same step: hand the mainloop the address
-//! the endpoint reports now and let [`Core::advertise`](crate::Core::advertise)
-//! compare it with the ledger and write only when they differ. A wake
-//! with nothing behind it costs one read.
+//! The actor is level-triggered, like the egress. These events wake it:
+//!  - The address of the endpoint changes.
+//!  - The listing changes in the ledger (a reorg, or another node rewrites it).
+//!  - The trusted key set changes, so a write that failed before can
+//!    possibly succeed now.
 //!
-//! An endpoint's address flaps: every interface or relay event moves it,
-//! and every publish is a signed envelope on a permanent chain. So a wake
-//! arms a settle timer rather than publishing at once, and the publish
-//! takes whatever the address is when the timer fires. The actor never
-//! awaits the mainloop — not its loop, and not the subscribing it does
-//! before that loop: on shutdown, and for a status query, the mainloop
-//! awaits *this* — so the publish runs on a task of its own and posts
-//! its outcome back here.
+//! Every wake ends in the same step: the actor sends the current address of
+//! the endpoint to the mainloop. [`Core::advertise`](crate::Core::advertise)
+//! compares it with the ledger and writes only if they are different. A
+//! wake that finds no change costs one read.
+//!
+//! The address of an endpoint changes frequently: each interface or relay
+//! event changes it. Each publish is a signed envelope on a permanent chain.
+//! Thus a wake starts a settle timer and does not publish immediately. When
+//! the timer fires, the publish uses the address at that time.
+//!
+//! The actor never awaits the mainloop, in its loop or in the subscription
+//! before the loop, because the mainloop awaits *this actor* on shutdown
+//! and for a status query. Thus the publish runs on its own task and sends
+//! its outcome back to the actor.
 
 use std::{fmt, pin::Pin, time::Duration};
 
@@ -41,31 +45,33 @@ use crate::{
     server::WeakServerHandle,
 };
 
-/// How long the address is left to settle after it moves before it is
-/// published. Every publish is a signed envelope on a permanent chain, so
-/// this errs long: a connection that flaps for a minute costs one
-/// envelope, not one per flap. Peers still reach a node whose listing is
-/// stale meanwhile by its endpoint id, through discovery.
+/// The time that the address must stay the same after a change before it
+/// is published. Each publish is a signed envelope on a permanent chain, so
+/// this time is long: a connection that is unstable for a minute costs one
+/// envelope, not one envelope for each change. During this time, peers
+/// can still find a node with a stale listing by its endpoint id, through
+/// discovery.
 pub const DEFAULT_SETTLE: Duration = Duration::from_secs(60);
 
-/// Where this node's listing stands, as far as the actor knows.
+/// The status of the listing of this node, as known to the actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishState {
-    /// Nothing has been compared yet.
+    /// No comparison has been done yet.
     Unchecked,
-    /// The ledger lists the address the endpoint reports.
+    /// The ledger lists the address that the endpoint reports.
     Published,
-    /// The address moved; a publish is due once it settles, or under way.
+    /// The address changed. A publish is in progress, or will start when
+    /// the address settles.
     Pending,
-    /// The ledger does not list this node, so there is nothing to keep.
+    /// The ledger does not list this node, so there is no listing to keep.
     NotListed,
-    /// The ledger lists this node under another endpoint id, so the
-    /// listing is not this endpoint's to keep.
+    /// The ledger lists this node under another endpoint id, so this
+    /// endpoint does not keep the listing.
     OtherEndpoint(iroh::EndpointId),
     /// The listing is stale and this node cannot sign the update alone.
     CannotSign(CannotSignAlone),
-    /// The last publish failed for the reason given; it is retried on the
-    /// next wake.
+    /// The last publish failed for the given reason. The actor tries again
+    /// on the next wake.
     Failed(String),
 }
 
@@ -89,19 +95,19 @@ impl fmt::Display for PublishState {
 enum PublishMsg {
     Shutdown(Responder<(), ()>),
     State(Responder<PublishState, ()>),
-    /// The publish task's trip to the mainloop came back.
+    /// The publish task received the result from the mainloop.
     Landed(Result<Advertised, AdvertiseError>),
 }
 
 /// The address-publishing actor, before it is spawned.
 ///
-/// Generic over the watcher rather than taking an [`iroh::Endpoint`], so
-/// what the endpoint reports can be stood in for.
+/// Generic over the watcher, not an [`iroh::Endpoint`], so that a test can
+/// replace the addresses that the endpoint reports.
 #[derive(Debug)]
 pub(crate) struct AddrPublish<W> {
     addr: W,
     server: WeakServerHandle,
-    /// This node's own id — the entry it keeps.
+    /// The id of this node. This is the key of the entry that the actor keeps.
     node: KeyId,
     settle: Duration,
 }
@@ -119,21 +125,21 @@ where
         }
     }
 
-    /// How long the address is left to settle before it is published.
+    /// The time that the address must stay the same before it is published.
     pub(crate) fn with_settle(mut self, settle: Duration) -> Self {
         self.settle = settle;
         self
     }
 
-    /// Starts the actor on its own task, returning the handle the server
-    /// drives it by.
+    /// Starts the actor on its own task. Returns the handle that the server
+    /// uses to control it.
     ///
-    /// Registers the subscription here, off the core the caller still
-    /// holds, rather than asking the mainloop for it once running: an
-    /// actor that awaits the mainloop before it serves its own channel
-    /// deadlocks against a mainloop that reaches for it first. It also
-    /// puts the subscription in place before the mainloop takes its first
-    /// message, so nothing can move underneath it.
+    /// The subscription is registered here, on the core that the caller
+    /// still holds. The actor does not ask the mainloop for it after the
+    /// start: if the actor awaits the mainloop before it serves its own
+    /// channel, and the mainloop calls the actor first, they deadlock. Also,
+    /// the subscription is in place before the mainloop receives its first
+    /// message, so no change can be missed.
     pub(crate) fn spawn(self, core: &Core) -> AddrPublishHandle {
         let ledger = core.subscribe(Self::filter(self.node));
         let (tx, rx) = mpsc::channel(8);
@@ -150,14 +156,14 @@ where
         let mut state = PublishState::Unchecked;
         let mut publish = Publish::default();
         let mut timer = Settle::default();
-        // The first check runs at once: the listing may have been stale
-        // since before this node came up.
+        // The first check runs immediately: the listing can be stale from
+        // before this node started.
         timer.arm(Duration::ZERO);
 
         loop {
             tokio::select! {
-                // Commands win over wakes, so a shutdown is not held off by
-                // an address that keeps moving.
+                // Commands have priority over wakes, so an address that
+                // changes continuously does not delay a shutdown.
                 biased;
 
                 msg = cmd.recv() => match msg {
@@ -169,7 +175,7 @@ where
                             timer.arm(self.settle);
                         }
                     }
-                    // The server dropped us: it is on its way out.
+                    // The server dropped this actor: the server is stopping.
                     None => return,
                 },
                 () = timer.fired() => {
@@ -183,20 +189,20 @@ where
                         state = PublishState::Pending;
                         timer.arm(self.settle);
                     }
-                    // The endpoint is gone; nothing will move the address again.
+                    // The endpoint is gone. The address cannot change again.
                     Err(_) => return,
                 },
                 changed = ledger.next() => match changed {
                     Some(_) => timer.arm(self.settle),
-                    // The core is gone; nothing will move the listing again.
+                    // The core is gone. The listing cannot change again.
                     None => return,
                 },
             }
         }
     }
 
-    /// The changes that wake the actor: this node's own listing, and the
-    /// trusted key set that says whether it can write one.
+    /// The changes that wake the actor: the listing of this node, and the
+    /// trusted key set, which controls whether the node can write a listing.
     fn filter(node: KeyId) -> ChangeFilter {
         let nodes = NamespaceKey::try_new(CLUSTER_NODES_KEY).expect("the reserved key is static");
         let keys = NamespaceKey::try_new(TRUSTED_KEYS_KEY).expect("the reserved key is static");
@@ -205,7 +211,8 @@ where
         ChangeFilter::path(nodes, own).and_namespace(keys)
     }
 
-    /// What a publish outcome leaves the state at, logged as it deserves.
+    /// Returns the state after a publish outcome, and logs the outcome at
+    /// the applicable level.
     fn settle_outcome(outcome: Result<Advertised, AdvertiseError>) -> PublishState {
         match outcome {
             Ok(Advertised::Unchanged) => PublishState::Published,
@@ -236,9 +243,9 @@ where
     }
 }
 
-/// The settle timer: unarmed until a wake arms it, and left alone by
-/// wakes that find it armed, so an address that never stops moving is
-/// published once per window rather than never.
+/// The settle timer. It is not armed until a wake arms it. A wake does not
+/// change a timer that is already armed. Thus an address that changes
+/// continuously is published once in each period, not never.
 #[derive(Default)]
 struct Settle(Option<Pin<Box<Sleep>>>);
 
@@ -249,8 +256,8 @@ impl Settle {
         }
     }
 
-    /// Resolves when the armed timer fires, disarming it; pends forever
-    /// while unarmed.
+    /// Resolves when the armed timer fires, and disarms it. If the timer is
+    /// not armed, never resolves.
     async fn fired(&mut self) {
         match &mut self.0 {
             Some(timer) => {
@@ -262,8 +269,9 @@ impl Settle {
     }
 }
 
-/// Coalesces trips to the mainloop: one in flight at a time, and a wake
-/// that arrives meanwhile folds into one more once it lands.
+/// Merges requests to the mainloop. Only one request is in progress at a
+/// time. All wakes that arrive during a request cause only one more
+/// request, after the current request completes.
 #[derive(Debug, Default)]
 struct Publish {
     in_flight: bool,
@@ -271,8 +279,9 @@ struct Publish {
 }
 
 impl Publish {
-    /// Sends `addr` to the mainloop, or notes that another trip is wanted
-    /// once the current one lands. Returns whether a trip was started.
+    /// Sends `addr` to the mainloop. If a request is in progress, records
+    /// that one more request is necessary after it completes. Returns
+    /// whether a request was started.
     fn request(
         &mut self,
         server: &WeakServerHandle,
@@ -291,21 +300,22 @@ impl Publish {
                 Some(server) => server.advertise(addr).await,
                 None => Err(AdvertiseError::ServerGone),
             };
-            // The actor going away is the only way this fails, and then
-            // nobody is waiting for the answer.
+            // This fails only if the actor is gone. Then no caller waits
+            // for the answer.
             let _ = tx.send(PublishMsg::Landed(outcome)).await;
         });
         true
     }
 
-    /// The trip landed; returns whether another was waiting on it.
+    /// Records that the request completed. Returns whether one more request
+    /// is necessary.
     fn landed(&mut self) -> bool {
         self.in_flight = false;
         std::mem::take(&mut self.again)
     }
 }
 
-/// The server's handle on its address-publishing actor.
+/// The handle that the server uses for its address-publishing actor.
 #[derive(Debug)]
 pub(crate) struct AddrPublishHandle {
     tx: mpsc::Sender<PublishMsg>,
@@ -313,9 +323,9 @@ pub(crate) struct AddrPublishHandle {
 }
 
 impl AddrPublishHandle {
-    /// Stops the actor and waits for it to exit. An actor already gone is
-    /// not an error: it stopped for a reason of its own, and the outcome
-    /// is the same.
+    /// Stops the actor and waits for it to exit. If the actor is already
+    /// gone, this is not an error: the actor stopped for its own reason, and
+    /// the outcome is the same.
     pub(crate) async fn shutdown(self) {
         let (send, recv) = Responder::channel();
         let _ = self.tx.send(PublishMsg::Shutdown(send)).await;
@@ -327,7 +337,7 @@ impl AddrPublishHandle {
         }
     }
 
-    /// Where this node's listing stands.
+    /// The status of the listing of this node.
     pub(crate) async fn state(&self) -> Result<PublishState, ()> {
         let (send, recv) = Responder::channel();
         let _ = self.tx.send(PublishMsg::State(send)).await;

@@ -1,15 +1,16 @@
-//! The ticket: one word that says which volume to mount and where the
-//! filer serving it is.
+//! The ticket: one word that gives the volume to mount and the address of
+//! the filer that serves it.
 //!
-//! It carries no secret. Holding one permits nothing: the filer admits a
-//! client by its endpoint id, which the ledger must list. A ticket only
-//! saves a client from needing the ledger to find the filer, and is only
-//! as good as the address it was written with: a filer that moves, or a
-//! volume another filer takes over, leaves it behind. A client beside a
-//! lotusd finds the filer in the ledger instead, on every dial.
+//! A ticket contains no secret, and it gives no permission. The filer
+//! accepts a client by its endpoint id, which the ledger must list. A ticket
+//! only lets a client find the filer without the ledger. The ticket is only
+//! correct while its address is correct. If the filer moves, or a different
+//! filer takes over the volume, the ticket becomes out of date. A client
+//! that runs next to a lotusd does not use a ticket. It finds the filer in
+//! the ledger before each dial.
 //!
-//! As text it is [`PREFIX`] followed by the canonical CBOR of the body in
-//! unpadded base32, lower case — the shape of a lotus invite.
+//! As text, a ticket is [`PREFIX`] followed by the canonical CBOR of the
+//! body in unpadded lowercase base32. A lotus invite has the same format.
 
 use core::{fmt, str::FromStr};
 
@@ -19,20 +20,21 @@ use filer_proto::VolumeName;
 use iroh::EndpointAddr;
 use wire::msg::{AddrError, Value};
 
-/// What every ticket starts with: what it is, and the version of its body.
+/// The start of each ticket: the type of the text, and the version of the body.
 pub const PREFIX: &str = "lotusfs1";
 
-/// Which volume to mount, and where the filer serving it is.
+/// The volume to mount, and the address of the filer that serves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
     pub volume: VolumeName,
-    /// The filer's endpoint id, and where it was reachable when the ticket
-    /// was made. The id is what matters; the addresses are a head start.
+    /// The endpoint id of the filer, and its addresses when the ticket was
+    /// made. The id is necessary. The addresses only make the first dial
+    /// faster.
     pub filer: EndpointAddr,
 }
 
-/// The ticket as it is encoded. The address is spelled as the ledger
-/// spells one, so the two cannot drift apart.
+/// The encoded ticket. The address uses the same format as the ledger, so
+/// the two formats always agree.
 #[derive(Cbor)]
 struct Body {
     #[cbor(key = 1)]
@@ -41,7 +43,7 @@ struct Body {
     filer: Value,
 }
 
-/// Why text is not a ticket, or a ticket could not be written.
+/// The reason why text is not a ticket, or why a ticket could not be written.
 #[derive(Debug, thiserror::Error)]
 pub enum TicketError {
     #[error("not a ticket: it does not start with `{PREFIX}`")]
@@ -96,8 +98,8 @@ impl FromStr for Ticket {
 }
 
 impl fmt::Display for Ticket {
-    /// The volume and the filer, for a person; [`encode`](Self::encode)
-    /// gives the ticket itself.
+    /// Shows the volume and the filer to a person. To get the ticket itself,
+    /// use [`encode`](Self::encode).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} on {}", self.volume, self.filer.id.fmt_short())
     }

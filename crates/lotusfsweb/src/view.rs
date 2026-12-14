@@ -1,11 +1,13 @@
 //! The pages, as HTML.
 //!
-//! One document: a sidebar of volumes beside the main pane. Every link
-//! and form in it asks for the pane alone (`hx-target` is inherited from
-//! `body`, htmx 4 inheriting nothing on its own) and the pane's answer
-//! carries the sidebar out of band. Two things go around htmx: a file's
-//! contents, which are no page, and an upload, which outlasts the time
-//! htmx gives a request.
+//! There is one document: a sidebar of volumes next to the main pane. Each
+//! link and form in it requests only the pane. (`hx-target` is inherited
+//! from `body`, because htmx 4 does not inherit attributes by default.) The
+//! response for the pane also contains the sidebar, out of band. Two things
+//! do not use htmx:
+//!  - The contents of a file, because they are not a page.
+//!  - An upload, because it can take longer than the time that htmx gives
+//!    a request.
 
 use axum::http::StatusCode;
 use chrono::DateTime;
@@ -17,31 +19,31 @@ use maud::{DOCTYPE, Markup, html};
 
 use crate::{Place, raw, upload};
 
-/// Where the embedded htmx build is served.
+/// The URL of the embedded htmx build.
 pub const HTMX_URL: &str = "/static/htmx.min.js";
-/// Where the stylesheet is served.
+/// The URL of the stylesheet.
 pub const STYLE_URL: &str = "/static/style.css";
 
-/// The form field a new directory, or a new name, is typed in.
+/// The form field for the name of a new directory, or for a new name.
 pub const NAME: &str = "name";
 
-/// One page: what fills each part of the document.
+/// One page: the contents of each part of the document.
 #[derive(Debug)]
 pub struct Page<'a> {
-    /// Every volume served, in name order.
+    /// All served volumes, in name order.
     pub volumes: Vec<&'a VolumeName>,
-    /// The volume the pane is about, marked in the sidebar.
+    /// The volume that the pane shows. The sidebar marks it.
     pub active: Option<&'a VolumeName>,
     pub title: String,
     pub pane: Markup,
 }
 
-/// What a place on a volume turned out to hold.
+/// The contents of a place on a volume.
 #[derive(Debug)]
 pub enum Held {
     Dir(Vec<DirEntry>),
     File {
-        /// The contents, where they are short and text.
+        /// The contents, if they are short and are text.
         preview: Option<String>,
     },
     Symlink {
@@ -49,7 +51,7 @@ pub enum Held {
     },
 }
 
-/// The whole document.
+/// The full document.
 pub fn document(page: Page<'_>) -> Markup {
     html! {
         (DOCTYPE)
@@ -61,7 +63,7 @@ pub fn document(page: Page<'_>) -> Markup {
                 link rel="stylesheet" href=(STYLE_URL);
                 script src=(HTMX_URL) {}
             }
-            // Inherited by every link and form: all of them swap the pane.
+            // All links and forms inherit this, so all of them swap the pane.
             body hx-target:inherited="#main" {
                 div.shell {
                     aside.side {
@@ -75,8 +77,8 @@ pub fn document(page: Page<'_>) -> Markup {
     }
 }
 
-/// The pane alone, for htmx to swap in — the title to take, and the
-/// sidebar to put in place out of band.
+/// Only the pane, for htmx to swap in. It also contains the title to use,
+/// and the sidebar to replace out of band.
 pub fn fragment(page: Page<'_>) -> Markup {
     html! {
         title { (page.title) }
@@ -100,14 +102,14 @@ fn sidebar(volumes: &[&VolumeName], active: Option<&VolumeName>, swap_oob: Optio
     }
 }
 
-/// A link that browses to `to`, whether or not script is on.
+/// A link that goes to `to`. It works with and without script.
 fn link(to: &Place, label: &str) -> Markup {
     let url = to.url();
     html! { a href=(url) hx-get=(url) hx-push-url="true" { (label) } }
 }
 
-/// The pane before any volume is picked. `id` is the endpoint id the
-/// filers know this server by.
+/// The pane before the user selects a volume. `id` is the endpoint id by
+/// which the filers identify this server.
 pub fn home(id: &str) -> Markup {
     html! {
         section.home {
@@ -122,7 +124,7 @@ pub fn home(id: &str) -> Markup {
     }
 }
 
-/// The way to `place`, each step a link but the last.
+/// The path to `place`. Each step is a link, except the last step.
 fn crumbs(place: &Place) -> Markup {
     let crumbs: Vec<_> = place.crumbs().collect();
     let (here, before) = crumbs.split_last().expect("a place's crumbs end on itself");
@@ -139,8 +141,8 @@ fn crumbs(place: &Place) -> Markup {
     }
 }
 
-/// What `place` holds, and — where the filer lets this client write — the
-/// forms that change it.
+/// The contents of `place`. If the filer lets this client write, it also
+/// shows the forms that change the place.
 pub fn place_pane(
     place: &Place,
     attr: &Attr,
@@ -174,7 +176,8 @@ pub fn place_pane(
             Held::File { preview } => {
                 (facts(attr))
                 p.fetch {
-                    // No htmx on these: the answer is the file, not a pane.
+                    // These do not use htmx, because the response is the file,
+                    // not a pane.
                     a href=(place.raw_url()) download=(place.name()) { "Download" }
                     @if raw::shown_as(place.name()).is_some() {
                         a href=(place.raw_url()) target="_blank" rel="noopener" { "Open" }
@@ -199,7 +202,7 @@ pub fn place_pane(
     }
 }
 
-/// A directory's entries, one row each, in name order.
+/// The entries of a directory, one row for each, in name order.
 fn listing(place: &Place, entries: &[DirEntry], writable: bool) -> Markup {
     html! {
         @if entries.is_empty() {
@@ -240,7 +243,7 @@ fn listing(place: &Place, entries: &[DirEntry], writable: bool) -> Markup {
     }
 }
 
-/// What the filer says of a file, beyond its contents.
+/// The attributes of a file from the filer, other than its contents.
 fn facts(attr: &Attr) -> Markup {
     html! {
         dl.status {
@@ -251,9 +254,9 @@ fn facts(attr: &Attr) -> Markup {
     }
 }
 
-/// Sends files into a directory. A plain form, outside htmx: a large
-/// file takes longer than htmx lets a request run, and the browser shows
-/// how far a plain one has got.
+/// Sends files into a directory. This is a plain form that does not use
+/// htmx. A large file can take longer than the time that htmx lets a request
+/// run, and the browser shows the progress of a plain form.
 fn upload_form(place: &Place) -> Markup {
     html! {
         details.add open {
@@ -282,7 +285,7 @@ fn new_directory(place: &Place) -> Markup {
     }
 }
 
-/// Gives what is at `place` another name in the directory it is in.
+/// Gives the node at `place` a different name in the same directory.
 fn rename(place: &Place) -> Markup {
     html! {
         details.rename {
@@ -306,13 +309,14 @@ fn delete(place: &Place, is_dir: bool) -> Markup {
     }
 }
 
-/// A length in bytes, to three figures.
+/// A length in bytes, with three significant figures.
 pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
     }
-    // Precision lost past 2^53 bytes is far below what three figures show.
+    // Above 2^53 bytes, some precision is lost. The loss is much smaller
+    // than three figures can show.
     let (scaled, unit) = UNITS
         .iter()
         .fold((bytes as f64, "B"), |(scaled, unit), next| {
@@ -329,8 +333,8 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
-/// A point in time to the minute, in UTC — the one zone the server and
-/// every browser agree on.
+/// A point in time to the minute, in UTC. UTC is the one time zone that is
+/// the same on the server and in all browsers.
 fn when(time: Time) -> String {
     DateTime::from_timestamp(time.secs, time.nanos).map_or_else(
         || "—".to_owned(),
@@ -338,7 +342,7 @@ fn when(time: Time) -> String {
     )
 }
 
-/// Kind and permission bits, as `lotusfs ls` writes them.
+/// The kind and permission bits, in the format of `lotusfs ls`.
 fn permissions(attr: &Attr) -> String {
     let kind = match attr.kind {
         Kind::File => '-',
@@ -348,7 +352,7 @@ fn permissions(attr: &Attr) -> String {
     format!("{kind}{:04o}", attr.mode)
 }
 
-/// A failure, in the pane, with the way back where there is one.
+/// A failure, in the pane, with a link back if there is one.
 pub fn error_pane(place: Option<&Place>, status: StatusCode, message: &str) -> Markup {
     html! {
         @if let Some(place) = place { (crumbs(place)) }
@@ -359,8 +363,8 @@ pub fn error_pane(place: Option<&Place>, status: StatusCode, message: &str) -> M
     }
 }
 
-/// A failure before any page could be drawn: the document around an
-/// error pane, with no volumes listed beside it.
+/// A failure before the server could draw a page: the document with an
+/// error pane, and no volumes in the sidebar.
 pub fn bare(status: StatusCode, message: &str) -> Markup {
     document(Page {
         volumes: Vec::new(),

@@ -1,37 +1,38 @@
-//! What can go wrong between a program and the daemon.
+//! The errors that can occur between a program and the daemon.
 
 use std::{io, path::PathBuf};
 
 use lotusd_rpc::{Failure, FailureKind};
 
-/// An error reaching the daemon, or one it reported back.
+/// An error that occurred while connecting to the daemon, or an error that
+/// the daemon reported.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// No state directory could be determined, so there is no socket to
-    /// look for.
+    /// The state directory is not known, so there is no socket to look for.
     #[error(
         "no state directory found: set {} or name the socket",
         crate::STATE_DIR_ENV
     )]
     NoStateDir,
-    /// The control socket could not be connected to.
+    /// The connection to the control socket failed.
     #[error("could not connect to the daemon at {}", path.display())]
     Connect {
-        /// The socket that was tried.
+        /// The socket of the failed connection.
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    /// The daemon was reached, and the request went wrong from there —
-    /// on the wire, or as a [`Failure`] it reported.
+    /// The connection to the daemon succeeded, and then the request failed.
+    /// The failure occurred on the wire, or the daemon reported a [`Failure`].
     #[error(transparent)]
     Rpc(#[from] lotusd_rpc::Error),
 }
 
 impl Error {
-    /// The failure the daemon reported, when that is what this is: it
-    /// understood the request and could not, or would not, serve it.
+    /// Returns the failure that the daemon reported, if this error is such a
+    /// failure. The daemon understood the request and could not, or did not,
+    /// serve it.
     pub fn failure(&self) -> Option<&Failure> {
         match self {
             Error::Rpc(lotusd_rpc::Error::Failed(failure)) => Some(failure),
@@ -39,16 +40,18 @@ impl Error {
         }
     }
 
-    /// Whether the chain refused what was asked. Asking again the same way
-    /// gets the same answer; the request itself has to change.
+    /// Tells if the chain refused the request. The same request gets the same
+    /// response again. The request must change.
     pub fn is_rejected(&self) -> bool {
         self.failure()
             .is_some_and(|failure| failure.kind == FailureKind::Rejected)
     }
 
-    /// Whether no daemon is listening at the socket: there is no socket
-    /// file (none ever ran there, or the state directory is another's) or
-    /// nothing accepts on the one there is (a daemon left it behind).
+    /// Tells if no daemon listens at the socket. This is true if:
+    ///  - there is no socket file (no daemon ran there, or the state directory
+    ///    belongs to another user), or
+    ///  - nothing accepts connections on the socket file (a daemon left it
+    ///    after it stopped).
     pub fn is_daemon_unreachable(&self) -> bool {
         matches!(
             self,

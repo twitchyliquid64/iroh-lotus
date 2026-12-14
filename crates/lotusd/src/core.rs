@@ -34,10 +34,11 @@ pub const OLDEST_ENVELOPE_FILENAME: &str = "oldest_envelope";
 pub const SIGNING_KEY_FILENAME: &str = "node.ed25519";
 pub const IROH_SECRET_FILENAME: &str = "node.iroh";
 
-/// The weight given to the key a new cluster is founded on.
+/// The weight of the key that a new cluster starts with.
 const ROOT_KEY_WEIGHT: u32 = 2;
 
-/// What advancing the chain can fail with, over this node's backend.
+/// The error that an advance of the chain can return, on the backend of
+/// this node.
 pub type ChainError = state::Error<storage::sqlite::Error>;
 
 /// The initialized internals of lotusd.
@@ -45,8 +46,8 @@ pub type ChainError = state::Error<storage::sqlite::Error>;
 #[allow(dead_code)]
 pub struct Core {
     storage: SqliteStorage,
-    /// Never handed out mutably: the core owns every advance of the head so
-    /// that one place can say what changed.
+    /// Never given out as mutable: the core does all advances of the head,
+    /// so that one location can report what changed.
     chain: Chain,
     oldest: EnvelopeDigest,
     state_dir: PathBuf,
@@ -65,13 +66,13 @@ impl fmt::Display for Core {
     }
 }
 
-/// What [`Core::create_in_state_dir`] does when the state directory already
-/// holds an initialized cluster.
+/// The action of [`Core::create_in_state_dir`] if the state directory
+/// already contains an initialized cluster.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum IfInitialized {
-    /// Leave the existing cluster alone and fail.
+    /// Do not change the existing cluster, and fail.
     Fail,
-    /// Initialize over it. Potentially destructive to the existing ledger.
+    /// Initialize over it. This can destroy the existing ledger.
     Overwrite,
 }
 
@@ -100,9 +101,9 @@ impl Core {
         })
     }
 
-    /// Initializes a new cluster in `state_dir` — generating this node's
-    /// keys and committing the genesis envelope — and returns it opened, as
-    /// [`Core::init_with_state_dir`] would return it on the next start.
+    /// Initializes a new cluster in `state_dir`: generates the keys of this
+    /// node and commits the genesis envelope. Returns the open cluster, the
+    /// same as [`Core::init_with_state_dir`] returns it on the next start.
     pub async fn create_in_state_dir(
         state_dir: PathBuf,
         if_initialized: IfInitialized,
@@ -162,8 +163,8 @@ impl Core {
         let chain = Chain::init(&mut storage, envelope).map_err(InitError::Chain)?;
         let oldest = chain.root();
 
-        // Written only once the genesis is durable, so the file never names an
-        // envelope the store is missing.
+        // Write this only after the genesis is durable, so the file never
+        // names an envelope that is not in the store.
         write_oldest(&state_dir, oldest)
             .await
             .map_err(|e| InitError::IO(e, "writing oldest-envelope"))?;
@@ -178,12 +179,13 @@ impl Core {
         })
     }
 
-    /// Lays down a node's keys in `state_dir` without a chain — the first
-    /// half of joining an existing cluster, done before the node has
-    /// anything to say to it. [`Core::join_in_state_dir`] is the second.
+    /// Writes the keys of a node to `state_dir`, without a chain. This is the
+    /// first part of a join to an existing cluster, before the node
+    /// communicates with the cluster. [`Core::join_in_state_dir`] is the
+    /// second part.
     ///
-    /// Leaves the directory uninitialized: a join that fails after this
-    /// can be retried, and generates fresh keys when it is.
+    /// The directory stays uninitialized: if the join fails after this
+    /// step, it can be tried again, and the new attempt generates new keys.
     pub async fn prepare_join(
         state_dir: PathBuf,
         if_initialized: IfInitialized,
@@ -194,10 +196,10 @@ impl Core {
         NodeKeys::generate(&state_dir).await
     }
 
-    /// Initializes this nodes' state in `state_dir`, using the given root
-    /// envelope and state (which were obtained during bootstrap). This is
-    /// the second phase of `Core` initialization based on a bootstrap, and it
-    /// follows [`Core::prepare_join`].
+    /// Initializes the state of this node in `state_dir` with the given root
+    /// envelope and state, which the node got during bootstrap. This is the
+    /// second phase of a `Core` initialization from a bootstrap. It follows
+    /// [`Core::prepare_join`].
     pub async fn join_in_state_dir(
         state_dir: PathBuf,
         root: Envelope,
@@ -213,8 +215,8 @@ impl Core {
         .map_err(InitError::Chain)?;
         let oldest = chain.root();
 
-        // Written only once the root is durable, so the file never names an
-        // envelope the store is missing.
+        // Write this only after the root is durable, so the file never
+        // names an envelope that is not in the store.
         write_oldest(&state_dir, oldest)
             .await
             .map_err(|e| InitError::IO(e, "writing oldest-envelope"))?;
@@ -229,8 +231,8 @@ impl Core {
         })
     }
 
-    /// Fails when `state_dir` already holds a cluster and `if_initialized`
-    /// says to leave it alone.
+    /// Fails if `state_dir` already contains a cluster and `if_initialized`
+    /// is `Fail`.
     async fn refuse_initialized(
         state_dir: &Path,
         if_initialized: IfInitialized,
@@ -245,17 +247,17 @@ impl Core {
         Ok(())
     }
 
-    /// The canonical head this core stands at.
+    /// The canonical head of this core.
     pub fn head(&self) -> EnvelopeDigest {
         self.chain.head()
     }
 
-    /// Ingests a parent-first run of envelopes, telling every matching
+    /// Ingests a run of envelopes, parents first. Tells each matching
     /// subscriber what the head movement changed.
     ///
-    /// The one path that advances the chain. Everything a subscriber is
-    /// promised rests on that: a head that moved anywhere else would move
-    /// without anyone being told.
+    /// This is the only path that advances the chain. All guarantees to
+    /// subscribers depend on this: if the head moved in other code, no
+    /// subscriber would get a notification.
     pub fn insert(
         &mut self,
         envelopes: impl IntoIterator<Item = Envelope>,
@@ -263,9 +265,9 @@ impl Core {
         let differ = ChangeDiffer::opened_at(self.chain.head());
         let insert = self.chain.insert_batch(&mut self.storage, envelopes);
 
-        // Published before the refusal is returned, never instead of it: a
-        // run the chain refuses part-way keeps the valid prefix it already
-        // stored, so the head can have moved even as this fails.
+        // Publish before the refusal is returned, and always publish: if the
+        // chain refuses a run part of the way, it keeps the valid prefix that
+        // it already stored. Thus the head can move although this fails.
         let head = self.chain.head();
         if head != differ.from() {
             let movement = differ.diff(&self.storage, head)?;
@@ -274,12 +276,12 @@ impl Core {
         insert
     }
 
-    /// The value `path` addresses in the namespace under `key` — the whole
-    /// namespace's value when no path is given — and the head it was read
-    /// at. `None` when the ledger holds no such namespace, or the path
-    /// stops short of anything inside it.
+    /// The value at `path` in the namespace under `key`, and the head that
+    /// it was read at. Without a path, the value of the full namespace.
+    /// `None` if the ledger has no such namespace, or if no value is at the
+    /// path in it.
     ///
-    /// One borrow for both, so the value is the one that head holds.
+    /// One borrow gets both, so the value is the value at that head.
     pub fn read(
         &self,
         key: &NamespaceKey,
@@ -290,13 +292,13 @@ impl Core {
         Ok((head, self.storage.value_at(head, key, path)?))
     }
 
-    /// What the value `path` addresses in the namespace under `key`
-    /// holds — how many entries, and a map's keys — and the head it was
+    /// The metadata of the value at `path` in the namespace under `key` (the
+    /// number of entries, and the keys of a map), and the head that it was
     /// read at. `None` where [`read`](Self::read) reads nothing.
     ///
-    /// One borrow for both, as [`read`](Self::read) is. Reads no value
-    /// below what `path` addresses: this is what a client asking for a
-    /// length or a key list gets instead of the namespace.
+    /// One borrow gets both, as in [`read`](Self::read). Reads no value
+    /// below `path`. A client that requests a length or a key list gets
+    /// this, not the namespace.
     pub fn meta(
         &self,
         key: &NamespaceKey,
@@ -307,12 +309,12 @@ impl Core {
         Ok((head, self.storage.meta_at(head, key, path)?))
     }
 
-    /// Every namespace the ledger holds, each with the kind of value it
-    /// carries at its root, and the head they were read at.
+    /// All namespaces in the ledger, each with the kind of value at its
+    /// root, and the head that they were read at.
     ///
-    /// One borrow for all of it, as [`read`](Self::read) is. Cheap in the
-    /// namespaces' size: the keys are listed and each root's kind looked
-    /// up, so no value tree is materialized.
+    /// One borrow gets all of it, as in [`read`](Self::read). The cost does
+    /// not depend on the size of the namespaces: this lists the keys and
+    /// gets the kind of each root, so it does not materialize a value tree.
     pub fn namespaces(
         &self,
     ) -> Result<(EnvelopeDigest, Vec<(NamespaceKey, NodeKind)>), storage::sqlite::Error> {
@@ -324,7 +326,7 @@ impl Core {
                 let key = key?;
                 let kind = match self.storage.resolve(head, &key, &[])? {
                     Some(Resolution::Node(kind)) => kind,
-                    // The empty path walks nowhere, and the key came from
+                    // The empty path goes nowhere, and the key came from
                     // this same head.
                     other => unreachable!("a listed namespace resolves at its root, got {other:?}"),
                 };
@@ -334,13 +336,13 @@ impl Core {
         Ok((head, namespaces))
     }
 
-    /// Signs the message `build` makes for the current head with this
-    /// node's key and inserts it through [`insert`] — how every local
-    /// write reaches the chain.
+    /// Signs the message that `build` makes for the current head with the
+    /// key of this node, and inserts it through [`insert`]. All local writes
+    /// get to the chain through this function.
     ///
-    /// Weak: the message chains onto whatever head the core stands at, no
-    /// precondition on what was there, and carries one signature. Returns
-    /// the envelope's digest alongside what inserting it did.
+    /// Weak: the message chains onto the current head of the core, with no
+    /// precondition on the previous state, and has one signature. Returns
+    /// the digest of the envelope and the result of the insert.
     ///
     /// [`insert`]: Self::insert
     pub fn sign_write(
@@ -357,31 +359,32 @@ impl Core {
         Ok((digest, insert))
     }
 
-    /// Registers a subscription for the changes `filter` selects.
+    /// Registers a subscription for the changes that `filter` selects.
     ///
-    /// The head it opens at is read under the same borrow that registers
-    /// it, so nothing can move in between: a subscriber that reads the
-    /// state at [`SubscriptionHandle::opened_at`] is certain every later
-    /// change reaches it as a notification.
+    /// The same borrow reads the start head and registers the subscription,
+    /// so the head cannot move between them. A subscriber that reads the
+    /// state at [`SubscriptionHandle::opened_at`] gets a notification for
+    /// each later change.
     pub fn subscribe(&self, filter: ChangeFilter) -> SubscriptionHandle {
         self.subscriptions.register(filter, self.chain.head())
     }
 
-    /// Whether `digest` lies on the canonical chain this core stands on.
+    /// Whether `digest` is on the canonical chain of this core.
     ///
-    /// O(chain): the walk back from the head, envelope by envelope. What a
-    /// woken watcher asks to confirm what it was told.
+    /// O(chain): it walks back from the head, one envelope at a time. A
+    /// woken watcher uses this to confirm a notification.
     pub fn contains(&self, digest: EnvelopeDigest) -> Result<bool, ChainError> {
         self.chain.contains(&self.storage, digest)
     }
 
     /// Registers a subscription that fires when `digest` leaves the
-    /// canonical chain, or `None` when it is not on it to begin with.
+    /// canonical chain. Returns `None` if the envelope is not on the chain
+    /// at the start.
     ///
-    /// The check and the registration happen under one borrow, which is the
-    /// whole point of it living here: checked separately, the envelope
-    /// could be orphaned in the gap and the subscription would then wait on
-    /// an event that had already passed.
+    /// The check and the registration occur under one borrow. This is the
+    /// reason that the function is here: with separate steps, the envelope
+    /// can become orphaned between them. Then the subscription waits for an
+    /// event that already occurred.
     pub fn watch_orphaned(
         &self,
         digest: EnvelopeDigest,
@@ -391,7 +394,7 @@ impl Core {
             .then(|| self.subscribe(ChangeFilter::orphaned(digest))))
     }
 
-    /// The subscriptions registered against this core.
+    /// The subscriptions registered on this core.
     pub fn subscriptions(&self) -> &Subscriptions {
         &self.subscriptions
     }
@@ -401,15 +404,17 @@ impl Core {
         self.oldest
     }
 
-    /// Prunes envelopes past this node's retention policy, moving the
-    /// oldest envelope forward. What stays: the newest `keep_envelopes`
-    /// on the canonical path, everything held for less than the chain's
-    /// [`MIN_KEEP_MINUTES_KEY`] floor (by this node's own clock — how
-    /// long *it* held an envelope is what the floor promises), and
-    /// everything back to any digest in `pinned` — the roots outstanding
-    /// invites promise a joiner. Prunes only when at least `min_prune`
-    /// envelopes would go, so a periodic pass doesn't pay the sweep for
-    /// one stale envelope.
+    /// Prunes envelopes outside the retention policy of this node, and moves
+    /// the oldest envelope forward. The policy keeps:
+    ///  - The newest `keep_envelopes` on the canonical path.
+    ///  - All envelopes held for less than the [`MIN_KEEP_MINUTES_KEY`]
+    ///    floor of the chain, by the clock of this node. The floor promises
+    ///    how long *this node* holds an envelope.
+    ///  - All envelopes back to each digest in `pinned`. These are the
+    ///    roots that pending invites promise to a joiner.
+    ///
+    /// Prunes only if at least `min_prune` envelopes are eligible, so that
+    /// a periodic pass does not do a sweep for one stale envelope.
     ///
     /// [`MIN_KEEP_MINUTES_KEY`]: state::MIN_KEEP_MINUTES_KEY
     pub async fn compact(
@@ -427,11 +432,11 @@ impl Core {
             .await
     }
 
-    /// The clock-free half of [`compact`](Self::compact), the floor
-    /// already resolved to a cutoff: envelopes stored at or after it are
-    /// kept, and `None` keeps everything. `compact` is the production
-    /// caller; exposed so a test can compact without waiting out the
-    /// floor.
+    /// The part of [`compact`](Self::compact) that does not use the clock.
+    /// The caller converts the floor to a cutoff: envelopes stored at or
+    /// after the cutoff are kept, and `None` keeps all envelopes. `compact`
+    /// is the production caller. This function is public so that a test
+    /// can compact without waiting for the floor to pass.
     pub async fn compact_before(
         &mut self,
         cutoff: Option<StoredAt>,
@@ -441,9 +446,9 @@ impl Core {
     ) -> Result<Compacted, CompactError> {
         let from = self.oldest;
 
-        // The canonical path newest-first — digest and arrival time — as
-        // far down as the log reaches, which an interrupted prune can
-        // have left below the root.
+        // The canonical path, newest first, as digest and arrival time. It
+        // goes as far back as the log goes. An interrupted prune can leave
+        // log entries below the root.
         let mut path = Vec::new();
         let mut next = Some(self.chain.head());
         while let Some(digest) = next {
@@ -470,8 +475,8 @@ impl Core {
             return Ok(unchanged);
         }
 
-        // The new root is durable before anything is pruned: reopened
-        // mid-prune, the chain must never stand on a pruned envelope.
+        // Make the new root durable before the prune: if the chain reopens
+        // during a prune, its root must never be a pruned envelope.
         write_oldest(&self.state_dir, cut)
             .await
             .map_err(CompactError::IO)?;
@@ -488,19 +493,18 @@ impl Core {
         })
     }
 
-    /// The canonical chain, oldest envelope first, of at most `limit`
-    /// envelopes counted back from the head and no further back than
-    /// `since`.
+    /// The canonical chain, oldest envelope first. It contains at most
+    /// `limit` envelopes, counted back from the head, and no envelopes
+    /// older than `since`.
     ///
-    /// Walks back from head by `prev` and stops where the log does, so an
-    /// unbounded walk starts as far back as this node can still see — the
-    /// chain's root, until compaction has moved it.
+    /// Walks back from the head by `prev` and stops where the log stops.
+    /// Thus an unbounded walk starts at the oldest envelope that this node
+    /// still has. This is the root of the chain, until compaction moves it.
     ///
-    /// `since` stops the walk rather than filtering it, which is what
-    /// makes the answer a contiguous run: envelopes reach the log
-    /// parent-first, so along any one chain the times only ever go
-    /// forward, and the first envelope stored too long ago has nothing
-    /// newer behind it.
+    /// `since` stops the walk, and does not filter it. This makes the
+    /// result a contiguous run: envelopes get to the log parents first, so
+    /// on one chain the times only increase. Thus all envelopes before the
+    /// first envelope that is too old are also too old.
     pub fn canonical_chain(
         &self,
         limit: Option<u32>,
@@ -510,8 +514,8 @@ impl Core {
         let mut chain = Vec::new();
         let mut next = Some(self.chain.head());
 
-        // Terminates without a seen-set: a digest covers its parent's, so a
-        // cycle would need a hash collision to exist.
+        // Terminates without a seen-set: a digest includes the digest of its
+        // parent, so a cycle needs a hash collision.
         while let Some(digest) = next.filter(|_| chain.len() < limit) {
             let Some(entry) = self.storage.logged_envelope(digest)? else {
                 break;
@@ -527,11 +531,12 @@ impl Core {
         Ok(chain)
     }
 
-    /// The envelopes stored under `digests`, in the order asked for.
+    /// The envelopes stored under `digests`, in the requested order.
     ///
-    /// Reads the log, not the canonical chain: an envelope on a losing
-    /// fork comes back like any other. Digests the log does not hold are
-    /// left out, so the answer can be shorter than the question.
+    /// Reads the log, not the canonical chain: an envelope on a losing fork
+    /// is returned the same as all other envelopes. Digests that are not in
+    /// the log are left out, so the result can have fewer entries than
+    /// `digests`.
     pub fn envelopes(
         &self,
         digests: impl IntoIterator<Item = EnvelopeDigest>,
@@ -547,28 +552,28 @@ impl Core {
             .collect()
     }
 
-    /// This node's keys: the one it signs with and the one it is dialled by.
+    /// The keys of this node: the signing key, and the key that peers dial.
     pub fn keys(&self) -> &NodeKeys {
         &self.keys
     }
 
-    /// The key this node signs ledger envelopes with.
+    /// The key that this node signs ledger envelopes with.
     pub fn signing_key(&self) -> &SigningKey {
         self.keys.signing_key()
     }
 
-    /// The secret key this node's iroh endpoint is identified by.
+    /// The secret key that identifies the iroh endpoint of this node.
     pub fn iroh_secret(&self) -> &SecretKey {
         self.keys.iroh_secret()
     }
 
-    /// The id the ledger's trusted key set refers to this node's key by.
+    /// The id of the key of this node in the trusted key set of the ledger.
     pub fn key_id(&self) -> KeyId {
         self.keys.key_id()
     }
 
-    /// How to reach each node the cluster lists, keyed by node id. Reads
-    /// the reserved `cluster-nodes` namespace at the current head.
+    /// The address of each node that the cluster lists, keyed by node id.
+    /// Reads the reserved `cluster-nodes` namespace at the current head.
     pub fn peer_addresses(&self) -> Result<BTreeMap<KeyId, iroh::EndpointAddr>, ChainError> {
         self.chain
             .ledger()
@@ -576,9 +581,9 @@ impl Core {
             .map_err(ChainError::from)
     }
 
-    /// What the cluster calls each node it lists a name for, keyed by
-    /// node id. Reads the reserved `cluster-nodes` namespace at the current
-    /// head.
+    /// The name of each node that has a name in the cluster listing, keyed
+    /// by node id. Reads the reserved `cluster-nodes` namespace at the
+    /// current head.
     pub fn node_names(&self) -> Result<BTreeMap<KeyId, String>, ChainError> {
         Ok(self
             .chain
@@ -590,8 +595,8 @@ impl Core {
             .collect())
     }
 
-    /// The envelope this node's chain is rooted at — what a joining node
-    /// is handed to build on.
+    /// The root envelope of the chain of this node. A joining node gets it
+    /// to build on.
     pub fn root_envelope(&self) -> Result<Envelope, storage::sqlite::Error> {
         Ok(self
             .storage
@@ -599,10 +604,10 @@ impl Core {
             .expect("the oldest-envelope file names an envelope the store holds"))
     }
 
-    /// What a joining node is handed to build on: the root envelope and —
-    /// when compaction has moved the root past the `Init` — the
-    /// checkpoint of the state standing at it, both under one borrow so
-    /// they cannot straddle a compaction.
+    /// The data that a joining node gets to build on: the root envelope
+    /// and, if compaction moved the root past the `Init`, the checkpoint of
+    /// the state at the root. One borrow reads both, so a compaction cannot
+    /// occur between the two reads.
     pub fn welcome_root(&self) -> Result<(Envelope, Option<FullCheckpoint>), ChainError> {
         let root = self.root_envelope().map_err(ChainError::Storage)?;
         let state = match root.payload() {
@@ -616,7 +621,7 @@ impl Core {
         Ok((root, state))
     }
 
-    /// The keys the ledger trusts at the current head.
+    /// The keys that the ledger trusts at the current head.
     pub fn trusted_keys(&self) -> Result<BTreeMap<KeyId, Key>, ChainError> {
         self.chain
             .ledger()
@@ -624,8 +629,8 @@ impl Core {
             .map_err(ChainError::from)
     }
 
-    /// Returns true if this nodes' key is sufficient to sign an envelope that will
-    /// get accepted by the ledger.
+    /// Returns `Ok(())` if the key of this node alone can sign an envelope that
+    /// the ledger accepts.
     pub fn signs_alone(&self) -> Result<Result<(), CannotSignAlone>, ChainError> {
         let ledger = self.chain.ledger();
         let weight = self
@@ -648,14 +653,14 @@ impl Core {
         })
     }
 
-    /// Admits a node to the cluster: trusts `key` under its own id, then
-    /// lists `addr` under that id in `cluster-nodes`, each as one envelope
-    /// signed by this node. Returns the digest of the listing — the one
-    /// the joiner watches for, since it lands last.
+    /// Admits a node to the cluster. It trusts `key` under its own id, then
+    /// lists `addr` under that id in `cluster-nodes`. Each step is one
+    /// envelope signed by this node. Returns the digest of the listing. The
+    /// joiner watches for this digest, because it is the last envelope.
     ///
-    /// Two writes rather than one: a message touches one namespace.
-    /// Trusting first, so an envelope the new node signs in between
-    /// already verifies.
+    /// Two writes, not one: a message changes only one namespace. The trust
+    /// is first, so an envelope that the new node signs between the two
+    /// writes already verifies.
     pub fn admit(
         &mut self,
         key: Key,
@@ -688,23 +693,25 @@ impl Core {
         Ok(digest)
     }
 
-    /// Brings this node's own `cluster-nodes` listing in line with `addr`,
-    /// the address its endpoint is reachable at right now.
+    /// Makes the `cluster-nodes` listing of this node agree with `addr`, the
+    /// current reachable address of its endpoint.
     ///
-    /// Compares and writes under one borrow, so what was compared is what
-    /// the write chains onto — and what the indices in an edit were
-    /// computed against. Only the transports under the entry's `iroh`
-    /// field are written, usually only the ones that moved: see
-    /// [`advertise_batch`](Self::advertise_batch). Anything else listed
-    /// under this node stays.
+    /// Compares and writes under one borrow. Thus the write chains onto the
+    /// state that was compared, and the indices in an edit apply to that
+    /// state. Only the transports under the `iroh` field of the entry are
+    /// written, usually only the transports that changed: see
+    /// `advertise_batch`. All other data under this node stays.
     ///
-    /// Maintains the transports of the endpoint the ledger already names,
-    /// nothing more. A node the ledger does not list is left unlisted, and
-    /// one listed under another endpoint id is left alone: which endpoint
-    /// a node is, like whether it is listed, is an operator's decision,
-    /// and this must not undo it — a daemon started over a copied state
-    /// directory on a fresh key would otherwise capture the original's
-    /// entry.
+    /// Only maintains the transports of the endpoint that the ledger
+    /// already names:
+    ///  - A node that the ledger does not list stays unlisted.
+    ///  - A node that is listed under a different endpoint id does not
+    ///    change.
+    ///
+    /// The operator decides which endpoint a node is and whether the node
+    /// is listed, and this function must not undo that decision. Otherwise,
+    /// a daemon started on a copied state directory with a new key takes
+    /// the entry of the original node.
     pub fn advertise(&mut self, addr: &iroh::EndpointAddr) -> Result<Advertised, AdvertiseError> {
         let listed = self.peer_addresses().map_err(AdvertiseError::Chain)?;
         let Some(current) = listed.get(&self.key_id()) else {
@@ -730,20 +737,20 @@ impl Core {
         Ok(Advertised::Written(digest))
     }
 
-    /// The run of envelopes that takes the transports listed for this
-    /// node to `addr`'s: whichever is smaller of writing the array whole
-    /// and editing the entries that moved.
+    /// The run of envelopes that changes the listed transports of this node
+    /// to the transports of `addr`. This is the smaller of two runs: a
+    /// write of the full array, or edits to the entries that changed.
     ///
-    /// The endpoint id is never written — a listing under another one is
-    /// refused above, so the id in the ledger is already the right one,
-    /// and a rewrite that carried it would spend those bytes saying so.
+    /// The endpoint id is never written. [`advertise`](Self::advertise)
+    /// refuses a listing under a different id, so the id in the ledger is
+    /// already correct. A rewrite that included the id would only use more
+    /// bytes.
     ///
-    /// An address usually moves one transport at a time, and an edit
-    /// carries the one entry where a rewrite carries every entry there
-    /// is. But an edit is a signed envelope of its own, and once enough
-    /// of them are needed that costs more than the entries they save. So
-    /// both runs are built and the cheaper wins, measured rather than
-    /// guessed at.
+    /// An address usually changes one transport at a time. An edit contains
+    /// one entry, but a rewrite contains all entries. But each edit is a
+    /// separate signed envelope. If many edits are necessary, they cost more
+    /// than the entries that they save. Thus both runs are built, and the
+    /// smaller run is used. The size is measured, not estimated.
     fn advertise_batch(&self, addr: &iroh::EndpointAddr) -> Result<Vec<Envelope>, AdvertiseError> {
         let wanted = addr
             .addrs
@@ -766,16 +773,16 @@ impl Core {
         })
     }
 
-    /// The edits that take the transports listed for this node to
-    /// `wanted`: an entry the listing no longer needs is spent on one it
-    /// lacks, what is left over is dropped or appended. `None` when the
-    /// listing holds no array to edit, leaving a whole write the only way
-    /// to mend it.
+    /// The edits that change the listed transports of this node to
+    /// `wanted`. An entry that the listing no longer needs is replaced with
+    /// a missing entry. The remaining entries are dropped or appended.
+    /// `None` if the listing has no array to edit. Then only a full write
+    /// can repair it.
     ///
-    /// Entries are compared as they are stored rather than as they parse,
-    /// so an entry naming a transport this build has none for is one to
-    /// spend — which is what a whole write does with it too. A duplicate
-    /// is spent the same way, for the same reason.
+    /// Entries are compared in their stored form, not in their parsed form.
+    /// Thus an entry for a transport that this build does not know is
+    /// replaced, the same as a full write does. A duplicate entry is
+    /// replaced for the same reason.
     fn transport_edits(&self, wanted: &[Value]) -> Result<Option<Vec<Update>>, AdvertiseError> {
         let key = NamespaceKey::try_new(CLUSTER_NODES_KEY).expect("the reserved key is static");
         let path = self.listing_path([Subkey::Key(ADDRS.to_owned())]);
@@ -787,8 +794,8 @@ impl Core {
             return Ok(None);
         };
 
-        // The entries the listing keeps hold their indices; every other
-        // index is spare, to be written over or dropped.
+        // The entries that the listing keeps stay at their indices. All
+        // other indices are spare: they are written over or dropped.
         let mut kept = HashSet::new();
         let spare = listed
             .iter()
@@ -796,7 +803,7 @@ impl Core {
             .filter(|(_, entry)| !(wanted.contains(entry) && kept.insert(*entry)))
             .map(|(index, _)| u32::try_from(index))
             .collect::<Result<Vec<_>, _>>();
-        // A listing longer than an index can address is not one to edit.
+        // Do not edit a listing that is longer than an index can address.
         let Ok(spare) = spare else {
             return Ok(None);
         };
@@ -812,21 +819,23 @@ impl Core {
             .iter()
             .zip(&missing[..paired])
             .map(|(&index, entry)| Update::Replace(index, entry.clone()));
-        // Highest index first, so a drop never shifts an index a later
-        // edit was computed for.
+        // Highest index first, so a drop never moves an index that a later
+        // edit uses.
         let dropped = spare[paired..].iter().rev().copied().map(Update::Drop);
 
-        // Gains before losses, so every listing a peer can read between
-        // the envelopes names a superset of where this node is reachable:
-        // a run cut short leaves it reachable, never unreachable.
+        // Additions before removals. Thus each listing that a peer can read
+        // between the envelopes contains a superset of the addresses where
+        // this node is reachable. An incomplete run leaves the node
+        // reachable, never unreachable.
         Ok(Some(appended.chain(replaced).chain(dropped).collect()))
     }
 
-    /// Signs `updates` into a parent-first run, each envelope chained onto
-    /// the one before it and the first onto the current head.
+    /// Signs `updates` into a run, parents first. Each envelope chains onto
+    /// the envelope before it, and the first envelope chains onto the
+    /// current head.
     ///
-    /// Signed rather than described, so a run can be weighed against
-    /// another by the bytes it really costs.
+    /// The envelopes are signed, not only described, so that runs can be
+    /// compared by their real size in bytes.
     fn sign_updates(
         &self,
         updates: impl IntoIterator<Item = Update>,
@@ -845,7 +854,7 @@ impl Core {
             .map(|(_, batch)| batch)
     }
 
-    /// The message `update` becomes, chained onto `prev`.
+    /// The message for `update`, chained onto `prev`.
     fn advertise_msg(&self, prev: EnvelopeDigest, update: Update) -> Msg {
         let key = || NamespaceKey::try_new(CLUSTER_NODES_KEY).expect("the reserved key is static");
         let addrs = || Subkey::Key(ADDRS.to_owned());
@@ -875,8 +884,8 @@ impl Core {
         }
     }
 
-    /// The path to the `iroh` field of this node's own `cluster-nodes`
-    /// entry, with `below` beneath it.
+    /// The path to the `iroh` field of the `cluster-nodes` entry of this
+    /// node, followed by `below`.
     fn listing_path(&self, below: impl IntoIterator<Item = Subkey>) -> SubkeyPath {
         SubkeyPath::try_new(
             [
@@ -890,8 +899,8 @@ impl Core {
         .expect("two segments are not empty")
     }
 
-    /// Answers one sync-machine query against this node's chain — the
-    /// core-side half of the `sync` crate's `Effect::Ask` contract.
+    /// Answers one sync-machine query against the chain of this node. This
+    /// is the core side of the `Effect::Ask` contract of the `sync` crate.
     pub fn sync_answer(&self, query: sync::Query) -> Result<sync::Answer, storage::sqlite::Error> {
         match query {
             sync::Query::ContainsEnvelope(digest) => self
@@ -908,12 +917,12 @@ impl Core {
         }
     }
 
-    /// Streams the canonical path, newest first, into `consume` by digest
-    /// alone — no path is materialized and no envelope is decoded, each
-    /// hop being one [`Storage::parent`] column read. This runs on the
-    /// mainloop, so O(chain) hops is the budget; anything heavier here
-    /// stalls every other caller. A storage failure ends the walk early
-    /// and surfaces as the error, discarding `consume`'s answer.
+    /// Streams the canonical path, newest first, into `consume`, as digests
+    /// only. It does not materialize the path or decode an envelope: each
+    /// step is one [`Storage::parent`] column read. This runs on the
+    /// mainloop, so the maximum cost is O(chain) steps. A heavier operation
+    /// here stops all other callers. A storage failure ends the walk early
+    /// and is returned as the error. The result of `consume` is discarded.
     fn walk_canonical<T>(
         &self,
         consume: impl FnOnce(&mut dyn Iterator<Item = EnvelopeDigest>) -> T,
@@ -935,10 +944,10 @@ impl Core {
         }
     }
 
-    /// The canonical path just after `after`, parent-first, within the
-    /// sync segment budgets — empty when `after` is the head, or has left
-    /// the canonical path, which is how a mid-session reorg ends a stream
-    /// early rather than wrongly.
+    /// The canonical path immediately after `after`, parents first, within
+    /// the sync segment budgets. Empty if `after` is the head, or if `after`
+    /// is no longer on the canonical path. Thus a reorg during a session
+    /// ends a stream early, not incorrectly.
     fn segment(&self, after: EnvelopeDigest) -> Result<Vec<Envelope>, storage::sqlite::Error> {
         let newer = self.walk_canonical(|walk| {
             let mut newer = Vec::new();
@@ -968,9 +977,10 @@ impl Core {
             let cost = wire::encode(&envelope)
                 .expect("a stored envelope re-encodes")
                 .len();
-            // The first envelope goes regardless of its size: excluding
-            // it would end the stream early and wedge sync at this point
-            // for good, where an oversize frame at least fails loudly.
+            // Always include the first envelope, whatever its size. If it
+            // is excluded, the stream ends early and sync stops at this
+            // point permanently. An oversize frame at least fails with a
+            // clear error.
             if !segment.is_empty() && cost > budget {
                 break;
             }
@@ -1003,8 +1013,8 @@ async fn load_iroh_secret(state_dir: &Path) -> Result<SecretKey, InitError> {
     .map(|secret| SecretKey::from_bytes(&secret))
 }
 
-/// Reads the 32 bytes of key material at `path`, reporting a file of any
-/// other length through `wrong_length`.
+/// Reads the 32 bytes of key material at `path`. If the file has a different
+/// length, returns the error from `wrong_length`.
 async fn load_secret(
     path: PathBuf,
     reading: &'static str,
@@ -1017,15 +1027,15 @@ async fn load_secret(
     <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| wrong_length(path, bytes.len()))
 }
 
-/// The two keys that make a node: what [`Core`] runs on, and what
-/// [`Core::prepare_join`] lays down before there is a chain to run.
+/// The two keys of a node. [`Core`] uses them, and [`Core::prepare_join`]
+/// writes them before there is a chain.
 #[derive(Debug, Clone)]
 pub struct NodeKeys {
-    /// The one key this node signs ledger envelopes with.
+    /// The only key that this node signs ledger envelopes with.
     signing_key: SigningKey,
-    /// The one key this node's iroh endpoint is identified by. Nothing to
-    /// do with the ledger: peers dial it, the trusted key set never names
-    /// it, and it signs no envelope.
+    /// The only key that identifies the iroh endpoint of this node. It is
+    /// not related to the ledger: peers dial it, the trusted key set never
+    /// names it, and it signs no envelope.
     iroh_secret: SecretKey,
 }
 
@@ -1038,14 +1048,14 @@ impl NodeKeys {
         })
     }
 
-    /// Draws both keys fresh and saves them under `state_dir`, replacing
-    /// whatever was there: a node has exactly one of each. Returned as
-    /// read back from disk, so a core is the same whichever way it was
-    /// reached.
+    /// Generates two new keys and saves them under `state_dir`. They replace
+    /// the keys that were there: a node has exactly one of each. The keys
+    /// are returned as read back from disk, so a core is the same on all
+    /// paths.
     ///
-    /// Not `SigningKey::new`: ed25519-zebra takes rand_core 0.6's traits
-    /// while the workspace is on rand 0.10, so no RNG here satisfies it.
-    /// `new` only fills 32 bytes and calls `from`, which `load` does.
+    /// Does not use `SigningKey::new`: ed25519-zebra uses the rand_core 0.6
+    /// traits, but the workspace uses rand 0.10, so no RNG here satisfies
+    /// it. `new` only fills 32 bytes and calls `from`, as `load` does.
     async fn generate(state_dir: &Path) -> Result<Self, InitError> {
         write_secret(
             &state_dir.join(SIGNING_KEY_FILENAME),
@@ -1062,34 +1072,33 @@ impl NodeKeys {
         Self::load(state_dir).await
     }
 
-    /// The key this node signs ledger envelopes with.
+    /// The key that this node signs ledger envelopes with.
     pub fn signing_key(&self) -> &SigningKey {
         &self.signing_key
     }
 
-    /// The public half of the signing key, in the form the ledger's key
-    /// set holds.
+    /// The public part of the signing key, in the form that the key set of
+    /// the ledger uses.
     pub fn public_key(&self) -> PublicKey {
         PublicKey::Ed25519(Ed25519PublicKey::from_bytes(
             self.signing_key.verification_key().into(),
         ))
     }
 
-    /// The id the ledger refers to this node by.
+    /// The id of this node in the ledger.
     pub fn key_id(&self) -> KeyId {
         self.public_key().id()
     }
 
-    /// The secret the node's iroh endpoint is identified by.
+    /// The secret that identifies the iroh endpoint of this node.
     pub fn iroh_secret(&self) -> &SecretKey {
         &self.iroh_secret
     }
 
-    /// Attaches this node's signature over `envelope` to it.
+    /// Signs `envelope` with the key of this node and attaches the signature.
     ///
-    /// Every part of the envelope but its signatures must already be in
-    /// place — timestamps included — since the digest signed here covers
-    /// them.
+    /// All parts of the envelope except its signatures must already be set,
+    /// timestamps included, because the signed digest covers them.
     pub fn sign(&self, envelope: Envelope) -> Result<Envelope, wire::Error> {
         let digest = envelope.signature_digest()?;
         let signature = Signature::Ed25519(Ed25519Signature::from_bytes(
@@ -1099,7 +1108,7 @@ impl NodeKeys {
     }
 }
 
-/// Why a node could not be admitted.
+/// The reason that a node could not be admitted.
 #[derive(Debug, thiserror::Error)]
 pub enum AdmitError {
     #[error("the endpoint address has no ledger encoding")]
@@ -1110,52 +1119,54 @@ pub enum AdmitError {
     ServerGone,
 }
 
-/// One envelope's worth of change to the transports listed for this node.
+/// One change to the listed transports of this node. Each change is one
+/// envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Update {
-    /// Writes the transport array whole.
+    /// Writes the full transport array.
     Transports(Vec<Value>),
     /// Writes over the entry at this index.
     Replace(u32, Value),
-    /// Drops the entry at this index; the entries after it shift down.
+    /// Drops the entry at this index. The entries after it move down.
     Drop(u32),
     /// Appends an entry to the transport array.
     Append(Value),
 }
 
-/// What a run of envelopes costs stored and gossiped: the canonical
-/// encoding of each, signatures included, since that is what a peer
-/// receives.
+/// The size of a run of envelopes when stored and gossiped: the canonical
+/// encoding of each envelope, signatures included, because a peer receives
+/// that.
 fn batch_bytes(batch: &[Envelope]) -> Result<usize, AdvertiseError> {
     batch.iter().try_fold(0, |total, envelope| {
         Ok(total + wire::encode(envelope).map_err(wire_err)?.len())
     })
 }
 
-/// An encoding failure, as the error an advertisement reports.
+/// Converts an encoding failure into an advertisement error.
 fn wire_err(e: wire::Error) -> AdvertiseError {
     AdvertiseError::Chain(ChainError::Wire(e))
 }
 
-/// What [`Core::advertise`] did.
+/// The result of [`Core::advertise`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Advertised {
     /// The ledger already listed this address.
     Unchanged,
-    /// The listing was brought up to date; holds the digest of the last
-    /// envelope it took, which may be one of several.
+    /// The listing was updated. Contains the digest of the last envelope of
+    /// the update, which can have more than one envelope.
     Written(EnvelopeDigest),
-    /// The ledger does not list this node, so there is nothing to update.
+    /// The ledger does not list this node, so there is no listing to update.
     NotListed,
-    /// The ledger lists this node under the endpoint id given, not the
-    /// one it serves on, so the listing is not this endpoint's to keep.
+    /// The ledger lists this node under the given endpoint id, not the
+    /// endpoint id that it serves on. Thus this endpoint does not keep the
+    /// listing.
     OtherEndpoint(iroh::EndpointId),
-    /// The listing is stale, but this node's signature alone would not
-    /// carry the update.
+    /// The listing is stale, but the signature of this node alone is not
+    /// sufficient for the update.
     CannotSign(CannotSignAlone),
 }
 
-/// Why [`Core::advertise`] could not run.
+/// The reason that [`Core::advertise`] could not run.
 #[derive(Debug, thiserror::Error)]
 pub enum AdvertiseError {
     #[error("the endpoint address has no ledger encoding")]
@@ -1166,7 +1177,7 @@ pub enum AdvertiseError {
     ServerGone,
 }
 
-/// Why an envelope signed by this node alone would not apply.
+/// The reason that an envelope signed only by this node does not apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CannotSignAlone {
     #[error("this node's key weighs {own}, below the ledger's floor of {min}")]
@@ -1175,18 +1186,18 @@ pub enum CannotSignAlone {
     Signatures { min: u32 },
 }
 
-/// Draws 32 bytes for an invite token, from the same source as a key.
+/// Gets 32 random bytes for an invite token, from the same source as a key.
 pub(crate) fn draw_token() -> Result<[u8; 32], rand::rngs::SysError> {
     let mut token = [0u8; 32];
     SysRng.try_fill_bytes(&mut token)?;
     Ok(token)
 }
 
-/// Draws 32 bytes of key material.
+/// Gets 32 random bytes of key material.
 ///
-/// Straight from the OS rather than through a userspace generator: this is
-/// one 32-byte draw, so ThreadRng's speed buys nothing and it leaves PRNG
-/// state that outlives the key.
+/// Gets them directly from the OS, not through a userspace generator. This
+/// is one 32-byte read, so the speed of ThreadRng gives no benefit, and
+/// ThreadRng keeps PRNG state that exists after the key.
 fn draw_secret() -> Result<[u8; 32], InitError> {
     let mut secret = [0u8; 32];
     SysRng
@@ -1195,13 +1206,13 @@ fn draw_secret() -> Result<[u8; 32], InitError> {
     Ok(secret)
 }
 
-/// Creates the state directory, 0750 on unix: the group needs traverse to
-/// reach the control socket in it.
+/// Creates the state directory, with mode 0750 on unix: the group needs
+/// traverse permission to get to the control socket in it.
 async fn create_state_dir(state_dir: &Path) -> Result<(), InitError> {
     fs::create_dir_all(state_dir)
         .await
         .map_err(|e| InitError::IO(e, "creating state-dir"))?;
-    // Set, not left to `create_dir_all`, which honours the umask.
+    // Set the mode here: `create_dir_all` uses the umask.
     #[cfg(unix)]
     fs::set_permissions(
         state_dir,
@@ -1212,41 +1223,46 @@ async fn create_state_dir(state_dir: &Path) -> Result<(), InitError> {
     Ok(())
 }
 
-/// What a compaction pass did to the envelope log.
+/// The result of a compaction pass on the envelope log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Compacted {
-    /// Where the oldest envelope stood before.
+    /// The oldest envelope before the pass.
     pub from: EnvelopeDigest,
-    /// Where it stands now — `from`, when nothing moved it.
+    /// The oldest envelope after the pass. It is `from` if the pass did not
+    /// move it.
     pub to: EnvelopeDigest,
-    /// How many envelopes were pruned — removed from the log.
+    /// The number of envelopes pruned (removed from the log).
     pub pruned: u64,
 }
 
-/// Why a compaction pass failed.
+/// The reason that a compaction pass failed.
 #[derive(Debug, thiserror::Error)]
 pub enum CompactError {
     #[error("pruning the chain")]
     Chain(#[source] ChainError),
-    /// Recording the new root failed; nothing was pruned.
+    /// The new root could not be recorded. Nothing was pruned.
     #[error("recording the new oldest envelope")]
     IO(#[source] std::io::Error),
-    /// The server is not running, or is on its way down.
+    /// The server is not running, or is stopping.
     #[error("the server is shutting down")]
     ServerGone,
 }
 
-/// Where compaction cuts the canonical path — the oldest envelope kept —
-/// and how many envelopes fall past it; `None` when none do. `path` is
-/// the canonical walk newest-first, each entry with when this node first
-/// stored it.
+/// The point where compaction cuts the canonical path (the oldest envelope
+/// that it keeps), and the number of envelopes after the cut. `None` if
+/// there are no envelopes to cut. `path` is the canonical walk, newest
+/// first, with the time when this node first stored each entry.
 ///
-/// An envelope is kept while any clause holds: it is among the newest
-/// `keep_envelopes`; it was stored at or after `cutoff` (`None` keeps
-/// everything); or a digest in `pinned` has not been walked past yet — one
-/// that never turns up keeps the whole path, until the invite pinning it
-/// expires. Arrival is parent-first, so along the path the times only
-/// fall: past the first envelope failing every clause, the rest fail too.
+/// An envelope is kept if one or more of these conditions is true:
+///  - It is one of the newest `keep_envelopes`.
+///  - It was stored at or after `cutoff`. `None` keeps all envelopes.
+///  - The walk has not yet passed a digest in `pinned`. If a pinned digest
+///    is not on the path, the full path is kept until the invite that
+///    pins it expires.
+///
+/// Envelopes arrive parents first, so the times on the path only decrease.
+/// After the first envelope that fails all conditions, all remaining
+/// envelopes also fail.
 fn choose_cut(
     path: &[(EnvelopeDigest, StoredAt)],
     keep_envelopes: NonZeroU32,
@@ -1261,30 +1277,31 @@ fn choose_cut(
         if pins || !unseen.is_empty() || index < keep || stored_at >= cutoff {
             continue;
         }
-        // `index >= 1`: the head is always kept, `keep_envelopes` being
-        // at least one.
+        // `index >= 1`: the head is always kept, because `keep_envelopes`
+        // is at least one.
         let (cut, _) = path[index - 1];
         return Some((cut, (path.len() - index) as u64));
     }
     None
 }
 
-/// Durably records `oldest` as the digest the chain reopens from: staged
-/// beside the final name and renamed over it, so a crash leaves the old
-/// reading or the new, never a truncated one.
+/// Durably records `oldest` as the digest that the chain reopens from. The
+/// value is written to a file next to the final name, then renamed over it.
+/// Thus a crash leaves the old value or the new value, never a truncated
+/// value.
 async fn write_oldest(state_dir: &Path, oldest: EnvelopeDigest) -> Result<(), std::io::Error> {
     let staged = state_dir.join(format!("{OLDEST_ENVELOPE_FILENAME}.next"));
     let mut file = fs::File::create(&staged).await?;
     file.write_all(oldest.as_bytes()).await?;
-    // `write_all` only queues the bytes; `sync_all` waits, so the rename
-    // cannot land ahead of the content it names.
+    // `write_all` only queues the bytes. `sync_all` waits, so the rename
+    // cannot occur before the content is written.
     file.sync_all().await?;
     drop(file);
     fs::rename(&staged, state_dir.join(OLDEST_ENVELOPE_FILENAME)).await
 }
 
-/// Writes key material to `path`, reporting the two ways that fails under
-/// the labels given.
+/// Writes key material to `path`. Reports the two possible failures with
+/// the given labels.
 async fn write_secret(
     path: &Path,
     secret: &[u8; 32],
@@ -1292,9 +1309,10 @@ async fn write_secret(
 ) -> Result<(), InitError> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    // Created 0600 rather than relaxed-then-tightened: a secret key must never
-    // exist group- or world-readable, not even for the width of one write.
-    // `mode` is tokio's own inherent unix-only method, not `OpenOptionsExt`.
+    // Create with mode 0600. Do not create with wider permissions and then
+    // restrict them: a secret key must never be group- or world-readable, not
+    // even for the duration of one write. `mode` is the unix-only inherent
+    // method of tokio, not `OpenOptionsExt`.
     #[cfg(unix)]
     options.mode(0o600);
 
@@ -1306,12 +1324,11 @@ async fn write_secret(
         .await
         .map_err(|e| InitError::IO(e, saving))?;
 
-    // `write_all` only queues the bytes onto tokio's blocking pool, and a
-    // dropped `File` never waits for them: without this the read that
-    // follows can find the file still empty — or, on a rewrite, truncated
-    // back to nothing. `sync_all` waits, and puts the key somewhere a
-    // crash cannot take it: a node that loses this file loses the endpoint
-    // peers dial it at.
+    // `write_all` only queues the bytes onto the tokio blocking pool, and a
+    // dropped `File` never waits for them. Without this, the next read can
+    // find the file empty, or truncated to nothing on a rewrite. `sync_all`
+    // waits, and makes the key durable against a crash: a node that loses
+    // this file loses the endpoint that peers dial.
     file.sync_all().await.map_err(|e| InitError::IO(e, saving))
 }
 
@@ -1319,17 +1336,17 @@ async fn write_secret(
 pub enum InitError {
     /// An I/O error.
     IO(std::io::Error, &'static str),
-    /// The state directory already holds a cluster; holds that directory.
+    /// The state directory already contains a cluster. Contains that directory.
     AlreadyInitialized(PathBuf),
     /// The OS could not supply entropy for a new key.
     Entropy(rand::rngs::SysError),
     /// The genesis envelope could not be encoded to be signed.
     Wire(wire::Error),
-    /// The signing key file was not exactly 32 bytes; holds it and the length found.
+    /// The signing key file was not exactly 32 bytes. Contains its path and length.
     SigningKeyLength(PathBuf, usize),
-    /// The iroh secret file was not exactly 32 bytes; holds it and the length found.
+    /// The iroh secret file was not exactly 32 bytes. Contains its path and length.
     IrohSecretLength(PathBuf, usize),
-    /// The oldest-envelope file was not exactly 32 bytes; holds the length found.
+    /// The oldest-envelope file was not exactly 32 bytes. Contains its length.
     OldestDigestLength(usize),
     /// An error occurred initializing the sqlite database.
     Storage(storage::sqlite::Error),
@@ -1398,8 +1415,8 @@ mod tests {
 
     const KEEP_TWO: NonZeroU32 = NonZeroU32::new(2).unwrap();
 
-    /// A canonical path newest-first: digests 9, 8, …, stored one
-    /// millisecond apart, the newest at `newest` millis.
+    /// A canonical path, newest first: digests 9, 8, …, stored one
+    /// millisecond apart. The newest is at `newest` millis.
     fn path(len: u8, newest: i64) -> Vec<(EnvelopeDigest, StoredAt)> {
         (0..len)
             .map(|n| (digest(9 - n), at(newest - i64::from(n))))
@@ -1408,15 +1425,15 @@ mod tests {
 
     #[test]
     fn the_newest_envelopes_are_kept_by_count() {
-        // Everything is old; only the count clause holds anything.
+        // All envelopes are old. Only the count condition keeps envelopes.
         let cut = choose_cut(&path(5, 1_000), KEEP_TWO, Some(at(2_000)), &BTreeSet::new());
         assert_eq!(cut, Some((digest(8), 3)));
     }
 
     #[test]
     fn young_envelopes_are_kept_past_the_count() {
-        // The three newest are at or after the cutoff, so the time clause
-        // outholds the count clause.
+        // The three newest are at or after the cutoff, so the time condition
+        // keeps more envelopes than the count condition.
         let cut = choose_cut(&path(5, 1_000), KEEP_TWO, Some(at(998)), &BTreeSet::new());
         assert_eq!(cut, Some((digest(7), 2)));
     }

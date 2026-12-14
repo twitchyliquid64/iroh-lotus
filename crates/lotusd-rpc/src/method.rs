@@ -1,4 +1,4 @@
-//! What ties a request to the answers it draws back.
+//! The link between a request and its responses.
 
 use crate::{
     ChainRange, Compact, Compacted, CreateInvite, EnvelopeFrame, Error, GetChainRange,
@@ -9,26 +9,26 @@ use crate::{
 
 /// One method of the local control protocol.
 ///
-/// Implemented on the request payload itself, so a caller names a method by
-/// the value it sends and never has to name the response type: [`call`] and
-/// [`Call`] hand back `Self::Response` already unwrapped.
+/// The request payload implements this trait. Thus a caller identifies a method
+/// by the value that it sends, and does not name the response type. [`call`]
+/// and [`Call`] return `Self::Response` already unwrapped.
 ///
 /// [`call`]: crate::call
 /// [`Call`]: crate::Call
 pub trait Method: Into<Request> {
-    /// What this method is called in errors.
+    /// The name of this method in errors.
     const NAME: &'static str;
 
-    /// What one response frame carries.
+    /// The contents of one response frame.
     type Response;
 
-    /// Reads this method's answer out of a response frame.
+    /// Reads the response for this method from a response frame.
     fn read(response: Response) -> Result<Self::Response, Error>;
 }
 
-/// A method the daemon answers with exactly one response, so [`call`] can
-/// hand it back unwrapped. The others — a watch, a walk of the chain —
-/// stream, and are read through [`Call`].
+/// A method that the daemon answers with exactly one response. Thus [`call`]
+/// can return the response unwrapped. Other methods (for example, a watch or
+/// a walk of the chain) stream their responses. Read them through [`Call`].
 ///
 /// [`call`]: crate::call
 /// [`Call`]: crate::Call
@@ -37,10 +37,10 @@ pub trait AnsweredOnce: Method {}
 /// Declares the methods of the protocol, pairing each request payload with
 /// the [`Response`] variant that answers it.
 ///
-/// Kept in one place so a new method cannot be half-added: a request whose
-/// response variant is never named, or the reverse, does not compile. Each
-/// says whether it is answered `once` or `many` times, which is what lets
-/// [`call`](crate::call) refuse a streaming method.
+/// All methods are declared in one place, so a new method cannot be partly
+/// added. A request without a response variant, or the reverse, does not
+/// compile. Each method declares that it is answered `once` or `many` times.
+/// This lets [`call`](crate::call) refuse a streaming method.
 macro_rules! answered {
     (once, $request:ident) => {
         impl AnsweredOnce for $request {}
@@ -65,8 +65,8 @@ macro_rules! methods {
             fn read(response: Response) -> Result<Self::Response, Error> {
                 match response {
                     Response::$variant(value) => Ok(value),
-                    // A failure ends any method's stream, so it is this
-                    // method's answer rather than a mismatched one.
+                    // A failure ends the stream of all methods. Thus it is a
+                    // response to this method, not a mismatched response.
                     Response::Failed(failure) => Err(Error::Failed(failure)),
                     other => Err(Error::UnexpectedResponse {
                         expected: $name,

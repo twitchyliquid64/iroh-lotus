@@ -1,4 +1,4 @@
-//! Advancing the chain and watching it, both through the server actor.
+//! Tests that advance the chain and watch it, through the server actor.
 
 use std::time::Duration;
 
@@ -15,11 +15,13 @@ use wire::{
     subkey::{Subkey, SubkeyPath},
 };
 
-/// How long a notification gets before we call it lost. Generous: this
-/// bounds a test failure, it does not measure anything.
+/// The maximum time for a notification before the test fails it as lost. The
+/// value is large because it only limits a test failure. It does not measure
+/// anything.
 const GRACE: Duration = Duration::from_secs(5);
 
-/// The next notification, failing rather than hanging when none comes.
+/// Returns the next notification. Fails, and does not hang, if no
+/// notification arrives.
 async fn woken(subscription: &mut SubscriptionHandle) -> ChangeNotification {
     timeout(GRACE, subscription.next())
         .await
@@ -27,9 +29,9 @@ async fn woken(subscription: &mut SubscriptionHandle) -> ChangeNotification {
         .expect("the subscription ended without one")
 }
 
-/// Starts a server on a fresh cluster in `dir`, alongside the head it began
-/// at and the node's keys — the cluster takes no envelope this node has not
-/// signed.
+/// Starts a server on a new cluster in `dir`. Returns the server with its
+/// first head and the keys of the node. The cluster accepts no envelope that
+/// this node did not sign.
 async fn serve(dir: &TempDir) -> (EnvelopeDigest, NodeKeys, ServerHandle, JoinHandle<()>) {
     let core = Core::create_in_state_dir(dir.path().to_path_buf(), IfInitialized::Fail)
         .await
@@ -37,7 +39,7 @@ async fn serve(dir: &TempDir) -> (EnvelopeDigest, NodeKeys, ServerHandle, JoinHa
     let head = core.head();
     let signer = core.keys().clone();
 
-    // Short name on purpose: a unix socket path has to fit in SUN_LEN.
+    // The name is short because a unix socket path must fit in SUN_LEN.
     let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
     let (handle, join) = Server::new(core, listener).unwrap().run().await;
 
@@ -61,8 +63,8 @@ fn set_ns(signer: &NodeKeys, prev: EnvelopeDigest, k: &str, v: &str) -> Envelope
     )
 }
 
-/// The node's signature over `envelope`: the chain takes no envelope
-/// without one.
+/// Adds the signature of the node to `envelope`. The chain accepts no
+/// envelope without a signature.
 fn signed(signer: &NodeKeys, envelope: Envelope) -> Envelope {
     signer.sign(envelope).unwrap()
 }
@@ -77,7 +79,8 @@ fn keys(segments: &[&str]) -> SubkeyPath {
     .unwrap()
 }
 
-/// A namespace with two leaves, so writes inside it can miss each other.
+/// A namespace with two leaves, so that two writes inside it can change
+/// different paths.
 fn pair(signer: &NodeKeys, prev: EnvelopeDigest, k: &str) -> Envelope {
     signed(
         signer,
@@ -115,8 +118,8 @@ fn set_key(
     )
 }
 
-/// Splits two sibling envelopes into (winner, loser) by the fork rule:
-/// both carry the same single signature, so the higher digest wins.
+/// Sorts two sibling envelopes into (winner, loser) by the fork rule. The two
+/// have the same single signature, so the higher digest wins.
 fn ranked(a: Envelope, b: Envelope) -> (Envelope, Envelope) {
     if a.digest().unwrap() > b.digest().unwrap() {
         (a, b)
@@ -125,8 +128,8 @@ fn ranked(a: Envelope, b: Envelope) -> (Envelope, Envelope) {
     }
 }
 
-/// Brings the server down so a subscription that was never woken can say so
-/// by ending rather than by hanging.
+/// Stops the server. Then a subscription that never got a notification ends,
+/// and does not hang.
 async fn stop(handle: &ServerHandle, join: JoinHandle<()>) {
     handle.shutdown().await.unwrap();
     join.await.unwrap();
@@ -160,8 +163,8 @@ async fn a_run_of_envelopes_is_inserted_as_one_batch() {
     assert_eq!(handle.head().await.unwrap(), second.digest().unwrap());
 }
 
-/// The chain's refusal reaches the caller rather than being swallowed by
-/// the actor, and the head stays where it was.
+/// The actor returns the refusal of the chain to the caller, and does not
+/// discard it. The head does not move.
 #[tokio::test]
 async fn an_envelope_the_chain_refuses_comes_back_as_an_error() {
     let dir = TempDir::new().unwrap();
@@ -196,7 +199,7 @@ async fn a_subscription_registered_through_the_handle_is_notified() {
     assert!(notification.movement.changes.touches(&key("a"), None));
 }
 
-/// Watching one thing needs no filter built by hand.
+/// A watch of one thing does not need a manually built filter.
 #[tokio::test]
 async fn subscribing_accepts_a_bare_selector() {
     let dir = TempDir::new().unwrap();
@@ -214,8 +217,8 @@ async fn subscribing_accepts_a_bare_selector() {
     );
 }
 
-/// A subscription outlives the server it was registered with: what was
-/// already pending arrives, and then the stream ends.
+/// A subscription continues after its server stops. The pending
+/// notifications arrive, and then the stream ends.
 #[tokio::test]
 async fn a_subscription_ends_when_the_server_shuts_down() {
     let dir = TempDir::new().unwrap();
@@ -248,8 +251,8 @@ async fn a_shut_down_server_accepts_no_inserts() {
     assert!(handle.subscribe(ChangeSelector::Head).await.is_err());
 }
 
-/// A write inside one namespace is not this subscriber's business, however
-/// much the head moved.
+/// This subscriber gets no notification for a write inside another namespace,
+/// although the head moved.
 #[tokio::test]
 async fn a_write_to_one_namespace_leaves_a_subscriber_on_another_asleep() {
     let dir = TempDir::new().unwrap();
@@ -265,13 +268,14 @@ async fn a_write_to_one_namespace_leaves_a_subscriber_on_another_asleep() {
     let write = set_key(&signer, head, "a", keys(&["host"]), "two");
     handle.insert([write.clone()]).await.unwrap();
 
-    // The chain did move — the subscriber simply had no stake in it.
+    // The chain moved. The change was not relevant to the subscriber.
     assert_eq!(handle.head().await.unwrap(), write.digest().unwrap());
     stop(&handle, join).await;
     assert!(subscription.next().await.is_none());
 }
 
-/// An envelope chaining onto another cluster's genesis has no parent here.
+/// An envelope chained onto the genesis of a different cluster has no parent
+/// here.
 #[tokio::test]
 async fn an_envelope_from_another_cluster_is_refused() {
     let dir = TempDir::new().unwrap();
@@ -299,8 +303,8 @@ async fn an_envelope_from_another_cluster_is_refused() {
     assert!(subscription.next().await.is_none());
 }
 
-/// A write into a namespace that is not there is refused, and nothing about
-/// the chain moves.
+/// A write into a namespace that does not exist is refused. The chain does
+/// not change.
 #[tokio::test]
 async fn a_write_to_an_unknown_namespace_is_refused() {
     let dir = TempDir::new().unwrap();
@@ -324,7 +328,8 @@ async fn a_write_to_an_unknown_namespace_is_refused() {
     assert!(subscription.next().await.is_none());
 }
 
-/// An `Init` opens a chain and cannot be applied to one already open.
+/// An `Init` opens a chain. It cannot be applied to a chain that is already
+/// open.
 #[tokio::test]
 async fn an_init_envelope_cannot_be_inserted_into_an_open_chain() {
     let dir = TempDir::new().unwrap();
@@ -345,9 +350,9 @@ async fn an_init_envelope_cannot_be_inserted_into_an_open_chain() {
     assert_eq!(handle.head().await.unwrap(), head);
 }
 
-/// A run that breaks part-way keeps the prefix it already stored, so the
-/// refusal comes back alongside a head that moved — and subscribers are
-/// told about the part that landed.
+/// If a sequence fails in the middle, the chain keeps the prefix that it
+/// already stored. Thus the refusal comes back with a head that moved.
+/// Subscribers get a notification for the stored part.
 #[tokio::test]
 async fn a_batch_with_a_gap_keeps_its_prefix_and_still_notifies() {
     let dir = TempDir::new().unwrap();
@@ -373,8 +378,8 @@ async fn a_batch_with_a_gap_keeps_its_prefix_and_still_notifies() {
     assert!(!notification.movement.changes.touches(&key("b"), None));
 }
 
-/// A fork that loses is no error — it is reported as the head not having
-/// moved, and nothing is woken.
+/// A fork that loses is not an error. The result is that the head did not
+/// move, and no subscriber gets a notification.
 #[tokio::test]
 async fn a_losing_fork_is_reported_unchanged_and_wakes_nobody() {
     let dir = TempDir::new().unwrap();
@@ -393,7 +398,7 @@ async fn a_losing_fork_is_reported_unchanged_and_wakes_nobody() {
     assert!(subscription.next().await.is_none());
 }
 
-/// An envelope already in the log moves nothing the second time around.
+/// An envelope that is already in the log changes nothing the second time.
 #[tokio::test]
 async fn a_duplicate_envelope_is_reported_and_wakes_nobody() {
     let dir = TempDir::new().unwrap();
@@ -408,8 +413,9 @@ async fn a_duplicate_envelope_is_reported_and_wakes_nobody() {
     assert!(subscription.next().await.is_none());
 }
 
-/// The other side of the fork: the winner arriving second reorgs, which is
-/// reported as such and is news to a subscriber on either branch.
+/// The other side of the fork: if the winner arrives second, it causes a
+/// reorg. The result is a reorg, and subscribers on the two branches get a
+/// notification.
 #[tokio::test]
 async fn a_winning_fork_is_reported_as_a_reorg_and_wakes_subscribers() {
     let dir = TempDir::new().unwrap();
@@ -434,8 +440,8 @@ async fn a_winning_fork_is_reported_as_a_reorg_and_wakes_subscribers() {
     assert_eq!(notification.head, winner.digest().unwrap());
 }
 
-/// The point of the whole thing: an envelope that was canonical and is
-/// rewritten out of history wakes whoever was watching it.
+/// The main purpose: when an envelope that was canonical is removed from
+/// history, each watcher of the envelope gets a notification.
 #[tokio::test]
 async fn a_watcher_is_woken_when_its_envelope_is_reorged_out() {
     let dir = TempDir::new().unwrap();
@@ -454,11 +460,12 @@ async fn a_watcher_is_woken_when_its_envelope_is_reorged_out() {
     let notification = woken(&mut subscription).await;
     assert!(notification.movement.orphaned.contains(&orphan));
     assert_eq!(notification.head, winner.digest().unwrap());
-    // And the chain agrees with what it was told.
+    // The chain agrees with the notification.
     assert!(!handle.contains(orphan).await.unwrap());
 }
 
-/// Everything above the fork goes, not only the envelope that was the head.
+/// All envelopes after the fork are removed, not only the envelope that was
+/// the head.
 #[tokio::test]
 async fn a_watcher_below_the_head_is_woken_by_a_deep_reorg() {
     let dir = TempDir::new().unwrap();
@@ -473,7 +480,7 @@ async fn a_watcher_below_the_head_is_woken_by_a_deep_reorg() {
     let tail = set_ns(&signer, loser.digest().unwrap(), "c", "3");
     handle.insert([loser.clone(), tail.clone()]).await.unwrap();
 
-    // Watching the envelope one below the head, not the head itself.
+    // Watch the envelope immediately below the head, not the head.
     let orphan = loser.digest().unwrap();
     let mut subscription = handle.watch_orphaned(orphan).await.unwrap().unwrap();
 
@@ -484,11 +491,12 @@ async fn a_watcher_below_the_head_is_woken_by_a_deep_reorg() {
         notification.movement.orphaned,
         [orphan, tail.digest().unwrap()].into()
     );
-    // The fork point never left the chain.
+    // The fork point stayed on the chain.
     assert!(handle.contains(base.digest().unwrap()).await.unwrap());
 }
 
-/// The fork point survives a reorg, so a watcher on it stays asleep.
+/// The fork point stays on the chain after a reorg, so a watcher on it gets
+/// no notification.
 #[tokio::test]
 async fn a_watcher_on_a_surviving_envelope_sleeps_through_a_reorg() {
     let dir = TempDir::new().unwrap();
@@ -514,8 +522,9 @@ async fn a_watcher_on_a_surviving_envelope_sleeps_through_a_reorg() {
     assert!(subscription.next().await.is_none());
 }
 
-/// Watching an envelope that is already off the chain answers `None`: it
-/// will never be taken off again, so there is nothing to wait for.
+/// A watch of an envelope that is already removed from the chain returns
+/// `None`. The envelope cannot be removed again, so there is nothing to wait
+/// for.
 #[tokio::test]
 async fn watching_an_envelope_already_off_the_chain_answers_none() {
     let dir = TempDir::new().unwrap();
@@ -526,7 +535,7 @@ async fn watching_an_envelope_already_off_the_chain_answers_none() {
     );
     handle.insert([winner]).await.unwrap();
 
-    // The loser never became canonical.
+    // The loser was never canonical.
     handle.insert([loser.clone()]).await.unwrap();
     let orphan = loser.digest().unwrap();
 
@@ -534,7 +543,8 @@ async fn watching_an_envelope_already_off_the_chain_answers_none() {
     assert!(handle.watch_orphaned(orphan).await.unwrap().is_none());
 }
 
-/// An envelope the log never held is off the chain like any other.
+/// An envelope that the log never held is not on the chain, the same as other
+/// removed envelopes.
 #[tokio::test]
 async fn watching_an_unknown_envelope_answers_none() {
     let dir = TempDir::new().unwrap();
@@ -545,7 +555,7 @@ async fn watching_an_unknown_envelope_answers_none() {
     assert!(handle.watch_orphaned(unknown).await.unwrap().is_none());
 }
 
-/// Registering leaves nothing behind when it answers `None`.
+/// A registration that returns `None` keeps no state.
 #[tokio::test]
 async fn a_refused_watch_registers_no_subscription() {
     let dir = TempDir::new().unwrap();

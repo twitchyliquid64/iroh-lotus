@@ -1,22 +1,27 @@
-//! The gate: accepts client connections on the filer's endpoint and holds
-//! each one to what the ledger permits its endpoint id.
+//! The gate. It accepts client connections on the endpoint of the filer,
+//! and limits each client to the permission that the ledger gives its
+//! endpoint id.
 //!
-//! A client is only ever what its endpoint id says — iroh authenticated
-//! that at the handshake — and whether that id may use a volume is ledger
-//! state. It is judged when the client says which volume it wants, and
-//! again on every change to the ledger for as long as the connection
-//! stands: a client removed, or cut back from read-write, is hung up on.
-//! A change that leaves its grant alone leaves the connection alone.
+//! The identity of a client is only its endpoint id, which iroh
+//! authenticated at the handshake. The ledger state controls if that id can
+//! use a volume. The gate judges the client when the client names the
+//! volume. While the connection is open, the gate judges the client again
+//! on each change to the ledger:
+//!  - If the client is removed, or its mode decreases from read-write, the
+//!    gate closes the connection.
+//!  - If a change does not alter the grant of the client, the connection
+//!    stays open.
 //!
-//! Once admitted, every stream the client opens is one operation on the
-//! volume ([`filer_proto::fs`]), each served on a task of its own. What a
-//! connection may do is fixed when it is admitted — a grant that narrows
-//! ends the connection rather than changing it — so an operation is held
-//! to the mode the client was welcomed at.
+//! After the gate accepts a client, each stream that the client opens is one
+//! operation on the volume ([`filer_proto::fs`]). Each operation runs on its
+//! own task. The mode of a connection is fixed when the gate accepts it. A
+//! grant that decreases closes the connection, and does not change it. Thus
+//! each operation is limited to the mode in the welcome.
 //!
-//! A ledger that cannot be read admits nobody new. Connections already
-//! judged are kept through it — a restart of the local daemon should not
-//! unmount every client — and judged again once it reads.
+//! If the ledger cannot be read, the gate accepts no new clients. It keeps
+//! the connections that it already judged, so that a restart of the local
+//! daemon does not unmount all clients. When the ledger can be read again,
+//! the gate judges these connections again.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -45,30 +50,31 @@ use crate::{
     view::View,
 };
 
-/// The directories behind the volumes a filer serves.
+/// The directories of the volumes that a filer serves.
 pub(crate) type Volumes = Arc<BTreeMap<VolumeName, Arc<Backing>>>;
 
-/// How many client connections are served at once; further attempts are
-/// refused at the handshake.
+/// The maximum number of client connections that are served at the same
+/// time. The gate refuses more connections at the handshake.
 pub const DEFAULT_CONNECTION_LIMIT: usize = 256;
 
-/// How long a client gets to say which volume it wants.
+/// The time that a client has to name the volume that it wants.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long open connections get to close on shutdown before their tasks
-/// are aborted.
+/// The time that open connections have to close on shutdown. After this
+/// time, their tasks are aborted.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 fn close(conn: &Connection, reason: Close) {
     conn.close(VarInt::from_u32(reason.code()), reason.reason());
 }
 
-/// What `client` may do on `volume` as the ledger stands in `view`, for
-/// the filer with endpoint id `filer`; or the reason to refuse it.
+/// The mode of `client` on `volume`, from the ledger in `view`, for the filer
+/// with endpoint id `filer`. Otherwise, the reason to refuse the client.
 ///
-/// A volume the ledger does not list and a client it does not permit are
-/// refused alike, before whether the volume is this filer's to serve is
-/// said: only a permitted client learns that.
+/// A volume that the ledger does not list and a client that the ledger does
+/// not permit get the same refusal. This check comes before the check that
+/// the volume belongs to this filer. Thus only a permitted client learns if
+/// this filer serves the volume.
 fn judge(
     view: &View,
     filer: EndpointId,
@@ -87,8 +93,8 @@ fn judge(
     }
 }
 
-/// The reason to hang up on a connection admitted at `held`, as the
-/// ledger stands in `view`; `None` while it may stay.
+/// The reason to close a connection that was accepted with mode `held`, from
+/// the ledger in `view`. Returns `None` if the connection can stay open.
 fn revoked(
     view: &View,
     filer: EndpointId,
@@ -106,7 +112,7 @@ fn revoked(
     }
 }
 
-/// The gate, before it is run.
+/// The gate, before it runs.
 pub(crate) struct Gate {
     pub(crate) endpoint: Endpoint,
     pub(crate) volumes: Volumes,
@@ -122,14 +128,14 @@ impl Gate {
                 biased;
 
                 () = cancel.cancelled() => return Self::stop(conns).await,
-                // Reap finished connections so `conns.len()` is the live count.
+                // Remove finished connections, so that `conns.len()` is the live count.
                 Some(res) = conns.join_next() => {
                     if let Err(e) = res && e.is_panic() {
                         tracing::error!(error = %e, "client connection task panicked");
                     }
                 }
                 incoming = self.endpoint.accept() => {
-                    // The endpoint was closed under us.
+                    // A different task closed the endpoint.
                     let Some(incoming) = incoming else {
                         return Self::stop(conns).await;
                     };
@@ -150,8 +156,9 @@ impl Gate {
         }
     }
 
-    /// Waits for every connection's task, aborting what lingers. The
-    /// tasks hold the token that was just cancelled, and close on it.
+    /// Waits for the task of each connection, and aborts the tasks that do
+    /// not end in time. The tasks hold the cancelled token, and close when
+    /// it is cancelled.
     async fn stop(mut conns: JoinSet<()>) {
         let drained = timeout(SHUTDOWN_GRACE, async {
             while conns.join_next().await.is_some() {}
@@ -167,11 +174,11 @@ impl Gate {
     }
 }
 
-/// Finishes the handshake with one client and serves it until either side
-/// hangs up.
+/// Completes the handshake with one client and serves it until one side
+/// closes the connection.
 ///
-/// Handshake failures are logged and dropped: the endpoint's UDP socket
-/// takes whatever the network sends it, solicited or not.
+/// Handshake failures are logged and dropped. The UDP socket of the endpoint
+/// receives all data that the network sends to it, requested or not.
 async fn connection(
     incoming: Incoming,
     filer: EndpointId,
@@ -193,7 +200,7 @@ async fn connection(
             return;
         }
     };
-    // The endpoint accepts only the framings' ALPNs.
+    // The endpoint accepts only the ALPNs of the framings.
     let link = match Link::new(conn.clone()) {
         Ok(link) => link,
         Err(e) => {
@@ -220,8 +227,8 @@ async fn connection(
     .await
 }
 
-/// Serves one connection. Returns the reason to close it, or `None` when
-/// the client already has.
+/// Serves one connection. Returns the reason to close it, or `None` if the
+/// client already closed it.
 async fn serve(
     link: &Link,
     filer: EndpointId,
@@ -240,7 +247,7 @@ async fn serve(
     };
     tracing::info!(%volume, mode = %held, framing = %link.framing(), "client admitted");
 
-    // Dropped with the connection, which ends whatever is still running.
+    // This is dropped with the connection, which ends all operations that still run.
     let mut operations: JoinSet<()> = JoinSet::new();
     loop {
         tokio::select! {
@@ -249,8 +256,8 @@ async fn serve(
                     tracing::error!(error = %e, "operation task panicked");
                 }
             }
-            // How many run at once is the connection's stream limit: a
-            // stream counts against it until its reply is read.
+            // The stream limit of the connection sets how many operations
+            // run at the same time. A stream counts until its reply is read.
             stream = link.accept() => match stream {
                 Ok((send, recv)) => {
                     operations.spawn(operation(Arc::clone(backing), held, send, recv));
@@ -258,7 +265,7 @@ async fn serve(
                 Err(_) => return None,
             },
             changed = view.changed() => {
-                // The view's task is gone, and the filer with it.
+                // The task of the view ended, so the filer is stopping.
                 if changed.is_err() {
                     return Some(Close::ShuttingDown);
                 }
@@ -272,9 +279,9 @@ async fn serve(
     }
 }
 
-/// Reads the client's [`Hello`] and answers it. Returns the volume and
-/// mode it was admitted at, or the reason to close — `None` when the
-/// connection is already gone.
+/// Reads the [`Hello`] of the client and replies to it. Returns the volume
+/// and the mode of the client, or the reason to close. The reason is `None`
+/// if the connection is already closed.
 async fn admit(
     link: &Link,
     filer: EndpointId,
@@ -297,7 +304,7 @@ async fn admit(
     Ok((hello.volume, mode))
 }
 
-/// Serves one operation: reads the request, carries it out, answers.
+/// Serves one operation: reads the request, does it, and sends the reply.
 async fn operation(backing: Arc<Backing>, held: Mode, mut send: Outbound, mut recv: Inbound) {
     let request: Request = match read_frame(&mut recv).await {
         Ok(request) => request,
@@ -315,8 +322,8 @@ async fn operation(backing: Arc<Backing>, held: Mode, mut send: Outbound, mut re
             .await
             .unwrap_or_else(Reply::Error),
     };
-    // Whatever of a put's bytes went unread is not wanted. Failing only
-    // where the stream is already done with.
+    // The unread bytes of a put are not necessary. This fails only if the
+    // stream already ended.
     let _ = recv.stop(VarInt::from_u32(0));
     if let Err(error) = write_frame(&mut send, &reply).await {
         tracing::debug!(%error, "writing a reply");
@@ -327,7 +334,7 @@ async fn operation(backing: Arc<Backing>, held: Mode, mut send: Outbound, mut re
     }
 }
 
-/// Runs `work` against the backing filesystem, which blocks.
+/// Runs `work` on the backing filesystem. The work blocks.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Errno> + Send + 'static,
 ) -> Result<T, Errno> {
@@ -337,8 +344,9 @@ async fn blocking<T: Send + 'static>(
     })
 }
 
-/// Serves a put: its bytes, then the digest they must hash to, into a
-/// partial file put in place only once both are in.
+/// Serves a put. It reads the bytes, then the digest that the bytes must
+/// hash to. It writes the bytes to a partial file, and moves that file into
+/// place only after it has both.
 async fn put_file(backing: Arc<Backing>, put: Put, recv: &mut Inbound) -> Result<Attr, Errno> {
     let (partial, file) = {
         let (backing, put) = (Arc::clone(&backing), put.clone());
@@ -360,7 +368,7 @@ async fn put_file(backing: Arc<Backing>, put: Put, recv: &mut Inbound) -> Result
     blocking(move || backing.finish_put(partial, file, &put, digest)).await
 }
 
-/// Copies exactly `size` bytes from `recv` into `file`, and gives their
+/// Copies exactly `size` bytes from `recv` into `file`, and returns their
 /// digest.
 async fn receive(
     recv: &mut Inbound,
@@ -384,7 +392,7 @@ async fn receive(
             backing_errno(error)
         })?;
     }
-    // Ended short of what the header said.
+    // The stream ended before the size in the header.
     if body.limit() > 0 {
         return Err(Errno::Invalid);
     }
@@ -409,8 +417,8 @@ mod tests {
         VolumeName::try_new("scratch").unwrap()
     }
 
-    /// A view of one volume, `scratch`, claimed by `filer` and permitting
-    /// `clients`.
+    /// A view of one volume, `scratch`, that `filer` claims and that
+    /// permits `clients`.
     fn view(filer: EndpointId, clients: &[(EndpointId, &str)]) -> View {
         let allowed: Value = clients
             .iter()

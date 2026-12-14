@@ -1,17 +1,20 @@
-//! What the ledger says about filers and their volumes, for both sides.
+//! The ledger data about filers and their volumes, for the filer and the client.
 //!
-//! `filerd` writes its address here and reads who may connect; a client
-//! beside a lotusd reads where a volume's filer is, and may list itself as
-//! allowed. Apart from `filer-client` so a client away from any cluster
-//! needs neither this nor a lotusd: a ticket stands in for the ledger.
+//! `filerd` writes its address to the ledger and reads which clients can
+//! connect. A client that runs next to a lotusd reads the address of the
+//! filer of a volume, and can add itself to the allowed clients. This crate
+//! is separate from `filer-client`. Thus a client that is not near a cluster
+//! does not need this crate or a lotusd. That client uses a ticket in place
+//! of the ledger.
 //!
-//! - The model ([`Entry`], [`schema`], ...) is pure: values in, what they
-//!   mean out.
-//! - [`Ledger`] is the `filers` namespace through a lotusd's control
-//!   socket: where a filer is ([`Locate`](filer_client::Locate)), its
-//!   ticket, and enrolling a client.
-//! - [`Volume`] is how a command names a volume: by name, found in the
-//!   ledger, or by ticket.
+//! - The model ([`Entry`], [`schema`], ...) is pure: it takes values and
+//!   returns their meaning.
+//! - [`Ledger`] is the `filers` namespace through the control socket of a
+//!   lotusd. It gives the address of a filer
+//!   ([`Locate`](filer_client::Locate)), its ticket, and the enrollment of
+//!   a client.
+//! - [`Volume`] is how a command names a volume: by a name, which the
+//!   ledger resolves, or by a ticket.
 
 mod model;
 pub use model::{

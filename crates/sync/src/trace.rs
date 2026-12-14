@@ -1,7 +1,8 @@
-//! Compact one-line summaries of machine traffic for `tracing` output.
+//! Short one-line summaries of machine inputs and effects for `tracing` output.
 //!
-//! Deliberately not `Debug`: an `Envelopes` batch would dump whole
-//! payloads into the log, where a line wants counts and short digests.
+//! This does not use `Debug` on purpose. `Debug` of an `Envelopes` batch
+//! writes all payloads into the log. A log line needs only counts and short
+//! digests.
 
 use core::fmt;
 
@@ -12,8 +13,8 @@ use crate::{
     session::{Answer, Effect, Input, Query},
 };
 
-/// The first eight hex characters of a digest — enough to correlate log
-/// lines, short enough to keep them readable.
+/// The first eight hex characters of a digest. This is sufficient to match
+/// log lines, and short enough to keep them readable.
 struct Short(EnvelopeDigest);
 
 impl fmt::Display for Short {
@@ -27,7 +28,7 @@ pub(crate) fn input(input: &Input) -> impl fmt::Display {
     InputSummary(input)
 }
 
-/// Summarizes a `handle` call's effects, in order.
+/// Summarizes the effects of a `handle` call, in order.
 pub(crate) fn effects<O: fmt::Debug>(effects: &[Effect<O>]) -> impl fmt::Display {
     EffectsSummary(effects)
 }

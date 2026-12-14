@@ -1,5 +1,6 @@
-//! Schemas, end to end: written over the control socket like any other
-//! value, and from then on the daemon refuses what breaks them.
+//! End-to-end tests of schemas. A client writes a schema over the control
+//! socket, as any other value. After that, the daemon refuses writes that do
+//! not conform to it.
 
 use std::path::{Path, PathBuf};
 
@@ -16,20 +17,20 @@ use wire::{
     subkey::SubkeyPath,
 };
 
-/// Starts a server on the cluster in `core`, alongside the socket clients
-/// reach it on.
+/// Starts a server on the cluster in `core`. Returns it with the socket on
+/// which clients connect to it.
 ///
-/// The handle comes back for the caller to hold: the mainloop stops as soon
-/// as the last one is dropped.
+/// The caller must keep the returned handle. The mainloop stops when the last
+/// handle is dropped.
 async fn serve(dir: &TempDir, core: Core) -> (PathBuf, ServerHandle, JoinHandle<()>) {
-    // Short name on purpose: a unix socket path has to fit in SUN_LEN.
+    // The name is short because a unix socket path must fit in SUN_LEN.
     let path = dir.path().join("s.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (handle, join) = Server::new(core, listener).unwrap().run().await;
     (path, handle, join)
 }
 
-/// Starts a server on a fresh cluster in `dir`.
+/// Starts a server on a new cluster in `dir`.
 async fn fresh(dir: &TempDir) -> (PathBuf, ServerHandle, JoinHandle<()>) {
     let core = Core::create_in_state_dir(dir.path().to_path_buf(), IfInitialized::Fail)
         .await
@@ -76,7 +77,7 @@ async fn set(
     .await
 }
 
-/// The value `k` holds at `path`.
+/// Returns the value of `k` at `path`.
 async fn value_at(socket: &Path, k: &str, path: Option<SubkeyPath>) -> Option<Value> {
     let stream = UnixStream::connect(socket).await.unwrap();
     call(stream, Read { key: key(k), path })
@@ -85,8 +86,8 @@ async fn value_at(socket: &Path, k: &str, path: Option<SubkeyPath>) -> Option<Va
         .value
 }
 
-/// What the daemon said when it rejected a write — as opposed to doing
-/// it, or breaking.
+/// Returns the message of the daemon when it rejected a write. Panics if the
+/// daemon did the write, or if the daemon failed.
 fn rejection(result: Result<Written, Error>) -> String {
     match result {
         Err(Error::Failed(failure)) if failure.kind == FailureKind::Rejected => failure.message,
@@ -103,8 +104,8 @@ fn cfg() -> Value {
     ])
 }
 
-/// The schema [`cfg`] conforms to: `host` required, `port` a port number,
-/// `tags` at most two strings.
+/// The schema to which [`cfg`] conforms: `host` is required, `port` is a port
+/// number, and `tags` is a maximum of two strings.
 fn cfg_schema() -> Value {
     map([
         ("type", "struct".into()),
@@ -137,7 +138,7 @@ fn cfg_schema() -> Value {
     ])
 }
 
-/// A daemon holding [`cfg`] under `cfg`, with [`cfg_schema`] in force.
+/// A daemon that holds [`cfg`] under `cfg`, with [`cfg_schema`] applied.
 async fn governed(dir: &TempDir) -> (PathBuf, ServerHandle, JoinHandle<()>) {
     let (socket, handle, join) = fresh(dir).await;
     set(&socket, "cfg", None, cfg()).await.unwrap();
@@ -147,7 +148,7 @@ async fn governed(dir: &TempDir) -> (PathBuf, ServerHandle, JoinHandle<()>) {
     (socket, handle, join)
 }
 
-/// A schema is written like any value, and reads back as one.
+/// A schema is written as any other value, and it reads back as a value.
 #[tokio::test]
 async fn a_schema_is_written_and_read_like_any_value() {
     let dir = TempDir::new().unwrap();
@@ -192,8 +193,8 @@ async fn writes_that_keep_to_the_schema_are_accepted() {
     );
 }
 
-/// A write that breaks the schema is rejected with where and how, and
-/// neither the head nor the value moves.
+/// A write that does not conform to the schema is rejected. The error tells
+/// the location and the cause. The head and the value do not change.
 #[tokio::test]
 async fn a_write_that_breaks_the_schema_is_rejected() {
     let dir = TempDir::new().unwrap();
@@ -217,7 +218,7 @@ async fn a_write_that_breaks_the_schema_is_rejected() {
     assert_eq!(value_at(&socket, "cfg", None).await, Some(cfg()));
 }
 
-/// Amends and deletes are judged by what they would leave behind.
+/// The daemon checks amends and deletes against the value that would result.
 #[tokio::test]
 async fn amends_and_deletes_are_held_to_the_schema() {
     let dir = TempDir::new().unwrap();
@@ -261,8 +262,8 @@ async fn amends_and_deletes_are_held_to_the_schema() {
     write(&socket, delete("port")).await.unwrap();
 }
 
-/// A schema the namespace already breaks is rejected, so what a schema
-/// governs always conforms to it.
+/// The daemon rejects a schema to which the namespace does not already
+/// conform. Thus the values that a schema governs always conform to it.
 #[tokio::test]
 async fn a_schema_its_namespace_breaks_is_rejected() {
     let dir = TempDir::new().unwrap();
@@ -276,7 +277,7 @@ async fn a_schema_its_namespace_breaks_is_rejected() {
     );
     assert_eq!(value_at(&socket, SCHEMA_KEY, None).await, None);
 
-    // Tightening one keyword in place is the same question.
+    // A change that makes one keyword stricter gets the same check.
     set(&socket, SCHEMA_KEY, None, map([("cfg", cfg_schema())]))
         .await
         .unwrap();
@@ -352,8 +353,8 @@ async fn a_schema_leaves_other_namespaces_alone() {
         .unwrap();
 }
 
-/// The schema is ledger state, so it binds a daemon reopened on the same
-/// state directory as it bound the one that wrote it.
+/// The schema is ledger state. Thus it applies to a daemon that reopens the
+/// same state directory, as it applied to the daemon that wrote it.
 #[tokio::test]
 async fn a_schema_still_binds_after_a_restart() {
     let dir = TempDir::new().unwrap();

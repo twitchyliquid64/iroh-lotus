@@ -1,4 +1,5 @@
-//! Advancing a core's chain must reach the subscribers watching it.
+//! When the chain of a core advances, the subscribers that watch it must get
+//! a notification.
 
 use lotusd::{ChangeFilter, Core, IfInitialized};
 use state::Insert;
@@ -29,7 +30,8 @@ fn keys(segments: &[&str]) -> SubkeyPath {
     .unwrap()
 }
 
-/// A namespace with two leaves, so writes inside it can miss each other.
+/// A namespace with two leaves, so that two writes inside it can change
+/// different paths.
 fn pair() -> Namespace {
     Namespace {
         value: Value::Map(
@@ -42,8 +44,8 @@ fn pair() -> Namespace {
     }
 }
 
-/// A write onto `prev`, signed by the node whose core it is bound for:
-/// the chain takes no envelope without a signature.
+/// A write onto `prev`, signed by the node of the core that gets the write.
+/// The chain accepts no envelope without a signature.
 fn set_ns(core: &Core, prev: EnvelopeDigest, k: &str, namespace: Namespace) -> Envelope {
     signed(
         core,
@@ -87,8 +89,8 @@ async fn inserting_notifies_a_subscriber_watching_the_namespace() {
     assert!(notification.movement.changes.touches(&key("a"), None));
 }
 
-/// A subscriber watching one path is left alone by a write to its sibling,
-/// and woken by the next write to its own.
+/// A subscriber that watches one path gets no notification for a write to a
+/// sibling path. It gets a notification for the next write to its own path.
 #[tokio::test]
 async fn a_path_subscriber_hears_only_about_its_own_path() {
     let dir = TempDir::new().unwrap();
@@ -111,7 +113,8 @@ async fn a_path_subscriber_hears_only_about_its_own_path() {
     );
     core.insert([watched]).unwrap();
 
-    // Woken by the second insert alone, and spanning only from it.
+    // Only the second insert sends a notification, and the notification
+    // starts at the second insert.
     let notification = subscription.next().await.unwrap();
     assert_eq!(notification.head, core.head());
     assert!(
@@ -128,7 +131,7 @@ async fn a_path_subscriber_hears_only_about_its_own_path() {
     );
 }
 
-/// A fork that loses moves nothing, so there is nothing to say about it.
+/// A fork that loses does not move the head, so there is no notification.
 #[tokio::test]
 async fn a_losing_fork_wakes_nobody() {
     let dir = TempDir::new().unwrap();
@@ -155,8 +158,8 @@ async fn a_losing_fork_wakes_nobody() {
     assert!(subscription.next().await.is_none());
 }
 
-/// A reorg is a change to both branches: the write rolled back is as much
-/// news as the write taking its place.
+/// A reorg is a change to the two branches. The write that is rolled back is
+/// a change, and the write that replaces it is also a change.
 #[tokio::test]
 async fn a_reorg_notifies_about_the_branch_left_behind() {
     let dir = TempDir::new().unwrap();
@@ -180,7 +183,7 @@ async fn a_reorg_notifies_about_the_branch_left_behind() {
     };
     core.insert([loser]).unwrap();
 
-    // Watching only the namespace the losing branch wrote.
+    // Watch only the namespace that the losing branch wrote.
     let mut subscription = core.subscribe(ChangeFilter::namespace(loser_key.clone()));
 
     let from = core.head();

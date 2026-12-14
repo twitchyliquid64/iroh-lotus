@@ -1,30 +1,33 @@
-//! Joining a cluster from nothing: the protocol a blank node speaks to
-//! the node that invited it, and both ends of it.
+//! Joining a cluster from nothing: the protocol between a blank node and
+//! the node that invited it, and the code for both sides.
 //!
-//! One connection under [`ALPN`], opened by the joiner. Its first
-//! bi-stream is the control stream, and on it:
+//! The joiner opens one connection under [`ALPN`]. Its first bi-stream is
+//! the control stream. On the control stream:
 //!
-//! 1. The joiner sends [`Join`]: the invite's token and its own public
-//!    key. The sponsor redeems the token — once, and only before it
-//!    expires — and answers [`Welcome`] with the root envelope, or
+//! 1. The joiner sends [`Join`]: the token from the invite and the public
+//!    key of the joiner. The sponsor redeems the token. A token can be
+//!    redeemed one time only, and only before it expires. The sponsor
+//!    replies with [`Welcome`] that contains the root envelope, or with
 //!    [`Refused`].
-//! 2. The joiner checks the root is the one the invite pinned, opens its
-//!    chain on it, and pulls the rest over a second bi-stream: an ordinary
-//!    [`sync`] session, the sponsor serving.
-//! 3. Only then does the sponsor admit the joiner — trusting its key and
-//!    listing its endpoint, signed by the sponsor alone — and send
-//!    [`Admitted`] naming the envelope that did. A joiner that fails
-//!    part-way leaves nothing in the ledger.
-//! 4. The joiner pulls once more, over a third bi-stream, and checks the
-//!    admission is on the chain it now stands on.
+//! 2. The joiner checks that the root is the root that the invite pinned.
+//!    It opens its chain on that root, and pulls the remaining envelopes
+//!    over a second bi-stream. This is an ordinary [`sync`] session, and
+//!    the sponsor serves it.
+//! 3. After that, the sponsor admits the joiner: it trusts the key of the
+//!    joiner and lists the endpoint of the joiner, with only the signature
+//!    of the sponsor. Then the sponsor sends [`Admitted`] with the digest of
+//!    the envelope that admitted the joiner. If the join fails before this
+//!    step, the ledger does not change.
+//! 4. The joiner pulls one more time, over a third bi-stream. It checks
+//!    that the admission is on its current chain.
 //!
-//! The token is a bearer secret and nothing more elaborate: iroh already
-//! encrypts the connection and authenticates the sponsor's endpoint, so
-//! the joiner cannot be talking to anyone but the node the invite named.
-//! The token's whole job is telling the sponsor which invite this is.
+//! The token is only a bearer secret. iroh already encrypts the connection
+//! and authenticates the endpoint of the sponsor, so the joiner can only
+//! communicate with the node that the invite named. The only function of
+//! the token is to tell the sponsor which invite this is.
 //!
-//! The joiner side runs against a bare [`Core`] — there is no server yet
-//! — through the same [`sync_driver`] the daemon uses.
+//! The joiner side uses a bare [`Core`], because there is no server yet.
+//! It uses the same [`sync_driver`] as the daemon.
 
 use std::{
     io,
@@ -50,20 +53,19 @@ use crate::{
     sync_driver::{self, SyncError},
 };
 
-/// The ALPN a joiner opens its bootstrap connection under.
+/// The ALPN of the bootstrap connection that a joiner opens.
 pub const ALPN: &[u8] = b"iroh-lotus/bootstrap/1";
 
-/// The protocol version spoken by this build. Exact match required.
+/// The protocol version of this build. The peer version must match exactly.
 ///
-/// 2 taught [`Welcome`] to carry the checkpoint a compacted root stands
-/// for.
+/// Version 2 added the checkpoint of a compacted root to [`Welcome`].
 pub const PROTOCOL_VERSION: u32 = 2;
 
-/// How long either side waits on the other for one step of the control
-/// stream before giving up on the join.
+/// The maximum time that each side waits for the other side to complete
+/// one step of the control stream. After this time, the join fails.
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The joiner's opening frame.
+/// The first frame from the joiner.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Join {
     /// Must equal [`PROTOCOL_VERSION`] exactly.
@@ -71,36 +73,40 @@ pub struct Join {
     pub version: u32,
     #[cbor(key = 2)]
     pub token: Token,
-    /// The key the joiner will sign with, for the sponsor to trust.
+    /// The key that the joiner signs with. The sponsor adds it to the
+    /// trusted keys.
     #[cbor(key = 3)]
     pub key: PublicKey,
 }
 
-/// The sponsor's answer to a good [`Join`]: the envelope to root on.
+/// The reply of the sponsor to a valid [`Join`]: the root envelope for
+/// the chain of the joiner.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Welcome {
     #[cbor(key = 1)]
     pub root: Envelope,
-    /// The checkpoint of the state standing at `root`, when compaction
-    /// has moved the sponsor's root past the `Init` — an `Init` carries
-    /// its own state and sends none.
+    /// The checkpoint of the state at `root`, if compaction moved the root
+    /// of the sponsor past the `Init`. An `Init` contains its own state, so
+    /// for an `Init` root this is `None`.
     ///
-    /// The invite pins `root`'s digest, which attests the envelope alone:
-    /// the checkpoint rides on the sponsor's vouch, like the root itself.
+    /// The invite pins the digest of `root`, which verifies only the
+    /// envelope. The joiner trusts the checkpoint because the sponsor sends
+    /// it, the same as the root.
     #[cbor(key = 2)]
     pub state: Option<FullCheckpoint>,
 }
 
-/// The sponsor's answer when the join cannot go on. Ends the session.
+/// The reply of the sponsor when the join cannot continue. Ends the session.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Refused {
-    /// For the operator at the joiner's terminal, never for code.
+    /// Text for the operator at the terminal of the joiner. Code must not
+    /// parse it.
     #[cbor(key = 1)]
     pub reason: String,
 }
 
-/// The sponsor saying the joiner is now in the ledger, and which envelope
-/// put it there.
+/// The message from the sponsor that the joiner is now in the ledger, with
+/// the envelope that added it.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Admitted {
     #[cbor(key = 1)]
@@ -112,8 +118,9 @@ pub struct Admitted {
 #[serde(rename_all = "snake_case")]
 pub enum Message {
     Join(Join),
-    // Boxed for size alone: a Welcome carries an envelope and possibly a
-    // checkpoint, dwarfing its siblings. Box is transparent on the wire.
+    // Boxed only because of size: a Welcome contains an envelope and
+    // possibly a checkpoint, so it is much larger than the other variants.
+    // Box does not change the wire format.
     Welcome(Box<Welcome>),
     Refused(Refused),
     Admitted(Admitted),
@@ -130,7 +137,7 @@ impl Message {
     }
 }
 
-/// Why a control-stream frame could not be moved.
+/// The reason that a control-stream frame could not be sent or received.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
     #[error("stream")]
@@ -155,7 +162,7 @@ impl From<wire::Error> for FrameError {
     }
 }
 
-/// Writes one length-prefixed frame, the same shape as the sync wire's.
+/// Writes one length-prefixed frame, in the same format as the sync wire.
 async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     message: &Message,
@@ -173,7 +180,7 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads one frame, or [`FrameError::Closed`] where the peer finished the
+/// Reads one frame. Returns [`FrameError::Closed`] if the peer finished the
 /// stream cleanly between frames.
 async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Message, FrameError> {
     let mut prefix = [0u8; 4];
@@ -202,7 +209,7 @@ where
         .map_err(StepError::Failed)
 }
 
-/// One step of the control stream not completing.
+/// A step of the control stream that did not complete.
 #[derive(Debug, thiserror::Error)]
 pub enum StepError<E: core::error::Error + 'static> {
     #[error(transparent)]
@@ -212,10 +219,10 @@ pub enum StepError<E: core::error::Error + 'static> {
 }
 
 // ---------------------------------------------------------------------
-// The sponsor's book of invites.
+// The invite records of the sponsor.
 
-/// The invites a running node has handed out and not yet seen redeemed.
-/// In memory only: a restart forgets them, which is the point of a
+/// The invites that a running node issued and that are not redeemed yet.
+/// They are in memory only: a restart deletes them. This is correct for a
 /// short-lived secret.
 #[derive(Debug, Default)]
 pub(crate) struct Invites {
@@ -227,21 +234,21 @@ struct Pending {
     token: Token,
     weight: u32,
     expires: Instant,
-    /// The root the invite promised the joiner — compaction must not
-    /// prune it while the invite can still be redeemed.
+    /// The root in the invite. Compaction must not prune it while the
+    /// invite can still be redeemed.
     root: EnvelopeDigest,
 }
 
-/// What redeeming a token entitles the joiner to.
+/// The result of a redeemed token for the joiner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Redeemed {
-    /// The weight the sponsor will trust the joiner's key at.
+    /// The weight that the sponsor gives to the key of the joiner.
     pub(crate) weight: u32,
 }
 
 impl Invites {
-    /// Records a fresh invite, good for `ttl` from `now`, admitting one
-    /// node at `weight` onto the chain rooted at `root`.
+    /// Records a new invite. It is valid for `ttl` from `now`, and admits
+    /// one node at `weight` to the chain with root `root`.
     pub(crate) fn issue(
         &mut self,
         token: Token,
@@ -259,8 +266,9 @@ impl Invites {
         });
     }
 
-    /// Consumes the invite `token` names. Every pending token is compared
-    /// in constant time, so a miss costs the same whichever it missed.
+    /// Consumes the invite of `token`. The comparison with each pending
+    /// token takes constant time, so a failed match takes the same time,
+    /// whichever token it failed against.
     pub(crate) fn redeem(&mut self, token: &Token, now: Instant) -> Result<Redeemed, RedeemError> {
         let found = self
             .pending
@@ -294,9 +302,9 @@ impl Invites {
         self.pending.retain(|pending| pending.expires > now);
     }
 
-    /// The roots outstanding invites promise a joiner, for compaction to
-    /// keep: a redeemed [`Welcome`] must still hold what the invite
-    /// pinned.
+    /// The roots in the pending invites. Compaction must keep them: the
+    /// [`Welcome`] for a redeemed invite must contain the root that the
+    /// invite pinned.
     pub(crate) fn pinned_roots(&self, now: Instant) -> std::collections::BTreeSet<EnvelopeDigest> {
         self.pending
             .iter()
@@ -305,30 +313,31 @@ impl Invites {
             .collect()
     }
 
-    /// How many invites are outstanding.
+    /// The number of pending invites.
     #[cfg(test)]
     fn pending(&self) -> usize {
         self.pending.len()
     }
 }
 
-/// Why a token could not be redeemed.
+/// The reason that a token could not be redeemed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RedeemError {
-    /// No such invite: never issued, already used, or long expired.
+    /// The invite is not known: it was never issued, it was already used,
+    /// or it expired and was pruned.
     #[error("the invite is not one this node issued, or was used already")]
     Unknown,
     #[error("the invite has expired")]
     Expired,
 }
 
-/// Why a node could not issue or honour an invite.
+/// The reason that a node could not issue or accept an invite.
 #[derive(Debug, thiserror::Error)]
 pub enum InviteError {
     #[error("this node serves no peers, so nothing could dial it")]
     NoEndpoint,
-    /// An admission is one node's signature, and this node's would not
-    /// apply on its own.
+    /// An admission has the signature of one node only, and the signature
+    /// of this node alone is not sufficient.
     #[error("this node cannot admit a peer alone")]
     CannotSignAlone(#[source] CannotSignAlone),
     #[error(transparent)]
@@ -342,9 +351,9 @@ pub enum InviteError {
 }
 
 // ---------------------------------------------------------------------
-// The sponsor's side of a join.
+// The sponsor side of a join.
 
-/// Why serving a join ended without admitting anyone.
+/// The reason that a served join ended without an admission.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
     #[error("accepting the control stream")]
@@ -367,7 +376,7 @@ pub enum ServeError {
 }
 
 impl ServeError {
-    /// Whose fault, as the close code says it.
+    /// The side at fault, as a close code.
     fn close_reason(&self) -> CloseReason {
         match self {
             ServeError::Invite(InviteError::ServerGone)
@@ -380,7 +389,7 @@ impl ServeError {
     }
 }
 
-/// Serves one joiner's connection to completion, closing it after.
+/// Serves the connection of one joiner to completion, then closes it.
 pub(crate) async fn serve(server: &ServerHandle, conn: &Connection) {
     match serve_join(server, conn).await {
         Ok(node) => {
@@ -453,9 +462,9 @@ async fn serve_join(server: &ServerHandle, conn: &Connection) -> Result<KeyId, S
 
     serve_pull(server, conn).await?;
 
-    // The joiner finishes the control stream once it has checked its
-    // admission, and only then is the connection closed from this side:
-    // a close racing the last frame of the pull would drop it.
+    // The joiner finishes the control stream after it checks its
+    // admission. Only after that does this side close the connection: a
+    // close that races the last frame of the pull would drop that frame.
     match step(read_frame(&mut recv)).await {
         Err(StepError::Failed(FrameError::Closed | FrameError::Io(_))) => Ok(node),
         Err(e) => Err(ServeError::Frame(e)),
@@ -466,7 +475,7 @@ async fn serve_join(server: &ServerHandle, conn: &Connection) -> Result<KeyId, S
     }
 }
 
-/// Serves the pull the joiner opens on its next bi-stream.
+/// Serves the pull that the joiner opens on its next bi-stream.
 async fn serve_pull(server: &ServerHandle, conn: &Connection) -> Result<(), ServeError> {
     let (send, recv) = step(conn.accept_bi()).await.map_err(ServeError::Accept)?;
     match sync_driver::serve(tokio::io::join(recv, send), server)
@@ -474,17 +483,17 @@ async fn serve_pull(server: &ServerHandle, conn: &Connection) -> Result<(), Serv
         .outcome
     {
         Ok(_) => Ok(()),
-        // Routine: a joiner already at our head learns so from `Hello`
-        // and closes without another frame.
+        // Normal: if the joiner is already at the head of this node, it
+        // finds this from `Hello` and closes without another frame.
         Err(SyncError::PeerClosed) => Ok(()),
         Err(e) => Err(ServeError::Sync(e)),
     }
 }
 
-/// Tells the joiner why it is not getting further, and waits for it to
-/// have read that: the connection is closed right after, and a close
-/// racing the frame would leave the joiner with no reason at all. Best
-/// effort — the session is ending either way.
+/// Sends the joiner the reason that the join stops, and waits until the
+/// joiner reads it. The connection closes immediately after. If the close
+/// races the frame, the joiner gets no reason. Best effort only: the
+/// session ends in all cases.
 async fn refuse(send: &mut SendStream, reason: &str) {
     let refused = Message::Refused(Refused {
         reason: reason.to_owned(),
@@ -500,19 +509,19 @@ async fn refuse(send: &mut SendStream, reason: &str) {
     }
 }
 
-/// What a redeemed invite hands the joiner, gathered on the mainloop.
+/// The data that a redeemed invite gives the joiner. The mainloop collects it.
 #[derive(Debug, Clone)]
 pub(crate) struct Welcomed {
     pub(crate) root: Envelope,
-    /// The checkpoint at the root, when the root is not an `Init`.
+    /// The checkpoint at the root, if the root is not an `Init`.
     pub(crate) state: Option<FullCheckpoint>,
     pub(crate) weight: u32,
 }
 
 // ---------------------------------------------------------------------
-// The joiner's side.
+// The joiner side.
 
-/// Why a join did not end in a cluster on disk.
+/// The reason that a join did not make a cluster on disk.
 #[derive(Debug, thiserror::Error)]
 pub enum JoinError {
     #[error(
@@ -553,21 +562,21 @@ pub enum JoinError {
     NotTrusted,
 }
 
-/// What a finished join leaves behind.
+/// The result of a completed join.
 #[derive(Debug)]
 pub struct Joined {
-    /// The cluster, opened and caught up, ready for `lotusd run`.
+    /// The cluster, open and current, ready for `lotusd run`.
     pub core: Core,
     /// The envelope that admitted this node.
     pub admitted: EnvelopeDigest,
 }
 
-/// Joins the cluster `invite` names, laying the chain down in
-/// `state_dir` next to the keys [`Core::prepare_join`] put there.
+/// Joins the cluster that `invite` names. Writes the chain to `state_dir`,
+/// next to the keys that [`Core::prepare_join`] wrote there.
 ///
-/// `endpoint` must be bound with `keys`' iroh secret: the sponsor lists
-/// the endpoint it was dialled from, and that must be the one the daemon
-/// will later serve on.
+/// `endpoint` must be bound with the iroh secret of `keys`: the sponsor
+/// lists the endpoint that dialled it, and the daemon must later serve on
+/// that same endpoint.
 pub async fn join(
     state_dir: std::path::PathBuf,
     keys: &NodeKeys,
@@ -657,8 +666,8 @@ pub async fn join(
         return Err(JoinError::NotTrusted);
     }
 
-    // Finished, not dropped: the sponsor reads a clean end as the join
-    // done, and the close carries the same.
+    // Finish the stream, do not drop it: the sponsor reads a clean end as
+    // a completed join. The close code has the same meaning.
     if let Err(e) = send.finish() {
         tracing::debug!(error = %e, "finishing the control stream");
     }
@@ -666,8 +675,8 @@ pub async fn join(
     Ok(Joined { core, admitted })
 }
 
-/// Pulls whatever the sponsor has past this core's head, over a
-/// bi-stream of its own.
+/// Pulls all envelopes that the sponsor has after the head of this core,
+/// over a new bi-stream.
 async fn pull(conn: &Connection, core: &mut Core) -> Result<(), JoinError> {
     let (send, recv) = step(conn.open_bi()).await.map_err(JoinError::Open)?;
     match sync_driver::pull(tokio::io::join(recv, send), core)
