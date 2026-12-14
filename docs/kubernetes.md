@@ -200,9 +200,10 @@ kubectl -n lotus exec statefulset/lotusd -c lotusd -- lotusctl status
 
 The daemon dials out; nothing needs to reach it on a fixed port, so no `hostPort` or
 inbound rule is required. It picks an ephemeral UDP port and reaches peers through iroh's
-hole-punching, falling back to the n0 relays (`--relay none` turns that off and leaves
-direct connections only, which on pod networking usually means a node that only talks to
-peers it can route to directly).
+hole-punching, falling back to the n0 relays (`--relay https://relay.example.com` uses a
+relay server of your own instead; `--relay none` turns relays off and leaves direct
+connections only, which on pod networking usually means a node that only talks to peers it
+can route to directly).
 
 Pod addresses are the one wrinkle: a pod's IP is not reachable from outside the cluster,
 and it changes on every reschedule. `addr_publish` republishes the node's address as it

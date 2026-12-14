@@ -30,6 +30,7 @@ pub mod ip_family;
 pub mod peer_egress;
 pub mod peer_ingress;
 pub mod peer_link;
+pub mod relay;
 pub mod sync_driver;
 
 /// The version this daemon reports over the control socket.

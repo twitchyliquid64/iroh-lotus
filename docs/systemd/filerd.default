@@ -11,8 +11,9 @@
 # uncomment this to serve it as the volume `default`.
 #LOTUS_FILER_VOLUMES=default=/var/lib/lotus-filer/volumes/default
 
-# Relay infrastructure: n0 (public relays, reached over outbound HTTPS) or
-# none (direct connections only).
+# Relay infrastructure: n0 (public relays, reached over outbound HTTPS),
+# none (direct connections only), or the URL of a relay server of your own,
+# such as https://relay.example.com (trusted through the host's CA store).
 #LOTUS_FILER_RELAY=n0
 
 # UDP addresses the endpoint binds, comma-separated, one per IP family

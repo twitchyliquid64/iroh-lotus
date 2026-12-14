@@ -13,8 +13,9 @@
 # volumes as this one client.
 #LOTUS_FSWEB_LISTEN=127.0.0.1:8081
 
-# Relay infrastructure: n0 (public relays, reached over outbound HTTPS) or
-# none (direct connections only).
+# Relay infrastructure: n0 (public relays, reached over outbound HTTPS),
+# none (direct connections only), or the URL of a relay server of your own,
+# such as https://relay.example.com (trusted through the host's CA store).
 #LOTUS_FSWEB_RELAY=n0
 
 # Log filter, as tracing_subscriber's EnvFilter reads it.

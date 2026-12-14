@@ -11,6 +11,9 @@ pub mod key;
 mod locate;
 pub use locate::{Locate, LocateError, Located};
 
+mod relay;
+pub use relay::{Relay, RelayError};
+
 mod session;
 pub use session::{CopyError, Error, Session};
 

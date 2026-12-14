@@ -3,13 +3,14 @@ use std::{net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, process:
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use iroh::{
-    Endpoint, RelayMode,
+    Endpoint,
     address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver},
-    endpoint::{default_relay_mode, presets},
+    endpoint::presets,
     tls::CaTlsConfig,
 };
 use lotusd::{
     Core, IfInitialized, Server, bootstrap, invite::Invite, ip_family, peer_ingress::Protocol,
+    relay::Relay,
 };
 use render::{ColorChoice, Entry, Render};
 use tokio::net::UnixListener;
@@ -131,8 +132,16 @@ pub struct GlobalArgs {
     #[arg(long, alias = "sd", env = "LOTUS_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
 
-    /// Which relay infrastructure the iroh endpoint uses
-    #[arg(long, value_enum, global = true, env = "LOTUS_RELAY", default_value_t = Relay::N0)]
+    /// Which relays the iroh endpoint uses: `none` (direct connections
+    /// only), `n0` (the n0 public relay network), or the http(s) URL of a
+    /// relay server of your own
+    ///
+    /// Relays carry traffic; whether this node is findable is
+    /// `--addr-discovery`'s concern. With relays on, this node registers
+    /// with a home relay (which then appears in its ledger listing) and can
+    /// dial peers through their listed relays; with them off it can do
+    /// neither, and reaches peers only by direct addresses.
+    #[arg(long, global = true, env = "LOTUS_RELAY", default_value_t = Relay::N0)]
     relay: Relay,
 
     /// Which address-discovery service the iroh endpoint publishes to and
@@ -148,21 +157,6 @@ pub struct GlobalArgs {
     /// dialled. `--bind [::]:0` runs IPv6 only.
     #[arg(long, global = true, env = "LOTUS_BIND", value_delimiter = ',')]
     bind: Vec<SocketAddr>,
-}
-
-/// The relay infrastructure an endpoint binds with, as `--relay` names it.
-///
-/// Relays carry traffic; whether this node is *findable* is
-/// [`AddrDiscovery`]'s concern. With relays on, this node registers with a
-/// home relay (which then appears in its ledger listing) and can dial
-/// peers through *their* listed or discovered relays; with them off it
-/// can do neither, and reaches peers only by direct addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Relay {
-    /// No relays: direct connections only
-    None,
-    /// The n0 public relay network
-    N0,
 }
 
 /// The address-discovery service an endpoint uses, as `--addr-discovery`
@@ -193,10 +187,7 @@ impl GlobalArgs {
     /// cannot be read.
     pub fn endpoint_builder(&self) -> Result<iroh::endpoint::Builder, MainError> {
         let builder = ip_family::bind(
-            Endpoint::builder(presets::Minimal).relay_mode(match self.relay {
-                Relay::None => RelayMode::Disabled,
-                Relay::N0 => default_relay_mode(),
-            }),
+            Endpoint::builder(presets::Minimal).relay_mode(self.relay.mode()),
             CaTlsConfig::system(),
             &self.bind,
         )
@@ -211,7 +202,7 @@ impl GlobalArgs {
                 // only way in, so publish them.
                 let publisher = match self.relay {
                     Relay::None => PkarrPublisher::n0_dns().addr_filter(AddrFilter::unfiltered()),
-                    Relay::N0 => PkarrPublisher::n0_dns(),
+                    Relay::N0 | Relay::Url(_) => PkarrPublisher::n0_dns(),
                 };
                 builder
                     .address_lookup(publisher)

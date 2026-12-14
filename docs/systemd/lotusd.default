@@ -1,8 +1,9 @@
 # Environment for lotusd.service and lotusd-bootstrap.service.
 # Install to /etc/default/lotusd. Every setting is optional.
 
-# Relay infrastructure: n0 (public relays, reached over outbound HTTPS) or
-# none (direct connections only).
+# Relay infrastructure: n0 (public relays, reached over outbound HTTPS),
+# none (direct connections only), or the URL of a relay server of your own,
+# such as https://relay.example.com (trusted through the host's CA store).
 #LOTUS_RELAY=n0
 
 # Address discovery: none (peers reached only as the ledger lists them) or

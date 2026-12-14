@@ -12,17 +12,13 @@ use std::{
     time::Duration,
 };
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use filer_client::key;
+use clap::{Args, Parser, Subcommand};
+use filer_client::{Relay, key};
 use filer_ledger::Ledger;
 use filer_proto::VolumeName;
 
 use crate::{Backing, DEFAULT_SETTLE, Filer};
-use iroh::{
-    Endpoint, RelayMode,
-    endpoint::{default_relay_mode, presets},
-    tls::CaTlsConfig,
-};
+use iroh::{Endpoint, endpoint::presets, tls::CaTlsConfig};
 use lotus_sdk::Client;
 
 /// The directory under the user's state directory the filer keeps its key
@@ -84,8 +80,10 @@ struct RunArgs {
     #[arg(long, env = "LOTUS_FILER_STATE_DIR")]
     state_dir: Option<PathBuf>,
 
-    /// Which relay infrastructure the iroh endpoint uses
-    #[arg(long, value_enum, env = "LOTUS_FILER_RELAY", default_value_t = Relay::N0)]
+    /// Which relays the iroh endpoint uses: `none` (direct connections
+    /// only), `n0` (the n0 public relay network), or the http(s) URL of a
+    /// relay server of your own
+    #[arg(long, env = "LOTUS_FILER_RELAY", default_value_t = Relay::N0)]
     relay: Relay,
 
     /// Bind the iroh endpoint's UDP socket here instead of 0.0.0.0:0 and
@@ -111,15 +109,6 @@ struct TicketArgs {
     /// The volume to print a ticket for
     #[arg(value_parser = parse_volume_name)]
     volume: VolumeName,
-}
-
-/// The relay infrastructure the endpoint binds with, as `--relay` names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Relay {
-    /// No relays: direct connections only
-    None,
-    /// The n0 public relay network
-    N0,
 }
 
 /// Reads a length of time in seconds, for clap.
@@ -236,10 +225,7 @@ async fn run(
     let secret = key::load_or_create(&state_dir.join(SECRET_FILENAME)).await?;
     let builder = Endpoint::builder(presets::Minimal)
         .ca_tls_config(CaTlsConfig::system())
-        .relay_mode(match args.relay {
-            Relay::None => RelayMode::Disabled,
-            Relay::N0 => default_relay_mode(),
-        })
+        .relay_mode(args.relay.mode())
         .secret_key(secret)
         .alpns(vec![filer_proto::ALPN.to_vec()]);
     let builder = if args.bind.is_empty() {

@@ -19,8 +19,8 @@ use std::{
     pin::pin,
 };
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use filer_client::{CopyError, Session, TicketError, key};
+use clap::{Args, Parser, Subcommand};
+use filer_client::{CopyError, Relay, Session, TicketError, key};
 use filer_ledger::{ClientName, Ledger, Volume};
 use filer_proto::{
     Mode, VolumeName,
@@ -31,11 +31,7 @@ use filer_proto::{
     push::{Digest, MAX_OFFERS, Offer, Put, Verdict},
 };
 use futures::{StreamExt, TryStreamExt, stream};
-use iroh::{
-    Endpoint, RelayMode, SecretKey,
-    endpoint::{default_relay_mode, presets},
-    tls::CaTlsConfig,
-};
+use iroh::{Endpoint, SecretKey, endpoint::presets, tls::CaTlsConfig};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::report::{
@@ -63,8 +59,10 @@ pub struct Cli {
     #[arg(long, env = "LOTUS_FS_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
 
-    /// Which relay infrastructure the iroh endpoint uses
-    #[arg(long, value_enum, env = "LOTUS_FS_RELAY", default_value_t = Relay::N0, global = true)]
+    /// Which relays the iroh endpoint uses: `none` (direct connections
+    /// only), `n0` (the n0 public relay network), or the http(s) URL of a
+    /// relay server of your own
+    #[arg(long, env = "LOTUS_FS_RELAY", default_value_t = Relay::N0, global = true)]
     relay: Relay,
 
     /// The lotus daemon's state directory, where its control socket is,
@@ -294,15 +292,6 @@ impl fmt::Display for Origin {
     }
 }
 
-/// The relay infrastructure the endpoint binds with, as `--relay` names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Relay {
-    /// No relays: direct connections only
-    None,
-    /// The n0 public relay network
-    N0,
-}
-
 /// Why the command failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -417,16 +406,13 @@ async fn secret_key(cli: &Cli) -> Result<SecretKey, Error> {
 /// The endpoint the command dials from, identified by the key in `cli`'s
 /// state directory — created there on first use.
 pub async fn endpoint(cli: &Cli) -> Result<Endpoint, Error> {
-    bind(cli.relay, secret_key(cli).await?).await
+    bind(&cli.relay, secret_key(cli).await?).await
 }
 
-async fn bind(relay: Relay, secret: SecretKey) -> Result<Endpoint, Error> {
+async fn bind(relay: &Relay, secret: SecretKey) -> Result<Endpoint, Error> {
     Endpoint::builder(presets::Minimal)
         .ca_tls_config(CaTlsConfig::system())
-        .relay_mode(match relay {
-            Relay::None => RelayMode::Disabled,
-            Relay::N0 => default_relay_mode(),
-        })
+        .relay_mode(relay.mode())
         .secret_key(secret)
         .bind()
         .await
@@ -470,7 +456,7 @@ pub async fn execute(
         Command::Op(op) => op,
     };
 
-    let endpoint = bind(cli.relay, secret).await?;
+    let endpoint = bind(&cli.relay, secret).await?;
     let session = |volume: Volume| volume.session(endpoint.clone(), ledger);
     let done = async {
         match op {
