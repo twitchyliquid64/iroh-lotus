@@ -9,12 +9,29 @@ publish.workspace = true
 [dependencies]
 # The digest of a pushed file's contents.
 blake3.workspace = true
+bytes.workspace = true
 cbor2.workspace = true
+# The streams of a connection, framed as its ALPN says. Off for whoever
+# speaks the protocol over some other transport.
+iroh = { workspace = true, optional = true }
+lz4_flex.workspace = true
 nutype.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
 
 # Our crates
 wire.workspace = true
+
+[features]
+iroh = ["dep:iroh"]
+
+# The link tests run over real endpoints on an in-memory network.
+[dev-dependencies]
+iroh = { workspace = true, features = ["test-utils", "unstable-custom-transports"] }
+
+[[test]]
+name = "link"
+required-features = ["iroh"]

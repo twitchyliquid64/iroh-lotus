@@ -12,20 +12,21 @@ use std::{io, time::Duration};
 
 use filer_proto::VolumeName;
 use filer_proto::{
-    ALPN, Close, FrameError, Hello, Mode, Welcome,
+    Close, FrameError, Framing, Hello, Mode, Welcome,
     fs::{
         Attr, ByteBuf, DirEntry, DirPage, Errno, Lookup, MAX_DIR_PAGE, MAX_IO_LEN, Name, NodeId,
         ReadDir, Reply, Request, Write,
     },
+    link::{Link, Outbound},
     push::{Offer, Offers, Put, Sealed, Verdict},
     read_frame, write_frame,
 };
 use iroh::{
     Endpoint,
-    endpoint::{Connection, ConnectionError, SendStream},
+    endpoint::{ConnectOptions, Connection, ConnectionError},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::Mutex,
     time::timeout,
 };
@@ -89,13 +90,15 @@ enum PutCut {
     Cut(Error),
 }
 
-/// Sends `put`'s header, `put.size` bytes of `input` and their digest.
+/// Sends `put`'s header, `put.size` bytes of `input` and their digest,
+/// and ends the stream. Failing, `send` is dropped unsealed, so reset: the
+/// filer never puts in place what it got.
 async fn send_put(
-    send: &mut SendStream,
+    mut send: Outbound,
     put: &Put,
     input: impl AsyncRead + Unpin,
 ) -> Result<(), PutCut> {
-    write_frame(send, &Request::Put(put.clone()))
+    write_frame(&mut send, &Request::Put(put.clone()))
         .await
         .map_err(|e| PutCut::Cut(Error::Frame(e)))?;
     let mut hasher = blake3::Hasher::new();
@@ -109,7 +112,7 @@ async fn send_put(
         hasher.update(&buf[..n]);
         send.write_all(&buf[..n])
             .await
-            .map_err(|e| PutCut::Cut(Error::Frame(FrameError::Io(e.into()))))?;
+            .map_err(|e| PutCut::Cut(Error::Frame(FrameError::Io(e))))?;
     }
     if body.limit() > 0 {
         return Err(PutCut::Read(io::Error::new(
@@ -120,11 +123,12 @@ async fn send_put(
     let sealed = Sealed {
         digest: hasher.finalize().into(),
     };
-    write_frame(send, &sealed)
+    write_frame(&mut send, &sealed)
         .await
         .map_err(|e| PutCut::Cut(Error::Frame(e)))?;
     send.finish()
-        .map_err(|e| PutCut::Cut(Error::Frame(FrameError::Io(io::Error::other(e)))))
+        .await
+        .map_err(|e| PutCut::Cut(Error::Frame(FrameError::Io(e))))
 }
 
 /// How an attempt at an operation failed short of an answer.
@@ -142,7 +146,7 @@ pub struct Session {
     locate: Box<dyn Locate>,
     /// The connection in use and how it was welcomed; `None` until first
     /// needed and after it is lost.
-    link: Mutex<Option<(Connection, Welcome)>>,
+    link: Mutex<Option<(Link, Welcome)>>,
 }
 
 impl Session {
@@ -175,6 +179,12 @@ impl Session {
         self.link().await.map(|(_, welcome)| welcome)
     }
 
+    /// Makes sure there is a connection, and says what its streams carry
+    /// the protocol in.
+    pub async fn framing(&self) -> Result<Framing, Error> {
+        self.link().await.map(|(link, _)| link.framing())
+    }
+
     /// Fails unless the filer speaks protocol revision `needs`.
     pub async fn require(&self, needs: u32) -> Result<(), Error> {
         match self.welcome().await?.revision() {
@@ -185,38 +195,47 @@ impl Session {
 
     /// The connection in use, dialled and welcomed first where there is
     /// none.
-    async fn link(&self) -> Result<(Connection, Welcome), Error> {
-        let mut link = self.link.lock().await;
-        if let Some((conn, welcome)) = link.as_ref()
-            && conn.close_reason().is_none()
+    async fn link(&self) -> Result<(Link, Welcome), Error> {
+        let mut held = self.link.lock().await;
+        if let Some((link, welcome)) = held.as_ref()
+            && link.connection().close_reason().is_none()
         {
-            return Ok((conn.clone(), *welcome));
+            return Ok((link.clone(), *welcome));
         }
         let filer = self
             .locate
             .locate(&self.volume)
             .await
             .map_err(Error::Locate)?;
+        // The filer picks the first it speaks: an older one, plain.
+        let [preferred, fallbacks @ ..] = Framing::ALL;
+        let options = ConnectOptions::new()
+            .with_additional_alpns(fallbacks.map(|f| f.alpn().to_vec()).to_vec());
         let conn = self
             .endpoint
-            .connect(filer, ALPN)
+            .connect_with_opts(filer, preferred.alpn(), options)
+            .await
+            .map_err(|e| Error::Connect(Box::new(e)))?
             .await
             .map_err(|e| Error::Connect(Box::new(e)))?;
-        let welcome = Self::greet(&conn, &self.volume).await?;
+        let link = Link::new(conn).map_err(|e| Error::Connect(Box::new(e)))?;
+        let welcome = Self::greet(&link, &self.volume).await?;
         tracing::debug!(
             volume = %self.volume,
             mode = %welcome.mode,
             revision = welcome.revision(),
+            framing = %link.framing(),
             "connected to the filer"
         );
-        *link = Some((conn.clone(), welcome));
-        Ok((conn, welcome))
+        *held = Some((link.clone(), welcome));
+        Ok((link, welcome))
     }
 
     /// Names the volume and reads the filer's welcome.
-    async fn greet(conn: &Connection, volume: &VolumeName) -> Result<Welcome, Error> {
+    async fn greet(link: &Link, volume: &VolumeName) -> Result<Welcome, Error> {
+        let conn = link.connection();
         let greeted = async {
-            let (mut send, mut recv) = conn.open_bi().await.map_err(lost)?;
+            let (mut send, mut recv) = link.open().await.map_err(lost)?;
             write_frame(
                 &mut send,
                 &Hello {
@@ -225,6 +244,9 @@ impl Session {
             )
             .await
             .map_err(Error::Frame)?;
+            send.finish()
+                .await
+                .map_err(|e| Error::Frame(FrameError::Io(e)))?;
             read_frame::<Welcome, _>(&mut recv)
                 .await
                 .map_err(Error::Frame)
@@ -243,28 +265,30 @@ impl Session {
     /// Forgets `conn` as the connection in use, unless another already
     /// took its place.
     async fn drop_link(&self, conn: &Connection) {
-        let mut link = self.link.lock().await;
-        if link
+        let mut held = self.link.lock().await;
+        if held
             .as_ref()
-            .is_some_and(|(held, _)| held.stable_id() == conn.stable_id())
+            .is_some_and(|(link, _)| link.connection().stable_id() == conn.stable_id())
         {
-            *link = None;
+            *held = None;
         }
     }
 
     /// One attempt at `request` over the connection in use.
     async fn attempt(&self, request: &Request) -> Result<Reply, Cut> {
         let unsent = |error| Cut { error, sent: false };
-        let (conn, _) = self.link().await.map_err(unsent)?;
-        let (mut send, mut recv) = match conn.open_bi().await {
+        let (link, _) = self.link().await.map_err(unsent)?;
+        let conn = link.connection();
+        let (mut send, mut recv) = match link.open().await {
             Ok(stream) => stream,
             Err(e) => {
-                self.drop_link(&conn).await;
+                self.drop_link(conn).await;
                 return Err(unsent(lost(e)));
             }
         };
         let answered = async {
             write_frame(&mut send, request).await?;
+            send.finish().await.map_err(FrameError::Io)?;
             read_frame::<Reply, _>(&mut recv).await
         };
         match answered.await {
@@ -275,7 +299,7 @@ impl Session {
                 // has the reason there.
                 let error = match conn.close_reason() {
                     Some(closed) => {
-                        self.drop_link(&conn).await;
+                        self.drop_link(conn).await;
                         lost(closed)
                     }
                     None => Error::Frame(error),
@@ -402,23 +426,19 @@ impl Session {
         open: &impl AsyncFn() -> io::Result<R>,
     ) -> Result<Reply, PutCut> {
         let input = open().await.map_err(PutCut::Read)?;
-        let (conn, _) = self.link().await.map_err(PutCut::Cut)?;
-        let (mut send, mut recv) = match conn.open_bi().await {
+        let (link, _) = self.link().await.map_err(PutCut::Cut)?;
+        let conn = link.connection();
+        let (send, mut recv) = match link.open().await {
             Ok(stream) => stream,
             Err(e) => {
-                self.drop_link(&conn).await;
+                self.drop_link(conn).await;
                 return Err(PutCut::Cut(lost(e)));
             }
         };
-        let unsent = match send_put(&mut send, put, input).await {
+        let unsent = match send_put(send, put, input).await {
             Ok(()) => None,
             Err(PutCut::Cut(e)) => Some(e),
-            Err(PutCut::Read(e)) => {
-                // Unsealed, the filer never puts what it got in place.
-                // Failing only on a stream already gone.
-                let _ = send.reset(0u32.into());
-                return Err(PutCut::Read(e));
-            }
+            Err(read @ PutCut::Read(_)) => return Err(read),
         };
         // A filer that refuses part way stops the stream and answers at
         // once, so its answer is read whether or not the bytes all went.
@@ -426,7 +446,7 @@ impl Session {
             Ok(reply) => Ok(reply),
             Err(error) => Err(PutCut::Cut(match conn.close_reason() {
                 Some(closed) => {
-                    self.drop_link(&conn).await;
+                    self.drop_link(conn).await;
                     lost(closed)
                 }
                 None => unsent.unwrap_or(Error::Frame(error)),

@@ -1,6 +1,9 @@
 //! The protocol a filer client speaks to `filerd`, directly over iroh.
 //!
-//! A connection is opened under [`ALPN`] and serves one volume. The client
+//! A connection is opened under one of the [`Framing`]s' ALPNs and serves
+//! one volume. The framing is the byte stream every stream of the
+//! connection carries — as it is, or compressed ([`lz4`]) — and nothing
+//! above it differs between them. The client
 //! opens a bidirectional stream and sends a [`Hello`] naming the volume;
 //! the filer answers with a [`Welcome`] saying what the client may do
 //! there, or closes the connection with a [`Close`] code. From then on
@@ -25,10 +28,65 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod fs;
+#[cfg(feature = "iroh")]
+pub mod link;
+pub mod lz4;
 pub mod push;
 
-/// The ALPN a filer connection is opened under.
+/// The ALPN a filer connection is opened under when its streams carry the
+/// protocol as it is.
 pub const ALPN: &[u8] = b"lotus-filer/0";
+
+/// The ALPN a filer connection is opened under when its streams carry the
+/// protocol compressed with [`lz4`].
+pub const ALPN_LZ4: &[u8] = b"lotus-filer/0+lz4";
+
+/// What a connection's streams carry the protocol in, as the ALPN it was
+/// opened under says.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum Framing {
+    /// As it is.
+    Plain,
+    /// Compressed with [`lz4`].
+    Lz4,
+}
+
+impl Framing {
+    /// Every framing, the one to prefer first.
+    pub const ALL: [Framing; 2] = [Framing::Lz4, Framing::Plain];
+
+    /// The ALPN a connection in this framing is opened under.
+    pub fn alpn(self) -> &'static [u8] {
+        match self {
+            Framing::Plain => ALPN,
+            Framing::Lz4 => ALPN_LZ4,
+        }
+    }
+
+    /// The framing of a connection opened under `alpn`, if it is one of
+    /// ours.
+    pub fn of_alpn(alpn: &[u8]) -> Option<Self> {
+        Self::ALL.into_iter().find(|framing| framing.alpn() == alpn)
+    }
+
+    /// Every framing's ALPN, as an endpoint that accepts them all lists
+    /// them.
+    pub fn alpns() -> Vec<Vec<u8>> {
+        Self::ALL
+            .into_iter()
+            .map(|framing| framing.alpn().to_vec())
+            .collect()
+    }
+}
+
+impl fmt::Display for Framing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Framing::Plain => "plain",
+            Framing::Lz4 => "lz4",
+        })
+    }
+}
 
 /// What this build of the protocol speaks, as a [`Welcome`] says it: 0
 /// for the operations of [`fs`] alone, 1 for [`push`] besides.
@@ -229,11 +287,9 @@ where
         .ok()
         .filter(|len| *len <= MAX_FRAME_LEN)
         .ok_or(FrameError::TooLarge(body.len() as u64))?;
-    writer
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(FrameError::Io)?;
-    writer.write_all(&body).await.map_err(FrameError::Io)?;
+    // One write, so a compressing writer packs the length with the body.
+    let frame = [&len.to_be_bytes()[..], &body].concat();
+    writer.write_all(&frame).await.map_err(FrameError::Io)?;
     writer.flush().await.map_err(FrameError::Io)
 }
 

@@ -23,12 +23,13 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use filer_proto::{
     Close, Hello, Mode, VolumeName, Welcome,
     fs::{Attr, Errno, Reply, Request},
+    link::{Inbound, Link, Outbound},
     push::{Digest, Put, Sealed},
     read_frame, write_frame,
 };
 use iroh::{
     Endpoint, EndpointId,
-    endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt},
+    endpoint::{Connection, Incoming, VarInt},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -192,11 +193,19 @@ async fn connection(
             return;
         }
     };
+    // The endpoint accepts only the framings' ALPNs.
+    let link = match Link::new(conn.clone()) {
+        Ok(link) => link,
+        Err(e) => {
+            tracing::error!(error = %e, "accepted a connection under a foreign ALPN");
+            return close(&conn, Close::Internal);
+        }
+    };
 
     let span = tracing::info_span!("client", remote = %conn.remote_id().fmt_short());
     async {
         let reason = tokio::select! {
-            reason = serve(&conn, filer, &volumes, view) => reason,
+            reason = serve(&link, filer, &volumes, view) => reason,
             () = cancel.cancelled() => Some(Close::ShuttingDown),
         };
         match reason {
@@ -214,13 +223,13 @@ async fn connection(
 /// Serves one connection. Returns the reason to close it, or `None` when
 /// the client already has.
 async fn serve(
-    conn: &Connection,
+    link: &Link,
     filer: EndpointId,
     volumes: &Volumes,
     mut view: watch::Receiver<View>,
 ) -> Option<Close> {
-    let client = conn.remote_id();
-    let (volume, held) = match timeout(HELLO_TIMEOUT, admit(conn, filer, &view)).await {
+    let client = link.connection().remote_id();
+    let (volume, held) = match timeout(HELLO_TIMEOUT, admit(link, filer, &view)).await {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(reason)) => return reason,
         Err(_) => return Some(Close::Breach),
@@ -229,7 +238,7 @@ async fn serve(
         tracing::error!(%volume, "admitted a client to a volume this filer has no directory for");
         return Some(Close::Internal);
     };
-    tracing::info!(%volume, mode = %held, "client admitted");
+    tracing::info!(%volume, mode = %held, framing = %link.framing(), "client admitted");
 
     // Dropped with the connection, which ends whatever is still running.
     let mut operations: JoinSet<()> = JoinSet::new();
@@ -242,7 +251,7 @@ async fn serve(
             }
             // How many run at once is the connection's stream limit: a
             // stream counts against it until its reply is read.
-            stream = conn.accept_bi() => match stream {
+            stream = link.accept() => match stream {
                 Ok((send, recv)) => {
                     operations.spawn(operation(Arc::clone(backing), held, send, recv));
                 }
@@ -267,30 +276,29 @@ async fn serve(
 /// mode it was admitted at, or the reason to close — `None` when the
 /// connection is already gone.
 async fn admit(
-    conn: &Connection,
+    link: &Link,
     filer: EndpointId,
     view: &watch::Receiver<View>,
 ) -> Result<(VolumeName, Mode), Option<Close>> {
-    let (mut send, mut recv) = conn.accept_bi().await.map_err(|_| None)?;
+    let (mut send, mut recv) = link.accept().await.map_err(|_| None)?;
     let hello: Hello = read_frame(&mut recv).await.map_err(|error| {
         tracing::debug!(%error, "reading the client's hello");
         Some(Close::Breach)
     })?;
-    let mode = judge(&view.borrow(), filer, &hello.volume, conn.remote_id()).map_err(|reason| {
+    let client = link.connection().remote_id();
+    let mode = judge(&view.borrow(), filer, &hello.volume, client).map_err(|reason| {
         tracing::debug!(volume = %hello.volume, reason = ?reason, "refusing client");
         Some(reason)
     })?;
     write_frame(&mut send, &Welcome::new(mode))
         .await
         .map_err(|_| None)?;
-    // Finished rather than dropped: a dropped stream is reset, and a reset
-    // may overtake the welcome.
-    send.finish().map_err(|_| None)?;
+    send.finish().await.map_err(|_| None)?;
     Ok((hello.volume, mode))
 }
 
 /// Serves one operation: reads the request, carries it out, answers.
-async fn operation(backing: Arc<Backing>, held: Mode, mut send: SendStream, mut recv: RecvStream) {
+async fn operation(backing: Arc<Backing>, held: Mode, mut send: Outbound, mut recv: Inbound) {
     let request: Request = match read_frame(&mut recv).await {
         Ok(request) => request,
         Err(error) => {
@@ -314,8 +322,7 @@ async fn operation(backing: Arc<Backing>, held: Mode, mut send: SendStream, mut 
         tracing::debug!(%error, "writing a reply");
         return;
     }
-    // Finished rather than dropped, so the reply is not overtaken by a reset.
-    if let Err(error) = send.finish() {
+    if let Err(error) = send.finish().await {
         tracing::debug!(%error, "finishing a reply");
     }
 }
@@ -332,7 +339,7 @@ async fn blocking<T: Send + 'static>(
 
 /// Serves a put: its bytes, then the digest they must hash to, into a
 /// partial file put in place only once both are in.
-async fn put_file(backing: Arc<Backing>, put: Put, recv: &mut RecvStream) -> Result<Attr, Errno> {
+async fn put_file(backing: Arc<Backing>, put: Put, recv: &mut Inbound) -> Result<Attr, Errno> {
     let (partial, file) = {
         let (backing, put) = (Arc::clone(&backing), put.clone());
         blocking(move || backing.begin_put(&put)).await?
@@ -356,7 +363,7 @@ async fn put_file(backing: Arc<Backing>, put: Put, recv: &mut RecvStream) -> Res
 /// Copies exactly `size` bytes from `recv` into `file`, and gives their
 /// digest.
 async fn receive(
-    recv: &mut RecvStream,
+    recv: &mut Inbound,
     size: u64,
     file: &mut tokio::fs::File,
 ) -> Result<Digest, Errno> {

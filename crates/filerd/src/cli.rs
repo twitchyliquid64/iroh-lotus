@@ -227,7 +227,7 @@ async fn run(
         .ca_tls_config(CaTlsConfig::system())
         .relay_mode(args.relay.mode())
         .secret_key(secret)
-        .alpns(vec![filer_proto::ALPN.to_vec()]);
+        .alpns(filer_proto::Framing::alpns());
     let builder = if args.bind.is_empty() {
         builder
     } else {

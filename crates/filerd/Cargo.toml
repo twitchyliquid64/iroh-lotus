@@ -23,7 +23,7 @@ tracing-subscriber.workspace = true
 
 # Our crates
 filer-client.workspace = true
-filer-proto.workspace = true
+filer-proto = { workspace = true, features = ["iroh"] }
 filer-ledger.workspace = true
 lotus-sdk.workspace = true
 version.workspace = true

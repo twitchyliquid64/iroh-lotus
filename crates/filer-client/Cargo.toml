@@ -17,7 +17,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 # Our crates
-filer-proto.workspace = true
+filer-proto = { workspace = true, features = ["iroh"] }
 wire = { workspace = true, features = ["iroh"] }
 
 [dev-dependencies]

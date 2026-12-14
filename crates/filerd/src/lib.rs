@@ -55,8 +55,8 @@ pub struct Filer {
 
 impl Filer {
     /// A filer announcing itself through the daemon `client` reaches and
-    /// serving on `endpoint`, which must have been bound with
-    /// [`filer_proto::ALPN`].
+    /// serving on `endpoint`, which must have been bound with the ALPNs of
+    /// the framings it serves in ([`filer_proto::Framing::alpns`]).
     pub fn new(client: Client, endpoint: Endpoint) -> Self {
         Self {
             client,

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use filer_client::Session;
 use filer_proto::{
-    Close, Hello, Mode, REVISION, VolumeName, Welcome,
-    fs::{Create, Errno, Lookup, Name, NodeId, Read, Reply, Request, Time, Write},
+    Close, Framing, Hello, Mode, REVISION, VolumeName, Welcome,
+    fs::{Create, Errno, Lookup, MAX_IO_LEN, Name, NodeId, Read, Reply, Request, Time, Write},
     push::{Digest, Offer, Put, Sealed, Verdict},
     read_frame, write_frame,
 };
@@ -59,15 +59,25 @@ fn secret(seed: u8) -> SecretKey {
     SecretKey::from_bytes(&[seed; 32])
 }
 
-/// An endpoint on `network` only, dialled by id alone.
+/// An endpoint on `network` only, dialled by id alone, accepting every
+/// framing.
 async fn endpoint(network: &TestNetwork, secret: SecretKey) -> Endpoint {
+    endpoint_accepting(network, secret, Framing::alpns()).await
+}
+
+/// An endpoint on `network` only, dialled by id alone, accepting `alpns`.
+async fn endpoint_accepting(
+    network: &TestNetwork,
+    secret: SecretKey,
+    alpns: Vec<Vec<u8>>,
+) -> Endpoint {
     let transport = network.create_transport(secret.public()).unwrap();
     Endpoint::builder(presets::Minimal)
         .preset(transport)
         .secret_key(secret)
         .relay_mode(RelayMode::Disabled)
         .clear_ip_transports()
-        .alpns(vec![filer_proto::ALPN.to_vec()])
+        .alpns(alpns)
         .bind()
         .await
         .unwrap()
@@ -751,6 +761,84 @@ async fn a_session_puts_only_what_the_filer_lacks() {
         "{verdicts:?}"
     );
     assert_eq!(partials(&daemon), Vec::<String>::new());
+
+    handle.shutdown().await;
+}
+
+/// `len` bytes, larger than a request or a block: text that packs, then
+/// noise that does not.
+fn mixed(len: usize) -> Vec<u8> {
+    let text = b"the quick brown fox jumps over the lazy dog\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(len / 2);
+    let mut noise = vec![0; len - len / 2];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    text.chain(noise).collect()
+}
+
+/// The whole of the file `node`, a request at a time.
+async fn read_whole(session: &Session, node: NodeId) -> Vec<u8> {
+    let mut contents = Vec::new();
+    loop {
+        let data = session
+            .data(Request::Read(Read {
+                node,
+                offset: contents.len() as u64,
+                len: MAX_IO_LEN,
+            }))
+            .await
+            .unwrap();
+        if data.is_empty() {
+            return contents;
+        }
+        contents.extend_from_slice(&data);
+    }
+}
+
+#[tokio::test]
+async fn a_session_speaks_lz4_to_a_filer_that_does() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let endpoint = endpoint(&network, secret(1)).await;
+    let writer = client_endpoint(&network, 2).await;
+    let reader = client_endpoint(&network, 3).await;
+    let handle = shared(&daemon, &endpoint, writer.id(), reader.id()).await;
+    let at = daemon.volume.path().join("big");
+    let session = session(&writer, endpoint.id());
+    let contents = mixed(3 * MAX_IO_LEN as usize);
+
+    assert_eq!(session.framing().await.unwrap(), Framing::Lz4);
+    let put = put_of("big", &contents);
+    let attr = session.put(put, async || Ok(&contents[..])).await.unwrap();
+    assert_eq!(std::fs::read(&at).unwrap(), contents);
+    assert_eq!(read_whole(&session, attr.node).await, contents);
+
+    let reversed: Vec<u8> = contents.iter().rev().copied().collect();
+    session.write_all(attr.node, &reversed[..]).await.unwrap();
+    assert_eq!(std::fs::read(&at).unwrap(), reversed);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_session_speaks_plain_to_a_filer_that_predates_lz4() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let endpoint = endpoint_accepting(&network, secret(1), vec![filer_proto::ALPN.to_vec()]).await;
+    let writer = client_endpoint(&network, 2).await;
+    let reader = client_endpoint(&network, 3).await;
+    let handle = shared(&daemon, &endpoint, writer.id(), reader.id()).await;
+    let session = session(&writer, endpoint.id());
+    let contents = mixed(3 * MAX_IO_LEN as usize);
+
+    assert_eq!(session.framing().await.unwrap(), Framing::Plain);
+    let attr = session
+        .put(put_of("big", &contents), async || Ok(&contents[..]))
+        .await
+        .unwrap();
+    assert_eq!(read_whole(&session, attr.node).await, contents);
 
     handle.shutdown().await;
 }

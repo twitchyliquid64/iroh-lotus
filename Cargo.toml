@@ -38,6 +38,8 @@ codegen-units = 1
 argon2 = "0.6"
 axum = "0.8"
 blake3 = { version = "1.8", features = ["serde"] }
+# Buffers of the filer wire's lz4 framing.
+bytes = "1.12"
 # Directory handles that cannot be walked out of: every path filerd opens
 # for a client resolves beneath the volume's root.
 cap-fs-ext = "4.0"
@@ -62,6 +64,8 @@ iroh = { version = "1.7", features = ["platform-verifier"] }
 # Compile-time HTML templates for lotusweb; `axum` makes a rendered page a response.
 # errno values for the FUSE mount's replies.
 libc = "0.2"
+# The filer wire's compression: pure Rust, safe code only.
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 maud = { version = "0.27", features = ["axum"] }
 
 # URL spelling of ledger keys and paths in lotusweb.
