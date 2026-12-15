@@ -601,6 +601,103 @@ async fn put_from_a_list_writes_each_file_under_the_directory() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn put_from_a_list_with_delete_leaves_only_the_list() {
+    let world = World::new().await;
+    let filer = world.start_filer();
+    let ticket = world.ticket().await;
+    world.permit("rw").await;
+    world.admitted(&["ls", &ticket]).await;
+    let volume = world.volume.path();
+
+    // What the volume holds: a file to keep, nodes that the list does not
+    // name, a file where the list has a directory, and a directory where
+    // the list has a file. `beside` is outside the destination.
+    std::fs::create_dir_all(volume.join("docs/v1/gone/deep")).unwrap();
+    std::fs::create_dir_all(volume.join("docs/v1/index.html")).unwrap();
+    std::fs::write(volume.join("docs/v1/kept.txt"), b"kept").unwrap();
+    std::fs::write(volume.join("docs/v1/old.txt"), b"old").unwrap();
+    std::fs::write(volume.join("docs/v1/gone/deep/x"), b"x").unwrap();
+    std::fs::write(volume.join("docs/v1/index.html/inner"), b"inner").unwrap();
+    std::fs::write(volume.join("docs/v1/crate"), b"a file").unwrap();
+    std::fs::write(volume.join("docs/beside"), b"beside").unwrap();
+
+    let local = TempDir::new().unwrap();
+    let base = local.path().to_str().unwrap();
+    std::fs::create_dir(local.path().join("crate")).unwrap();
+    std::fs::write(local.path().join("kept.txt"), b"kept").unwrap();
+    std::fs::write(local.path().join("index.html"), b"<html>").unwrap();
+    std::fs::write(local.path().join("crate/lib.rs"), b"lib").unwrap();
+
+    let list = b"kept.txt\nindex.html\ncrate/lib.rs\n";
+    let printed = world
+        .lotusfs_fed(
+            &["put", "--from", "-", "--delete", &ticket, "docs/v1", base],
+            list,
+        )
+        .await
+        .unwrap();
+
+    let read = |path: &str| std::fs::read(volume.join(path)).unwrap();
+    assert_eq!(read("docs/v1/kept.txt"), b"kept");
+    assert_eq!(read("docs/v1/index.html"), b"<html>");
+    assert_eq!(read("docs/v1/crate/lib.rs"), b"lib");
+    assert_eq!(read("docs/beside"), b"beside");
+    let mut left: Vec<_> = std::fs::read_dir(volume.join("docs/v1"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort_unstable();
+    assert_eq!(left, ["crate", "index.html", "kept.txt"]);
+
+    let mut lines: Vec<&str> = printed.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "/docs/v1/crate/",
+            "/docs/v1/crate/lib.rs",
+            "/docs/v1/index.html",
+            "removed /docs/v1/crate",
+            "removed /docs/v1/gone",
+            "removed /docs/v1/gone/deep",
+            "removed /docs/v1/gone/deep/x",
+            "removed /docs/v1/index.html",
+            "removed /docs/v1/index.html/inner",
+            "removed /docs/v1/old.txt",
+        ]
+    );
+
+    // Under --json, a removal is a line of its own. A destination that does
+    // not exist has nothing to remove.
+    std::fs::write(volume.join("docs/v1/stray"), b"stray").unwrap();
+    let printed = world
+        .lotusfs_fed(
+            &[
+                "put", "--json", "--from", "-", "--delete", &ticket, "docs/v1", base,
+            ],
+            list,
+        )
+        .await
+        .unwrap();
+    assert!(
+        printed
+            .lines()
+            .any(|line| line == r#"{"removed":"/docs/v1/stray"}"#),
+        "{printed}"
+    );
+    world
+        .lotusfs_fed(
+            &["put", "--from", "-", "--delete", &ticket, "docs/v2", base],
+            list,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read("docs/v2/kept.txt"), b"kept");
+
+    filer.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn put_of_several_local_files_sends_only_what_changed() {
     let world = World::new().await;
     let filer = world.start_filer();

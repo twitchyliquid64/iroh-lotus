@@ -26,14 +26,17 @@ use filer_ledger::{ClientName, Ledger, Volume};
 use filer_proto::{
     Mode, VolumeName,
     fs::{
-        Attr, Create, Errno, Fsync, GetAttr, Kind, Lookup, MAX_IO_LEN, Mkdir, Name, NodeId, Read,
-        Request, Rmdir, SetAttr, Time, Unlink,
+        Attr, Create, DirEntry, Errno, Fsync, GetAttr, Kind, Lookup, MAX_IO_LEN, Mkdir, Name,
+        NodeId, Read, Request, Rmdir, SetAttr, Time, Unlink,
     },
     push::{Digest, MAX_OFFERS, Offer, Put, Verdict},
 };
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 use iroh::{Endpoint, SecretKey, endpoint::presets, tls::CaTlsConfig};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::mpsc,
+};
 
 use crate::report::{
     self, Action, At, Contents, Enrollment, Entry, Failure, Format, Identity, Listing, Made, Perms,
@@ -158,7 +161,14 @@ enum Op {
         the first failure stops the rest. Each file written and directory \
         made is printed as it is; under --json every file is, as a line of \
         JSON each, with `action` saying what was done: `wrote`, `touched` \
-        or `kept`."
+        or `kept`.\n\n\
+        With --delete, the directory PATH is left holding the list and \
+        nothing else: a file, symlink or directory under it that the list \
+        does not name is removed, a directory with all it holds, before \
+        anything is written. So is what stands where the list needs a \
+        different kind of node. An empty list empties PATH. Each removal is \
+        printed as `removed PATH`; under --json, as a line `{\"removed\": \
+        PATH}`."
     )]
     Put(PutArgs),
     /// Makes a directory of a volume
@@ -239,6 +249,9 @@ struct PutArgs {
     /// The list separates its paths with NUL, as `find -print0` writes them
     #[arg(short = '0', long, requires = "from")]
     null: bool,
+    /// Remove from the directory PATH everything that the list does not name
+    #[arg(long, requires = "from")]
+    delete: bool,
     /// The number of local files to hash and write at the same time
     #[arg(short, long, default_value = "32")]
     jobs: NonZeroUsize,
@@ -342,6 +355,12 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
+    #[error("removing {path}")]
+    Removing {
+        path: String,
+        #[source]
+        source: filer_client::Error,
+    },
     #[cfg(target_os = "linux")]
     #[error("mounting at {}", mountpoint.display())]
     Mount {
@@ -367,6 +386,7 @@ impl Error {
             Error::Filer(e) => e.errno(),
             Error::IsDir { .. } => Some(Errno::IsDir),
             Error::Listed { source, .. } => source.errno(),
+            Error::Removing { source, .. } => source.errno(),
             _ => None,
         }
     }
@@ -469,6 +489,7 @@ pub async fn execute(
                 files,
                 from,
                 null,
+                delete,
                 jobs,
             }) => {
                 let session = session(volume)?;
@@ -482,7 +503,8 @@ pub async fn execute(
                             base: base.first().cloned().unwrap_or_else(|| PathBuf::from(".")),
                         };
                         let plan = plan_listed(&listed, &path, stdin).await?;
-                        push(session, plan, jobs, format, out).await
+                        let sweep = delete.then(|| segments(&path)).transpose()?;
+                        push(session, plan, sweep, jobs, format, out).await
                     }
                     (None, []) => show(out, format, &put_stdin(session, &path, stdin).await?),
                     (None, [file]) if stdin_named(file) => {
@@ -491,7 +513,7 @@ pub async fn execute(
                     (None, files) if files.iter().any(stdin_named) => Err(Error::StdinAmongFiles),
                     (None, files) => {
                         let plan = plan_files(&session, &path, files).await?;
-                        push(session, plan, jobs, format, out).await
+                        push(session, plan, None, jobs, format, out).await
                     }
                 }
             }
@@ -910,14 +932,17 @@ fn relative(entry: &Path) -> Result<Segments, Error> {
 const OFFERS_IN_FLIGHT: usize = 4;
 
 /// Does `plan`:
-///  1. Makes the directories that the plan needs.
-///  2. Offers the files to the filer by digest.
-///  3. Writes the files that the filer does not have.
+///  1. Removes from the directory `sweep`, if there is one, each node that
+///     the plan does not put there.
+///  2. Makes the directories that the plan needs.
+///  3. Offers the files to the filer by digest.
+///  4. Writes the files that the filer does not have.
 ///
 /// It prints each step when the step is done.
 async fn push(
     session: Session,
-    Plan { dirs, files }: Plan,
+    plan: Plan,
+    sweep: Option<Segments>,
     jobs: NonZeroUsize,
     format: Format,
     out: &mut impl Write,
@@ -925,6 +950,10 @@ async fn push(
     // Check before any change, so a filer that does not support offers is not
     // changed.
     session.require(1).await?;
+    if let Some(dir) = sweep {
+        sweep_dir(&session, &plan, dir, jobs, format, out).await?;
+    }
+    let Plan { dirs, files } = plan;
     let nodes = make_dirs(&session, dirs, jobs, format, out).await?;
 
     let (session, nodes) = (&session, &nodes);
@@ -945,6 +974,112 @@ async fn push(
         show(out, format, &Step::File(step))?;
     }
     Ok(())
+}
+
+/// Removes from the directory `dest` each node that `plan` does not put
+/// there, and each node of a different kind than the plan needs at its
+/// path. It does nothing if `dest` does not exist.
+async fn sweep_dir(
+    session: &Session,
+    plan: &Plan,
+    dest: Segments,
+    jobs: NonZeroUsize,
+    format: Format,
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    let Some(dir) = existing_dir(session, &dest).await? else {
+        return Ok(());
+    };
+    let (removed, mut reports) = mpsc::unbounded_channel();
+    let sweeper = Sweeper {
+        session,
+        plan,
+        jobs,
+        removed,
+    };
+    // The sweeper is dropped when the sweep ends, which ends the reports.
+    let swept = async move { sweeper.dir(dir, dest).await };
+    let printed = async {
+        while let Some(removed) = reports.recv().await {
+            show(out, format, &Step::Removed(removed))?;
+        }
+        Ok(())
+    };
+    let (swept, printed) = tokio::join!(swept, printed);
+    swept.and(printed)
+}
+
+/// The node of the directory at `path`. Returns `None` if nothing is there,
+/// or if the node there is not a directory.
+async fn existing_dir(session: &Session, path: &[Name]) -> Result<Option<NodeId>, Error> {
+    let mut at = session.walk("").await?;
+    for name in path {
+        at = match lookup(session, at.node, name).await {
+            Err(Error::Filer(e)) if e.errno() == Some(Errno::NotFound) => return Ok(None),
+            found => found?,
+        };
+    }
+    Ok((at.kind == Kind::Dir).then_some(at.node))
+}
+
+/// Removes from a volume the nodes that a plan does not put there.
+struct Sweeper<'a> {
+    session: &'a Session,
+    plan: &'a Plan,
+    jobs: NonZeroUsize,
+    /// Gets each node when it is removed.
+    removed: mpsc::UnboundedSender<Removed>,
+}
+
+impl Sweeper<'_> {
+    /// Sweeps the entries of the directory `dir`, which is at `at`, with
+    /// `jobs` entries at the same time.
+    fn dir(&self, dir: NodeId, at: Segments) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            let entries = self
+                .session
+                .list(dir)
+                .await
+                .map_err(|source| Error::Removing {
+                    path: spelled(&at),
+                    source,
+                })?;
+            stream::iter(entries)
+                .map(|entry| self.entry(dir, entry, &at))
+                .buffer_unordered(self.jobs.get())
+                .try_collect()
+                .await
+        })
+    }
+
+    /// Sweeps one entry of the directory `parent`, which is at `at`. It
+    /// keeps a node that the plan puts there, and sweeps the contents of a
+    /// directory that it keeps. It removes all other nodes. It empties a
+    /// directory before it removes the directory.
+    async fn entry(&self, parent: NodeId, entry: DirEntry, at: &[Name]) -> Result<(), Error> {
+        let DirEntry { name, attr } = entry;
+        let to = [at, std::slice::from_ref(&name)].concat();
+        let request = match attr.kind {
+            Kind::Dir if self.plan.dirs.contains(&to) => return self.dir(attr.node, to).await,
+            Kind::Dir => {
+                self.dir(attr.node, to.clone()).await?;
+                Request::Rmdir(Rmdir { parent, name })
+            }
+            Kind::File | Kind::Symlink if self.plan.files.contains_key(&to) => return Ok(()),
+            Kind::File | Kind::Symlink => Request::Unlink(Unlink { parent, name }),
+        };
+        let path = spelled(&to);
+        match self.session.done(request).await {
+            Ok(()) => {
+                // This fails only if the printer already stopped on its own failure.
+                let _ = self.removed.send(Removed { removed: path });
+                Ok(())
+            }
+            // Another client removed the node first.
+            Err(e) if e.errno() == Some(Errno::NotFound) => Ok(()),
+            Err(source) => Err(Error::Removing { path, source }),
+        }
+    }
 }
 
 /// Makes each missing directory in `dirs`, one level at a time, with `jobs`

@@ -201,13 +201,15 @@ pub struct Pushed {
     pub node: Node,
 }
 
-/// One step of `put --from`, printed when it occurs: a file is complete, or a
-/// directory is created. The text format prints only the files that were written.
+/// One step of `put --from`, printed when it occurs: a file is complete, a
+/// directory is created, or a node is removed. The text format does not
+/// print the files that were not written.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Step {
     File(Pushed),
     Made(Made),
+    Removed(Removed),
 }
 
 impl Report for Step {
@@ -220,6 +222,7 @@ impl Report for Step {
             }) => writeln!(out, "{path}"),
             Step::File(_) => Ok(()),
             Step::Made(made) => writeln!(out, "{}/", made.path.trim_end_matches('/')),
+            Step::Removed(Removed { removed }) => writeln!(out, "removed {removed}"),
         }
     }
 }
