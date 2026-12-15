@@ -10,6 +10,7 @@ publish.workspace = true
 blake3.workspace = true
 cbor2.workspace = true
 data-encoding.workspace = true
+futures.workspace = true
 iroh.workspace = true
 rand.workspace = true
 thiserror.workspace = true

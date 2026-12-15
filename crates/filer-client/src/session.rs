@@ -15,8 +15,8 @@ use filer_proto::VolumeName;
 use filer_proto::{
     Close, FrameError, Framing, Hello, Mode, Welcome,
     fs::{
-        Attr, ByteBuf, DirEntry, DirPage, Errno, Lookup, MAX_DIR_PAGE, MAX_IO_LEN, Name, NodeId,
-        ReadDir, Reply, Request, Write,
+        Attr, ByteBuf, DirEntry, DirPage, Errno, Kind, Lookup, MAX_DIR_PAGE, MAX_IO_LEN, Mkdir,
+        Name, NodeId, ReadDir, Reply, Request, Write,
     },
     link::{Link, Outbound},
     push::{Offer, Offers, Put, Sealed, Verdict},
@@ -400,11 +400,16 @@ impl Session {
     /// lost during the put, the put is sent again one time, from a new
     /// `open`. A put replaces all of the file or nothing, so two puts have
     /// the same result as one.
-    pub async fn put<R: AsyncRead + Unpin>(
+    pub async fn put<R, Opening>(
         &self,
         put: Put,
-        open: impl AsyncFn() -> io::Result<R>,
-    ) -> Result<Attr, CopyError> {
+        // Not an `AsyncFn`: with that, a future that holds a put is not `Send`.
+        open: impl Fn() -> Opening,
+    ) -> Result<Attr, CopyError>
+    where
+        R: AsyncRead + Unpin,
+        Opening: Future<Output = io::Result<R>>,
+    {
         self.require(1).await?;
         let reply = match self.attempt_put(&put, &open).await {
             Err(PutCut::Cut(error)) => {
@@ -422,11 +427,15 @@ impl Session {
     }
 
     /// Makes one attempt at `put` over the current connection.
-    async fn attempt_put<R: AsyncRead + Unpin>(
+    async fn attempt_put<R, Opening>(
         &self,
         put: &Put,
-        open: &impl AsyncFn() -> io::Result<R>,
-    ) -> Result<Reply, PutCut> {
+        open: &impl Fn() -> Opening,
+    ) -> Result<Reply, PutCut>
+    where
+        R: AsyncRead + Unpin,
+        Opening: Future<Output = io::Result<R>>,
+    {
         let input = open().await.map_err(PutCut::Read)?;
         let (link, _) = self.link().await.map_err(PutCut::Cut)?;
         let conn = link.connection();
@@ -505,6 +514,45 @@ impl Session {
                 .await?;
         }
         Ok(at)
+    }
+
+    /// Finds `name` in the directory `parent`.
+    pub async fn lookup(&self, parent: NodeId, name: &Name) -> Result<Attr, Error> {
+        self.attr(Request::Lookup(Lookup {
+            parent,
+            name: name.clone(),
+        }))
+        .await
+    }
+
+    /// Returns the directory `name` in `parent`, and whether this call made
+    /// it. Makes the directory with the permission bits `mode` if it is
+    /// missing. A node there that is not a directory gives [`Errno::NotDir`].
+    pub async fn ensure_dir(
+        &self,
+        parent: NodeId,
+        name: &Name,
+        mode: u32,
+    ) -> Result<(Attr, bool), Error> {
+        let make = Request::Mkdir(Mkdir {
+            parent,
+            name: name.clone(),
+            mode,
+        });
+        let (found, created) = match self.lookup(parent, name).await {
+            Err(e) if e.errno() == Some(Errno::NotFound) => match self.attr(make).await {
+                // Another client made the directory after the lookup.
+                Err(e) if e.errno() == Some(Errno::Exists) => {
+                    (self.lookup(parent, name).await?, false)
+                }
+                made => (made?, true),
+            },
+            found => (found?, false),
+        };
+        match found.kind {
+            Kind::Dir => Ok((found, created)),
+            Kind::File | Kind::Symlink => Err(Error::Op(Errno::NotDir)),
+        }
     }
 }
 

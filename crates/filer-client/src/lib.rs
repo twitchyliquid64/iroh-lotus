@@ -7,11 +7,15 @@
 //!    has a ledger.
 //!  - A [`Session`], which keeps a connection to that filer and sends
 //!    operations over it.
+//!
+//! [`push`] copies a set of local files to a volume over a session.
 
 pub mod key;
 
 mod locate;
 pub use locate::{Locate, LocateError, Located};
+
+pub mod push;
 
 mod relay;
 pub use relay::{Relay, RelayError};

@@ -1169,6 +1169,117 @@ async fn a_ticket_for_a_volume_nobody_serves_is_refused() {
 /// as the kernel does, by inode number, over the endpoint and ticket that the
 /// commands make. The filer restarts during the test and forgets the
 /// location of each file.
+/// The push of `filer-client`, with the parts of a plan that no command
+/// makes: symlinks, and directories with a mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_makes_the_symlinks_and_directory_modes_of_its_plan() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use filer_client::{
+        proto::fs::Name,
+        push::{self, Action, Options, Plan, Step},
+    };
+    use futures::TryStreamExt;
+
+    let world = World::new().await;
+    let filer = world.start_filer();
+    let ticket = world.ticket().await;
+    world.permit("rw").await;
+    world.admitted(&["ls", &ticket]).await;
+    let volume = world.volume.path();
+
+    let endpoint = lotusfs::cli::endpoint(&world.lotusfs_cli(&["id"]))
+        .await
+        .unwrap();
+    let session = ticket_session(&endpoint, &ticket);
+    let at = |path: &str| -> Vec<Name> {
+        path.split('/')
+            .map(|name| Name::try_new(name).unwrap())
+            .collect()
+    };
+
+    // What the volume holds: a directory with other permissions, a symlink
+    // to keep, a symlink with another target, a file where the plan has a
+    // symlink, and a symlink that the plan does not name.
+    std::fs::create_dir_all(volume.join("site/private")).unwrap();
+    std::fs::set_permissions(
+        volume.join("site/private"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("v1", volume.join("site/kept")).unwrap();
+    std::os::unix::fs::symlink("v0", volume.join("site/moved")).unwrap();
+    std::os::unix::fs::symlink("v0", volume.join("site/stray")).unwrap();
+    std::fs::write(volume.join("site/was-a-file"), b"file").unwrap();
+
+    let plan = || {
+        let mut plan = Plan::new(&at("site"));
+        plan.add_dir_with_mode(at("site/private"), 0o700);
+        plan.add_dir_with_mode(at("site/new"), 0o750);
+        plan.add_symlink(at("site/kept"), "v1".to_owned());
+        plan.add_symlink(at("site/moved"), "v1".to_owned());
+        plan.add_symlink(at("site/was-a-file"), "v1".to_owned());
+        plan.add_symlink(at("site/new/up"), "..".to_owned());
+        plan
+    };
+    let options = || Options::new(4.try_into().unwrap()).with_sweep(at("site"));
+    let steps: Vec<Step> = push::push(&session, plan(), options())
+        .try_collect()
+        .await
+        .unwrap();
+
+    let target = |path: &str| std::fs::read_link(volume.join(path)).unwrap();
+    let mode = |path: &str| {
+        std::fs::metadata(volume.join(path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(target("site/kept").to_str(), Some("v1"));
+    assert_eq!(target("site/moved").to_str(), Some("v1"));
+    assert_eq!(target("site/was-a-file").to_str(), Some("v1"));
+    assert_eq!(target("site/new/up").to_str(), Some(".."));
+    assert!(!volume.join("site/stray").exists());
+    assert_eq!(mode("site/private"), 0o700);
+    assert_eq!(mode("site/new"), 0o750);
+
+    let linked = |path: &str| {
+        steps.iter().find_map(|step| match step {
+            Step::Link {
+                path: to, action, ..
+            } if *to == at(path) => Some(*action),
+            _ => None,
+        })
+    };
+    assert_eq!(linked("site/kept"), Some(Action::Kept));
+    assert_eq!(linked("site/moved"), Some(Action::Wrote));
+    assert_eq!(linked("site/was-a-file"), Some(Action::Wrote));
+    assert!(steps.contains(&Step::Removed {
+        path: at("site/stray")
+    }));
+
+    // A second push finds everything as the plan wants it.
+    let again: Vec<Step> = push::push(&session, plan(), options())
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        again.iter().all(|step| matches!(
+            step,
+            Step::Link {
+                action: Action::Kept,
+                ..
+            }
+        )),
+        "{again:?}"
+    );
+
+    drop(session);
+    endpoint.close().await;
+    filer.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fuse_layer_works_a_volume_through_a_filer_restart() {
     let world = World::new().await;

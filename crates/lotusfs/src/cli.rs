@@ -6,37 +6,32 @@
 //! signals.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt,
     future::Future,
     io::{self, Write},
     num::NonZeroUsize,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt},
-    },
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Component, Path, PathBuf},
     pin::pin,
 };
 
 use clap::{Args, Parser, Subcommand};
-use filer_client::{CopyError, Relay, Session, TicketError, key};
+use filer_client::{
+    CopyError, Relay, Session, TicketError, key,
+    push::{self, DIR_MODE, Plan, Segments, spelled},
+};
 use filer_ledger::{ClientName, Ledger, Volume};
 use filer_proto::{
     Mode, VolumeName,
     fs::{
-        Attr, Create, DirEntry, Errno, Fsync, GetAttr, Kind, Lookup, MAX_IO_LEN, Mkdir, Name,
-        NodeId, Read, Request, Rmdir, SetAttr, Time, Unlink,
+        Attr, Create, Errno, Fsync, GetAttr, Kind, Lookup, MAX_IO_LEN, Mkdir, Name, NodeId, Read,
+        Request, Rmdir, SetAttr, Unlink,
     },
-    push::{Digest, MAX_OFFERS, Offer, Put, Verdict},
 };
-use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
+use futures::TryStreamExt;
 use iroh::{Endpoint, SecretKey, endpoint::presets, tls::CaTlsConfig};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    sync::mpsc,
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::report::{
     self, Action, At, Contents, Enrollment, Entry, Failure, Format, Identity, Listing, Made, Perms,
@@ -379,6 +374,23 @@ pub enum Error {
     MountUnsupported,
 }
 
+impl From<push::Error> for Error {
+    fn from(error: push::Error) -> Self {
+        match error {
+            push::Error::Filer(e) => Error::Filer(e),
+            push::Error::Read { local, source } => Error::Input {
+                origin: Origin::File(local),
+                source,
+            },
+            push::Error::Putting { path, source } => Error::Listed {
+                path,
+                source: Box::new(Error::from(*source)),
+            },
+            push::Error::Removing { path, source } => Error::Removing { path, source },
+        }
+    }
+}
+
 impl Error {
     /// The error that the filer sent if it refused the operation.
     pub fn errno(&self) -> Option<Errno> {
@@ -388,14 +400,6 @@ impl Error {
             Error::Listed { source, .. } => source.errno(),
             Error::Removing { source, .. } => source.errno(),
             _ => None,
-        }
-    }
-
-    /// Returns the failure as a failure to put `path` in a batch.
-    fn at(self, path: String) -> Self {
-        Error::Listed {
-            path,
-            source: Box::new(self),
         }
     }
 
@@ -503,8 +507,11 @@ pub async fn execute(
                             base: base.first().cloned().unwrap_or_else(|| PathBuf::from(".")),
                         };
                         let plan = plan_listed(&listed, &path, stdin).await?;
-                        let sweep = delete.then(|| segments(&path)).transpose()?;
-                        push(session, plan, sweep, jobs, format, out).await
+                        let options = match delete {
+                            true => push::Options::new(jobs).with_sweep(segments(&path)?),
+                            false => push::Options::new(jobs),
+                        };
+                        push(session, plan, options, format, out).await
                     }
                     (None, []) => show(out, format, &put_stdin(session, &path, stdin).await?),
                     (None, [file]) if stdin_named(file) => {
@@ -513,7 +520,7 @@ pub async fn execute(
                     (None, files) if files.iter().any(stdin_named) => Err(Error::StdinAmongFiles),
                     (None, files) => {
                         let plan = plan_files(&session, &path, files).await?;
-                        push(session, plan, None, jobs, format, out).await
+                        push(session, plan, push::Options::new(jobs), format, out).await
                     }
                 }
             }
@@ -745,57 +752,6 @@ struct Listed {
     base: PathBuf,
 }
 
-/// A path inside the volume, as the names from the root to it.
-type Segments = Vec<Name>;
-
-fn spelled(segments: &[Name]) -> String {
-    absolute(
-        &segments
-            .iter()
-            .map(Name::as_ref)
-            .collect::<Vec<&str>>()
-            .join("/"),
-    )
-}
-
-/// One local file that `put` writes, and its destination.
-struct Upload {
-    local: PathBuf,
-    to: Segments,
-    mode: u32,
-}
-
-/// The plan that `put` makes from its local files: the directories that
-/// must exist, and the files to write into them.
-struct Plan {
-    /// Each directory that a file goes into, and each listed directory, with
-    /// all their parent directories. A parent sorts before its contents. The
-    /// root is not included, because it always exists.
-    dirs: BTreeSet<Segments>,
-    /// Keyed by destination, so a file that is listed two times is written once.
-    files: BTreeMap<Segments, Upload>,
-}
-
-impl Plan {
-    /// A plan that puts files into the directory `dir`.
-    fn new(dir: &[Name]) -> Self {
-        Self {
-            dirs: leading(dir)
-                .chain((!dir.is_empty()).then(|| dir.to_vec()))
-                .collect(),
-            files: BTreeMap::new(),
-        }
-    }
-
-    /// Adds the local file `local`, with the metadata `meta`, to the plan, to
-    /// put at `to`.
-    fn file(&mut self, local: PathBuf, to: Segments, meta: &std::fs::Metadata) {
-        self.dirs.extend(leading(&to));
-        let mode = meta.permissions().mode() & 0o7777;
-        self.files.insert(to.clone(), Upload { local, to, mode });
-    }
-}
-
 /// Splits `path`, a path inside the volume, into its names.
 fn segments(path: &str) -> Result<Segments, Error> {
     path.split('/')
@@ -844,12 +800,9 @@ async fn plan_listed(
             .await
             .map_err(read_err(&Origin::File(local.clone())))?;
         if meta.is_dir() {
-            plan.dirs.extend(leading(&to));
-            if !to.is_empty() {
-                plan.dirs.insert(to);
-            }
+            plan.add_dir(to);
         } else {
-            plan.file(local, to, &meta);
+            plan.add_file(local, to, permissions(&meta));
         }
     }
     Ok(plan)
@@ -893,23 +846,60 @@ async fn plan_files(session: &Session, path: &str, files: &[PathBuf]) -> Result<
     let mut plan = Plan::new(&dir);
     for (file, name, meta) in found {
         let to = [dir.clone(), vec![at.clone().unwrap_or(name)]].concat();
-        if let Some(taken) = plan.files.get(&to)
-            && taken.local != *file
+        if let Some(taken) = plan.local(&to)
+            && taken != file
         {
             return Err(Error::Collides {
                 to: spelled(&to),
-                first: taken.local.clone(),
+                first: taken.to_owned(),
                 second: file.clone(),
             });
         }
-        plan.file(file.clone(), to, &meta);
+        plan.add_file(file.clone(), to, permissions(&meta));
     }
     Ok(plan)
 }
 
-/// The parent directories of `segments`, without the root.
-fn leading(segments: &[Name]) -> impl Iterator<Item = Segments> + '_ {
-    (1..segments.len()).map(|len| segments[..len].to_vec())
+/// The permission bits of the local file that `meta` describes.
+fn permissions(meta: &std::fs::Metadata) -> u32 {
+    meta.permissions().mode() & 0o7777
+}
+
+/// Does `plan` on the volume of `session`, and prints each step when the
+/// step is done.
+async fn push(
+    session: Session,
+    plan: Plan,
+    options: push::Options,
+    format: Format,
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    let mut steps = pin!(push::push(&session, plan, options));
+    while let Some(step) = steps.try_next().await? {
+        let step = match step {
+            push::Step::Removed { path } => Step::Removed(Removed {
+                removed: spelled(&path),
+            }),
+            push::Step::Made { path, attr } => Step::Made(Made {
+                path: spelled(&path),
+                created: true,
+                node: (&attr).into(),
+            }),
+            push::Step::File { path, action, attr } | push::Step::Link { path, action, attr } => {
+                Step::File(Pushed {
+                    path: spelled(&path),
+                    action: match action {
+                        push::Action::Wrote => Action::Wrote,
+                        push::Action::Touched => Action::Touched,
+                        push::Action::Kept => Action::Kept,
+                    },
+                    node: (&attr).into(),
+                })
+            }
+        };
+        show(out, format, &step)?;
+    }
+    Ok(())
 }
 
 /// Splits a listed path into its names, without `.`.
@@ -927,337 +917,6 @@ fn relative(entry: &Path) -> Result<Segments, Error> {
         })
         .collect()
 }
-
-/// The maximum number of batches of offers that are sent and not yet answered.
-const OFFERS_IN_FLIGHT: usize = 4;
-
-/// Does `plan`:
-///  1. Removes from the directory `sweep`, if there is one, each node that
-///     the plan does not put there.
-///  2. Makes the directories that the plan needs.
-///  3. Offers the files to the filer by digest.
-///  4. Writes the files that the filer does not have.
-///
-/// It prints each step when the step is done.
-async fn push(
-    session: Session,
-    plan: Plan,
-    sweep: Option<Segments>,
-    jobs: NonZeroUsize,
-    format: Format,
-    out: &mut impl Write,
-) -> Result<(), Error> {
-    // Check before any change, so a filer that does not support offers is not
-    // changed.
-    session.require(1).await?;
-    if let Some(dir) = sweep {
-        sweep_dir(&session, &plan, dir, jobs, format, out).await?;
-    }
-    let Plan { dirs, files } = plan;
-    let nodes = make_dirs(&session, dirs, jobs, format, out).await?;
-
-    let (session, nodes) = (&session, &nodes);
-    let steps = stream::iter(files.into_values())
-        .map(hash)
-        .buffer_unordered(jobs.get())
-        .ready_chunks(MAX_OFFERS as usize)
-        .map(|batch| offer(session, nodes, batch))
-        .buffer_unordered(OFFERS_IN_FLIGHT)
-        .map_ok(|verdicts| stream::iter(verdicts.into_iter().map(Ok)))
-        .try_flatten()
-        .map_ok(|(hashed, verdict)| settle(session, nodes, hashed, verdict))
-        .try_buffer_unordered(jobs.get());
-    // The first failure stops all other steps, also the steps in progress.
-    // A put that is stopped leaves the old file as it was.
-    let mut steps = pin!(steps);
-    while let Some(step) = steps.try_next().await? {
-        show(out, format, &Step::File(step))?;
-    }
-    Ok(())
-}
-
-/// Removes from the directory `dest` each node that `plan` does not put
-/// there, and each node of a different kind than the plan needs at its
-/// path. It does nothing if `dest` does not exist.
-async fn sweep_dir(
-    session: &Session,
-    plan: &Plan,
-    dest: Segments,
-    jobs: NonZeroUsize,
-    format: Format,
-    out: &mut impl Write,
-) -> Result<(), Error> {
-    let Some(dir) = existing_dir(session, &dest).await? else {
-        return Ok(());
-    };
-    let (removed, mut reports) = mpsc::unbounded_channel();
-    let sweeper = Sweeper {
-        session,
-        plan,
-        jobs,
-        removed,
-    };
-    // The sweeper is dropped when the sweep ends, which ends the reports.
-    let swept = async move { sweeper.dir(dir, dest).await };
-    let printed = async {
-        while let Some(removed) = reports.recv().await {
-            show(out, format, &Step::Removed(removed))?;
-        }
-        Ok(())
-    };
-    let (swept, printed) = tokio::join!(swept, printed);
-    swept.and(printed)
-}
-
-/// The node of the directory at `path`. Returns `None` if nothing is there,
-/// or if the node there is not a directory.
-async fn existing_dir(session: &Session, path: &[Name]) -> Result<Option<NodeId>, Error> {
-    let mut at = session.walk("").await?;
-    for name in path {
-        at = match lookup(session, at.node, name).await {
-            Err(Error::Filer(e)) if e.errno() == Some(Errno::NotFound) => return Ok(None),
-            found => found?,
-        };
-    }
-    Ok((at.kind == Kind::Dir).then_some(at.node))
-}
-
-/// Removes from a volume the nodes that a plan does not put there.
-struct Sweeper<'a> {
-    session: &'a Session,
-    plan: &'a Plan,
-    jobs: NonZeroUsize,
-    /// Gets each node when it is removed.
-    removed: mpsc::UnboundedSender<Removed>,
-}
-
-impl Sweeper<'_> {
-    /// Sweeps the entries of the directory `dir`, which is at `at`, with
-    /// `jobs` entries at the same time.
-    fn dir(&self, dir: NodeId, at: Segments) -> BoxFuture<'_, Result<(), Error>> {
-        Box::pin(async move {
-            let entries = self
-                .session
-                .list(dir)
-                .await
-                .map_err(|source| Error::Removing {
-                    path: spelled(&at),
-                    source,
-                })?;
-            stream::iter(entries)
-                .map(|entry| self.entry(dir, entry, &at))
-                .buffer_unordered(self.jobs.get())
-                .try_collect()
-                .await
-        })
-    }
-
-    /// Sweeps one entry of the directory `parent`, which is at `at`. It
-    /// keeps a node that the plan puts there, and sweeps the contents of a
-    /// directory that it keeps. It removes all other nodes. It empties a
-    /// directory before it removes the directory.
-    async fn entry(&self, parent: NodeId, entry: DirEntry, at: &[Name]) -> Result<(), Error> {
-        let DirEntry { name, attr } = entry;
-        let to = [at, std::slice::from_ref(&name)].concat();
-        let request = match attr.kind {
-            Kind::Dir if self.plan.dirs.contains(&to) => return self.dir(attr.node, to).await,
-            Kind::Dir => {
-                self.dir(attr.node, to.clone()).await?;
-                Request::Rmdir(Rmdir { parent, name })
-            }
-            Kind::File | Kind::Symlink if self.plan.files.contains_key(&to) => return Ok(()),
-            Kind::File | Kind::Symlink => Request::Unlink(Unlink { parent, name }),
-        };
-        let path = spelled(&to);
-        match self.session.done(request).await {
-            Ok(()) => {
-                // This fails only if the printer already stopped on its own failure.
-                let _ = self.removed.send(Removed { removed: path });
-                Ok(())
-            }
-            // Another client removed the node first.
-            Err(e) if e.errno() == Some(Errno::NotFound) => Ok(()),
-            Err(source) => Err(Error::Removing { path, source }),
-        }
-    }
-}
-
-/// Makes each missing directory in `dirs`, one level at a time, with `jobs`
-/// directories at the same time in each level. Returns the node of each
-/// directory.
-async fn make_dirs(
-    session: &Session,
-    dirs: BTreeSet<Segments>,
-    jobs: NonZeroUsize,
-    format: Format,
-    out: &mut impl Write,
-) -> Result<BTreeMap<Segments, NodeId>, Error> {
-    let root = session.walk("").await?;
-    let mut nodes = BTreeMap::from([(Segments::new(), root.node)]);
-    let mut levels: BTreeMap<usize, Vec<Segments>> = BTreeMap::new();
-    dirs.into_iter()
-        .for_each(|dir| levels.entry(dir.len()).or_default().push(dir));
-    for level in levels.into_values() {
-        let made: Vec<(Segments, Attr, bool)> = stream::iter(level)
-            .map(|dir| {
-                let (name, leading) = dir.split_last().expect("the root is never planned");
-                let parent = nodes[leading];
-                let name = name.clone();
-                async move {
-                    let (attr, created) = ensure_dir(session, parent, &name)
-                        .await
-                        .map_err(|e| e.at(spelled(&dir)))?;
-                    Ok::<_, Error>((dir, attr, created))
-                }
-            })
-            .buffer_unordered(jobs.get())
-            .try_collect()
-            .await?;
-        for (dir, attr, created) in made {
-            if created {
-                let made = Made {
-                    path: spelled(&dir),
-                    created,
-                    node: (&attr).into(),
-                };
-                show(out, format, &Step::Made(made))?;
-            }
-            nodes.insert(dir, attr.node);
-        }
-    }
-    Ok(nodes)
-}
-
-/// A file of the list, after it was read and hashed.
-struct Hashed {
-    upload: Upload,
-    size: u64,
-    mtime: Time,
-    digest: Digest,
-}
-
-/// Reads all of the file that `upload` names, to get its digest.
-async fn hash(upload: Upload) -> Result<Hashed, Error> {
-    let local = upload.local.clone();
-    let read_err = |source| Error::Input {
-        origin: Origin::File(local.clone()),
-        source,
-    };
-    let hashed = tokio::task::spawn_blocking({
-        let local = upload.local.clone();
-        move || {
-            let mut file = std::fs::File::open(&local)?;
-            let meta = file.metadata()?;
-            let digest = blake3::Hasher::new().update_reader(&mut file)?.finalize();
-            io::Result::Ok((meta, digest))
-        }
-    })
-    .await
-    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
-    let (meta, digest) = hashed.map_err(read_err)?;
-    Ok(Hashed {
-        size: meta.len(),
-        mtime: Time {
-            secs: meta.mtime(),
-            nanos: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
-        },
-        digest: digest.into(),
-        upload,
-    })
-}
-
-/// Offers a batch of hashed files. Pairs each file with the verdict of the
-/// filer about the file at its destination.
-async fn offer(
-    session: &Session,
-    nodes: &BTreeMap<Segments, NodeId>,
-    batch: Vec<Result<Hashed, Error>>,
-) -> Result<Vec<(Hashed, Verdict)>, Error> {
-    let batch = batch.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let offers = batch
-        .iter()
-        .map(|hashed| {
-            let (parent, name) = destination(nodes, &hashed.upload);
-            Offer {
-                parent,
-                name,
-                size: hashed.size,
-                digest: hashed.digest,
-            }
-        })
-        .collect();
-    let verdicts = session.offers(offers).await?;
-    Ok(batch.into_iter().zip(verdicts).collect())
-}
-
-/// The directory into which a file of the list goes, and its name there.
-fn destination(nodes: &BTreeMap<Segments, NodeId>, upload: &Upload) -> (NodeId, Name) {
-    let (name, leading) = upload.to.split_last().expect("a file is never the root");
-    (nodes[leading], name.clone())
-}
-
-/// Makes the file of `hashed` on the volume the same as the local file. It
-/// does only the work that `verdict` makes necessary.
-async fn settle(
-    session: &Session,
-    nodes: &BTreeMap<Segments, NodeId>,
-    hashed: Hashed,
-    verdict: Verdict,
-) -> Result<Pushed, Error> {
-    let path = spelled(&hashed.upload.to);
-    let mode = hashed.upload.mode;
-    let settled = async {
-        match verdict {
-            Verdict::Same(attr) if attr.mode & 0o7777 == mode && attr.mtime == hashed.mtime => {
-                Ok((Action::Kept, attr))
-            }
-            Verdict::Same(attr) => session
-                .attr(Request::SetAttr(SetAttr {
-                    node: attr.node,
-                    mode: Some(mode),
-                    size: None,
-                    atime: None,
-                    mtime: Some(hashed.mtime),
-                }))
-                .await
-                .map(|attr| (Action::Touched, attr))
-                .map_err(Error::Filer),
-            Verdict::Differs(_) | Verdict::Missing(_) => {
-                let (parent, name) = destination(nodes, &hashed.upload);
-                let put = Put {
-                    parent,
-                    name,
-                    size: hashed.size,
-                    mode,
-                    mtime: hashed.mtime,
-                };
-                let local = &hashed.upload.local;
-                session
-                    .put(put, async || tokio::fs::File::open(local).await)
-                    .await
-                    .map(|attr| (Action::Wrote, attr))
-                    .map_err(|e| match e {
-                        CopyError::Read(source) => Error::Input {
-                            origin: Origin::File(local.clone()),
-                            source,
-                        },
-                        CopyError::Filer(e) => Error::Filer(e),
-                    })
-            }
-            Verdict::Refused(errno) => Err(Error::Filer(filer_client::Error::Op(errno))),
-        }
-    };
-    let (action, attr) = settled.await.map_err(|e| e.at(path.clone()))?;
-    Ok(Pushed {
-        path,
-        action,
-        node: (&attr).into(),
-    })
-}
-
-/// The permissions of a directory that `mkdir` makes. These are the
-/// permissions that `mkdir` gives with the usual umask.
-const DIR_MODE: u32 = 0o755;
 
 async fn mkdir(session: Session, path: &str, parents: bool) -> Result<Made, Error> {
     let names = path
@@ -1281,55 +940,22 @@ async fn mkdir(session: Session, path: &str, parents: bool) -> Result<Made, Erro
     let mut at = root;
     if !parents {
         for name in leading {
-            at = lookup(&session, at.node, name).await?;
+            at = session.lookup(at.node, name).await?;
         }
-        let attr = session.attr(make_dir(at.node, last.clone())).await?;
+        let attr = session
+            .attr(Request::Mkdir(Mkdir {
+                parent: at.node,
+                name: last.clone(),
+                mode: DIR_MODE,
+            }))
+            .await?;
         return Ok(made((attr, true)));
     }
     let mut created = false;
     for name in &names {
-        (at, created) = ensure_dir(&session, at.node, name).await?;
+        (at, created) = session.ensure_dir(at.node, name, DIR_MODE).await?;
     }
     Ok(made((at, created)))
-}
-
-fn make_dir(parent: NodeId, name: Name) -> Request {
-    Request::Mkdir(Mkdir {
-        parent,
-        name,
-        mode: DIR_MODE,
-    })
-}
-
-async fn lookup(session: &Session, parent: NodeId, name: &Name) -> Result<Attr, Error> {
-    session
-        .attr(Request::Lookup(Lookup {
-            parent,
-            name: name.clone(),
-        }))
-        .await
-        .map_err(Error::Filer)
-}
-
-/// Returns the directory `name` in `parent`, and whether this call made it.
-/// Makes the directory if it is missing.
-async fn ensure_dir(session: &Session, parent: NodeId, name: &Name) -> Result<(Attr, bool), Error> {
-    let (found, created) = match lookup(session, parent, name).await {
-        Err(Error::Filer(e)) if e.errno() == Some(Errno::NotFound) => {
-            match session.attr(make_dir(parent, name.clone())).await {
-                // Another client made the directory after the lookup.
-                Err(e) if e.errno() == Some(Errno::Exists) => {
-                    (lookup(session, parent, name).await?, false)
-                }
-                made => (made?, true),
-            }
-        }
-        found => (found?, false),
-    };
-    match found.kind {
-        Kind::Dir => Ok((found, created)),
-        Kind::File | Kind::Symlink => Err(filer_client::Error::Op(Errno::NotDir).into()),
-    }
 }
 
 /// Returns the last segment of `path` as a name, and the directory that
