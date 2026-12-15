@@ -16,6 +16,13 @@
 //!  - If two files get the same number within one tick of the filesystem
 //!    clock, the filer cannot tell them apart.
 //!
+//! The generation also contains the [`Salt`] of the filer. Each filer has a
+//! different salt for each volume. Thus an id from one filer matches no file
+//! on another filer, although the two filesystems give out the same numbers.
+//! A client that moves to another filer gets [`Errno::Stale`] for each id
+//! that it has, and looks up the files again. The root is the same id on
+//! every filer.
+//!
 //! To change an id back into a file, the filer must know the location of the
 //! file. The filer records the parent and the name of each node when a
 //! lookup or a listing finds it. This record is the only state here, and the
@@ -42,6 +49,7 @@ use cap_std::{
     },
 };
 use filer_proto::{
+    VolumeName,
     fs::{
         Attr, ByteBuf, Create, DirEntry, DirPage, Done, Errno, Fsync, GetAttr, Kind, Lookup,
         MAX_DIR_PAGE, MAX_IO_LEN, MAX_TARGET_LEN, Mkdir, Name, NodeId, Read, ReadDir, ReadLink,
@@ -62,6 +70,28 @@ const MAX_DEPTH: usize = 4096;
 /// destination.
 pub const PARTIAL_SUFFIX: &str = ".lotusfs-part";
 
+/// The value that a filer mixes into the generation of each id of a volume.
+/// See the [module](self).
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct Salt(u64);
+
+impl Salt {
+    /// The salt of `volume` on the filer with the endpoint id `filer`. It is
+    /// the same after a restart, so the ids of a filer stay valid.
+    pub fn derive(filer: &[u8; 32], volume: &VolumeName) -> Self {
+        // The id has a fixed length, so the two parts cannot run together.
+        let hash = blake3::Hasher::new_derive_key("lotus filerd 2026-12 node id salt")
+            .update(filer)
+            .update(volume.as_str().as_bytes())
+            .finalize();
+        let (head, _) = hash
+            .as_bytes()
+            .split_first_chunk()
+            .expect("a hash is longer than a u64");
+        Self(u64::from_le_bytes(*head))
+    }
+}
+
 /// The location where a node was last found.
 #[derive(Debug, Clone)]
 struct Place {
@@ -79,6 +109,7 @@ pub struct Backing {
     /// The filesystem of the root. The filer does not serve files on other
     /// filesystems.
     dev: u64,
+    salt: Salt,
     /// Never pruned. An entry is a few dozen bytes. An entry for a removed
     /// file uses only that memory.
     places: Mutex<HashMap<NodeId, Place>>,
@@ -132,17 +163,26 @@ impl Drop for Partial {
 }
 
 impl Backing {
-    /// Opens the directory at `path` to serve it.
+    /// Opens the directory at `path` to serve it. The ids have no salt
+    /// until [`with_salt`](Self::with_salt) sets one.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let root = Dir::open_ambient_dir(path, ambient_authority())?;
         let meta = root.dir_metadata()?;
         Ok(Self {
             root_ino: meta.ino(),
             dev: meta.dev(),
+            salt: Salt::default(),
             root,
             places: Mutex::new(HashMap::new()),
             digests: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Mixes `salt` into each id. Set it before the first operation: an id
+    /// that was given out under a different salt is stale.
+    pub fn with_salt(mut self, salt: Salt) -> Self {
+        self.salt = salt;
+        self
     }
 
     /// Does `request`.
@@ -184,7 +224,7 @@ impl Backing {
 
     /// The id of the node that `meta` describes.
     fn node(&self, meta: &Metadata) -> NodeId {
-        let generation = generation(meta);
+        let generation = generation(meta) ^ self.salt.0;
         match meta.ino() {
             ino if ino == self.root_ino => NodeId::ROOT,
             ino if ino == NodeId::ROOT.ino() => NodeId::new(self.root_ino, generation),
@@ -1032,6 +1072,43 @@ mod tests {
         assert_eq!(restarted.read(file.node, 0, 10), Err(Errno::Stale));
         assert_eq!(restarted.lookup(ROOT, "notes").unwrap().node, file.node);
         assert_eq!(restarted.read(file.node, 0, 10).unwrap(), b"still here");
+    }
+
+    /// An id from one filer is stale on another filer that serves the same
+    /// files, also after that filer found the file. The root is the same.
+    #[test]
+    fn an_id_of_another_filer_is_stale() {
+        let salt = |filer: u8| Salt::derive(&[filer; 32], &VolumeName::try_new("scratch").unwrap());
+        let open = |v: &Volume, filer: u8| Backing::open(v.dir()).unwrap().with_salt(salt(filer));
+        let v = Volume::new();
+        v.create(ROOT, "notes");
+
+        let lookup = |backing: &Backing| match backing.handle(Request::Lookup(Lookup {
+            parent: ROOT,
+            name: Name::try_new("notes").unwrap(),
+        })) {
+            Reply::Attr(attr) => attr.node,
+            other => panic!("{other:?}"),
+        };
+        let (first, second) = (open(&v, 1), open(&v, 2));
+        let (on_first, on_second) = (lookup(&first), lookup(&second));
+        assert_ne!(on_first, on_second);
+        let get = |backing: &Backing, node| backing.handle(Request::GetAttr(GetAttr { node }));
+        assert_eq!(get(&second, on_first), Reply::Error(Errno::Stale));
+        assert!(matches!(get(&second, on_second), Reply::Attr(_)));
+
+        // The same filer, after a restart, gives the same id.
+        assert_eq!(lookup(&open(&v, 1)), on_first);
+    }
+
+    /// A filer has a different salt for each of its volumes.
+    #[test]
+    fn a_salt_is_of_one_filer_and_one_volume() {
+        let volume = |name: &str| VolumeName::try_new(name).unwrap();
+        let salt = Salt::derive(&[1; 32], &volume("scratch"));
+        assert_eq!(salt, Salt::derive(&[1; 32], &volume("scratch")));
+        assert_ne!(salt, Salt::derive(&[2; 32], &volume("scratch")));
+        assert_ne!(salt, Salt::derive(&[1; 32], &volume("other")));
     }
 
     /// If a name goes to a different file without the filer, an old id does

@@ -38,7 +38,9 @@ pub const MAX_TARGET_LEN: usize = 4096;
 ///
 /// The id does not change while the file exists, across connections and
 /// filer restarts. Otherwise the id is opaque: a client only compares ids and
-/// sends them back to the filer.
+/// sends them back to the filer. An id is valid only on the filer that gave
+/// it. On another filer that serves the volume, each id except
+/// [`ROOT`](Self::ROOT) gets [`Errno::Stale`].
 ///
 /// The id has two parts, as a FUSE inode has. After a file is removed, its
 /// number can go to a new file. The generation makes the new file different
@@ -66,8 +68,8 @@ impl NodeId {
         self.ino
     }
 
-    /// Tells apart the files that had this number at different times. It is 0
-    /// if the filer cannot tell them apart.
+    /// Tells apart the files that had this number at different times, and
+    /// the files of different filers.
     pub const fn generation(self) -> u64 {
         self.generation
     }

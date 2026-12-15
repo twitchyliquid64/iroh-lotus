@@ -28,7 +28,7 @@ use tokio::{sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 pub mod backing;
-pub use backing::{Backing, PARTIAL_SUFFIX};
+pub use backing::{Backing, PARTIAL_SUFFIX, Salt};
 
 pub mod cli;
 pub use filer_ledger as ledger;
@@ -68,9 +68,11 @@ impl Filer {
         }
     }
 
-    /// Serves the directory of `backing` as the volume `name`.
+    /// Serves the directory of `backing` as the volume `name`. The ids of
+    /// the volume get the [`Salt`] of this filer.
     pub fn with_volume(mut self, name: VolumeName, backing: Backing) -> Self {
-        self.volumes.insert(name, Arc::new(backing));
+        let salt = Salt::derive(self.endpoint.id().as_bytes(), &name);
+        self.volumes.insert(name, Arc::new(backing.with_salt(salt)));
         self
     }
 
