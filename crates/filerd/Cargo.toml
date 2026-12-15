@@ -12,6 +12,7 @@ cap-fs-ext.workspace = true
 cap-std.workspace = true
 clap.workspace = true
 dirs.workspace = true
+futures.workspace = true
 iroh.workspace = true
 # Partial puts' names.
 rand.workspace = true

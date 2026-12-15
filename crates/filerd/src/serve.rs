@@ -18,6 +18,12 @@
 //! grant that decreases closes the connection, and does not change it. Thus
 //! each operation is limited to the mode in the welcome.
 //!
+//! For a volume that this filer holds a copy of ([`Role::Replica`]), the
+//! permissions are different. The filer that the ledger names for the
+//! volume writes the copy, so it gets read-write. The clients that the
+//! ledger permits on the volume get read-only, also those with a read-write
+//! grant.
+//!
 //! If the ledger cannot be read, the gate accepts no new clients. It keeps
 //! the connections that it already judged, so that a restart of the local
 //! daemon does not unmount all clients. When the ledger can be read again,
@@ -46,12 +52,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::{
+    Role, Served,
     backing::{Backing, errno as backing_errno},
     view::View,
 };
 
-/// The directories of the volumes that a filer serves.
-pub(crate) type Volumes = Arc<BTreeMap<VolumeName, Arc<Backing>>>;
+/// The volumes of a filer.
+pub(crate) type Volumes = Arc<BTreeMap<VolumeName, Served>>;
 
 /// The maximum number of client connections that are served at the same
 /// time. The gate refuses more connections at the handshake.
@@ -69,13 +76,15 @@ fn close(conn: &Connection, reason: Close) {
 }
 
 /// The mode of `client` on `volume`, from the ledger in `view`, for the filer
-/// with endpoint id `filer`. Otherwise, the reason to refuse the client.
+/// with endpoint id `filer`, which has `role` on the volume. Otherwise, the
+/// reason to refuse the client.
 ///
 /// A volume that the ledger does not list and a client that the ledger does
 /// not permit get the same refusal. This check comes before the check that
-/// the volume belongs to this filer. Thus only a permitted client learns if
-/// this filer serves the volume.
+/// the ledger gives this filer its role. Thus only a permitted client learns
+/// if this filer serves the volume.
 fn judge(
+    role: &Role,
     view: &View,
     filer: EndpointId,
     volume: &VolumeName,
@@ -85,9 +94,15 @@ fn judge(
         return Err(Close::Unavailable);
     };
     let entry = volumes.get(volume).ok_or(Close::NotPermitted)?;
-    let grant = entry.allowed.grant(client).ok_or(Close::NotPermitted)?;
-    if entry.claim.is(filer) {
-        Ok(grant.mode)
+    let granted = || entry.allowed.grant(client).ok_or(Close::NotPermitted);
+    let (mode, holds_role) = match role {
+        Role::Primary => (granted()?.mode, entry.claim.is(filer)),
+        // The filer that serves the volume writes the copy.
+        Role::Replica(_) if entry.claim.is(client) => (Mode::ReadWrite, entry.is_replica(filer)),
+        Role::Replica(_) => (granted()?.mode.min(Mode::ReadOnly), entry.is_replica(filer)),
+    };
+    if holds_role {
+        Ok(mode)
     } else {
         Err(Close::Unavailable)
     }
@@ -96,6 +111,7 @@ fn judge(
 /// The reason to close a connection that was accepted with mode `held`, from
 /// the ledger in `view`. Returns `None` if the connection can stay open.
 fn revoked(
+    role: &Role,
     view: &View,
     filer: EndpointId,
     volume: &VolumeName,
@@ -105,7 +121,7 @@ fn revoked(
     if *view == View::Unreadable {
         return None;
     }
-    match judge(view, filer, volume, client) {
+    match judge(role, view, filer, volume, client) {
         Ok(mode) if mode >= held => None,
         Ok(_) | Err(Close::NotPermitted) => Some(Close::Revoked),
         Err(reason) => Some(reason),
@@ -236,12 +252,12 @@ async fn serve(
     mut view: watch::Receiver<View>,
 ) -> Option<Close> {
     let client = link.connection().remote_id();
-    let (volume, held) = match timeout(HELLO_TIMEOUT, admit(link, filer, &view)).await {
+    let (volume, held) = match timeout(HELLO_TIMEOUT, admit(link, filer, volumes, &view)).await {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(reason)) => return reason,
         Err(_) => return Some(Close::Breach),
     };
-    let Some(backing) = volumes.get(&volume) else {
+    let Some(Served { backing, role }) = volumes.get(&volume) else {
         tracing::error!(%volume, "admitted a client to a volume this filer has no directory for");
         return Some(Close::Internal);
     };
@@ -269,7 +285,7 @@ async fn serve(
                 if changed.is_err() {
                     return Some(Close::ShuttingDown);
                 }
-                let reason = revoked(&view.borrow_and_update(), filer, &volume, client, held);
+                let reason = revoked(role, &view.borrow_and_update(), filer, &volume, client, held);
                 if let Some(reason) = reason {
                     tracing::info!(%volume, reason = ?reason, "client no longer permitted");
                     return Some(reason);
@@ -285,6 +301,7 @@ async fn serve(
 async fn admit(
     link: &Link,
     filer: EndpointId,
+    volumes: &Volumes,
     view: &watch::Receiver<View>,
 ) -> Result<(VolumeName, Mode), Option<Close>> {
     let (mut send, mut recv) = link.accept().await.map_err(|_| None)?;
@@ -293,7 +310,11 @@ async fn admit(
         Some(Close::Breach)
     })?;
     let client = link.connection().remote_id();
-    let mode = judge(&view.borrow(), filer, &hello.volume, client).map_err(|reason| {
+    let judged = match volumes.get(&hello.volume) {
+        Some(served) => judge(&served.role, &view.borrow(), filer, &hello.volume, client),
+        None => Err(Close::NotPermitted),
+    };
+    let mode = judged.map_err(|reason| {
         tracing::debug!(volume = %hello.volume, reason = ?reason, "refusing client");
         Some(reason)
     })?;
@@ -448,8 +469,14 @@ mod tests {
     #[test]
     fn a_listed_client_is_admitted_at_its_mode() {
         let view = view(id(1), &[(id(2), "rw"), (id(3), "ro")]);
-        assert_eq!(judge(&view, id(1), &volume(), id(2)), Ok(Mode::ReadWrite));
-        assert_eq!(judge(&view, id(1), &volume(), id(3)), Ok(Mode::ReadOnly));
+        assert_eq!(
+            judge(&Role::Primary, &view, id(1), &volume(), id(2)),
+            Ok(Mode::ReadWrite)
+        );
+        assert_eq!(
+            judge(&Role::Primary, &view, id(1), &volume(), id(3)),
+            Ok(Mode::ReadOnly)
+        );
     }
 
     #[test]
@@ -457,29 +484,79 @@ mod tests {
         let view = view(id(1), &[(id(2), "rw")]);
         let other = VolumeName::try_new("other").unwrap();
         assert_eq!(
-            judge(&view, id(1), &volume(), id(9)),
+            judge(&Role::Primary, &view, id(1), &volume(), id(9)),
             Err(Close::NotPermitted)
         );
-        assert_eq!(judge(&view, id(1), &other, id(2)), Err(Close::NotPermitted));
+        assert_eq!(
+            judge(&Role::Primary, &view, id(1), &other, id(2)),
+            Err(Close::NotPermitted)
+        );
     }
 
     #[test]
     fn another_filers_volume_is_unavailable_to_its_clients_only() {
         let view = view(id(7), &[(id(2), "rw")]);
         assert_eq!(
-            judge(&view, id(1), &volume(), id(2)),
+            judge(&Role::Primary, &view, id(1), &volume(), id(2)),
             Err(Close::Unavailable)
         );
         assert_eq!(
-            judge(&view, id(1), &volume(), id(9)),
+            judge(&Role::Primary, &view, id(1), &volume(), id(9)),
             Err(Close::NotPermitted)
+        );
+    }
+
+    /// A view of `scratch` that `filer` claims, with `replica` listed as a
+    /// replica, and that permits `clients`.
+    fn replicated(filer: EndpointId, replica: EndpointId, clients: &[(EndpointId, &str)]) -> View {
+        let View::Read(volumes) = view(filer, clients) else {
+            unreachable!("the view is read")
+        };
+        let mut entry = volumes[&volume()].clone();
+        entry.replicas = Some(BTreeMap::from([(
+            "attic".to_owned(),
+            crate::ledger::Claim::Endpoint(EndpointAddr::new(replica)),
+        )]));
+        View::Read(Arc::new(BTreeMap::from([(volume(), entry)])))
+    }
+
+    fn attic() -> Role {
+        Role::Replica("attic".parse().unwrap())
+    }
+
+    #[test]
+    fn a_replica_lets_only_the_volumes_filer_write() {
+        let view = replicated(id(1), id(5), &[(id(2), "rw"), (id(3), "ro")]);
+        let judged = |client| judge(&attic(), &view, id(5), &volume(), client);
+        assert_eq!(judged(id(1)), Ok(Mode::ReadWrite));
+        assert_eq!(judged(id(2)), Ok(Mode::ReadOnly));
+        assert_eq!(judged(id(3)), Ok(Mode::ReadOnly));
+        assert_eq!(judged(id(9)), Err(Close::NotPermitted));
+    }
+
+    #[test]
+    fn a_replica_the_ledger_does_not_list_is_unavailable() {
+        let view = replicated(id(1), id(6), &[(id(2), "rw")]);
+        let judged = |client| judge(&attic(), &view, id(5), &volume(), client);
+        assert_eq!(judged(id(1)), Err(Close::Unavailable));
+        assert_eq!(judged(id(2)), Err(Close::Unavailable));
+        assert_eq!(judged(id(9)), Err(Close::NotPermitted));
+    }
+
+    /// After a takeover, the old filer of the volume cannot write the copy.
+    #[test]
+    fn a_replica_hangs_up_on_a_filer_that_lost_the_volume() {
+        let moved = replicated(id(7), id(5), &[(id(2), "rw")]);
+        assert_eq!(
+            revoked(&attic(), &moved, id(5), &volume(), id(1), Mode::ReadWrite),
+            Some(Close::Revoked)
         );
     }
 
     #[test]
     fn an_unreadable_ledger_admits_nobody() {
         assert_eq!(
-            judge(&View::Unreadable, id(1), &volume(), id(2)),
+            judge(&Role::Primary, &View::Unreadable, id(1), &volume(), id(2)),
             Err(Close::Unavailable)
         );
     }
@@ -487,7 +564,7 @@ mod tests {
     #[test]
     fn a_connection_stays_while_its_grant_does() {
         let held = Mode::ReadOnly;
-        let stays = |view: &View| revoked(view, id(1), &volume(), id(2), held);
+        let stays = |view: &View| revoked(&Role::Primary, view, id(1), &volume(), id(2), held);
         assert_eq!(stays(&view(id(1), &[(id(2), "ro")])), None);
         assert_eq!(stays(&view(id(1), &[(id(2), "ro"), (id(3), "rw")])), None);
         assert_eq!(stays(&view(id(1), &[(id(2), "rw")])), None);
@@ -501,15 +578,15 @@ mod tests {
         let moved = view(id(7), &[(id(2), "rw")]);
         let held = Mode::ReadWrite;
         assert_eq!(
-            revoked(&gone, id(1), &volume(), id(2), held),
+            revoked(&Role::Primary, &gone, id(1), &volume(), id(2), held),
             Some(Close::Revoked)
         );
         assert_eq!(
-            revoked(&narrowed, id(1), &volume(), id(2), held),
+            revoked(&Role::Primary, &narrowed, id(1), &volume(), id(2), held),
             Some(Close::Revoked)
         );
         assert_eq!(
-            revoked(&moved, id(1), &volume(), id(2), held),
+            revoked(&Role::Primary, &moved, id(1), &volume(), id(2), held),
             Some(Close::Unavailable)
         );
     }

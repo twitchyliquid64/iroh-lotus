@@ -19,7 +19,8 @@
 mod model;
 pub use model::{
     ALLOWED_CLIENTS, AllowList, Claim, ENDPOINT, ENDPOINT_ID, Entry, Grant, MODE, NAMESPACE,
-    client, entry_path, mode_value, namespace, parse_client, parse_mode, schema,
+    REPLICAS, client, entry_path, entry_schema_path, mode_value, namespace, parse_client,
+    parse_mode, schema,
 };
 
 mod ledger;

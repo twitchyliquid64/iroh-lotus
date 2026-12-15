@@ -48,6 +48,7 @@ use cap_std::{
         OpenOptionsExt, Permissions, PermissionsExt,
     },
 };
+use filer_client::push::{Described, Plan, Segments, Source};
 use filer_proto::{
     VolumeName,
     fs::{
@@ -69,6 +70,11 @@ const MAX_DEPTH: usize = 4096;
 /// The file name is `.<random>` followed by this suffix, next to the
 /// destination.
 pub const PARTIAL_SUFFIX: &str = ".lotusfs-part";
+
+/// The suffix of the file that `lotusfsweb` writes an upload to until the
+/// upload is complete. `lotusfsweb` writes it through the protocol, so here
+/// it is a file like all others, except to [`Backing::plan`].
+const WEB_PARTIAL_SUFFIX: &str = ".lotusfsweb-part";
 
 /// The value that a filer mixes into the generation of each id of a volume.
 /// See the [module](self).
@@ -680,6 +686,118 @@ impl Backing {
         self.digests()
             .insert(attr.node, (Stamp::from(&attr), digest));
         Ok(attr)
+    }
+}
+
+impl Backing {
+    /// A plan that makes another volume the same as this directory: each
+    /// directory, file and symlink that the filer serves, with its mode.
+    ///
+    /// The local paths of the plan are relative to the root. Read them
+    /// through this backing, which is a [`Source`]. The plan does not
+    /// contain a file that a put or an upload has not completed.
+    ///
+    /// The directory can change during the walk. A node that goes away is
+    /// left out. Other failures fail the plan: a plan that lacks a part of
+    /// the directory would remove that part from the other volume.
+    pub fn plan(&self) -> io::Result<Plan> {
+        let mut plan = Plan::default();
+        let mut pending = vec![(PathBuf::from("."), Segments::new())];
+        while let Some((dir, at)) = pending.pop() {
+            let entries = match self.root.read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let name = entry?.file_name();
+                let Some(name) = name.into_string().ok().and_then(|n| Name::try_new(n).ok()) else {
+                    continue;
+                };
+                let unfinished = [PARTIAL_SUFFIX, WEB_PARTIAL_SUFFIX].iter().any(|suffix| {
+                    name.as_str().starts_with('.') && name.as_str().ends_with(suffix)
+                });
+                if unfinished {
+                    continue;
+                }
+                let path = dir.join(name.as_str());
+                let meta = match self.stat(&path) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                // A node that the filer does not serve.
+                let Ok(attr) = self.attr(&meta) else {
+                    continue;
+                };
+                let to = [at.as_slice(), std::slice::from_ref(&name)].concat();
+                match attr.kind {
+                    Kind::Dir => {
+                        plan.add_dir_with_mode(to.clone(), attr.mode);
+                        pending.push((path, to));
+                    }
+                    Kind::File => plan.add_file(path, to, attr.mode),
+                    Kind::Symlink => match self.root.read_link_contents(&path) {
+                        Ok(target) => {
+                            if let Ok(target) = target.into_os_string().into_string() {
+                                plan.add_symlink(to, target);
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    },
+                }
+            }
+        }
+        Ok(plan)
+    }
+}
+
+/// Reads the files of a [plan](Backing::plan) below the root, and never
+/// through a symlink that replaced a file after the plan was made.
+impl Source for Backing {
+    fn open(&self, local: &Path) -> io::Result<std::fs::File> {
+        self.root
+            .open_with(
+                local,
+                OpenOptions::new().read(true).follow(FollowSymlinks::No),
+            )
+            .map(cap_std::fs::File::into_std)
+    }
+
+    /// Uses the digest that the filer remembers for the file, if the file
+    /// did not change.
+    fn describe(&self, local: &Path) -> io::Result<Described> {
+        let regular = |meta: &Metadata| match self.attr(meta) {
+            Ok(attr) if attr.kind == Kind::File => Ok(attr),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a file of the volume",
+            )),
+        };
+        let attr = regular(&self.stat(local)?)?;
+        let stamp = Stamp::from(&attr);
+        let described = |digest| Described {
+            size: attr.size,
+            mtime: attr.mtime,
+            digest,
+        };
+        if let Some((known, digest)) = self.digests().get(&attr.node)
+            && *known == stamp
+        {
+            return Ok(described(*digest));
+        }
+        let mut file = Source::open(self, local)?;
+        let digest = blake3::Hasher::new()
+            .update_reader(&mut file)?
+            .finalize()
+            .into();
+        // Keep the digest only if nothing wrote to the file during the read.
+        let after = regular(&self.stat(local)?)?;
+        if after.node == attr.node && Stamp::from(&after) == stamp {
+            self.digests().insert(attr.node, (stamp, digest));
+        }
+        Ok(described(digest))
     }
 }
 

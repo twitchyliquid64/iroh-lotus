@@ -10,7 +10,10 @@
 //! through the control socket of the local daemon. A client reads the ledger
 //! only to find the filer, and only if a lotusd runs next to the client.
 //!
-//! There are three tasks. They share one copy of the ledger data:
+//! A filer serves a volume, or holds a copy of a volume that a different
+//! filer serves ([`Role`]). It serves a copy read-only.
+//!
+//! There are four tasks. They share one copy of the ledger data:
 //!
 //!  - The view follows the `filers` namespace ([`View`]).
 //!  - The publisher claims the volumes of the filer and keeps their listed
@@ -18,9 +21,12 @@
 //!  - The gate accepts clients and limits each client to the permission
 //!    that the ledger gives its endpoint id. It does the operations of the
 //!    clients on the directory of the volume.
+//!  - The mirror copies each volume that the filer serves to the replicas
+//!    of the volume.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use filer_ledger::ClientName;
 use filer_proto::VolumeName;
 use iroh::Endpoint;
 use lotus_sdk::Client;
@@ -33,6 +39,9 @@ pub use backing::{Backing, PARTIAL_SUFFIX, Salt};
 pub mod cli;
 pub use filer_ledger as ledger;
 
+mod mirror;
+pub use mirror::DEFAULT_MIRROR_INTERVAL;
+
 mod publish;
 pub use publish::{DEFAULT_SETTLE, Standing};
 
@@ -42,12 +51,32 @@ pub use serve::DEFAULT_CONNECTION_LIMIT;
 mod view;
 pub use view::View;
 
+/// What a filer does with a volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    /// The filer serves the volume. The ledger names it in the `endpoint`
+    /// of the volume.
+    Primary,
+    /// The filer holds a copy of the volume, which the filer that serves the
+    /// volume writes. The ledger lists it under this name in the `replicas`
+    /// of the volume.
+    Replica(ClientName),
+}
+
+/// A volume of a filer: its directory, and what the filer does with it.
+#[derive(Debug, Clone)]
+pub(crate) struct Served {
+    pub(crate) backing: Arc<Backing>,
+    pub(crate) role: Role,
+}
+
 /// A filer that is not started yet.
 #[derive(Debug)]
 pub struct Filer {
     client: Client,
     endpoint: Endpoint,
-    volumes: BTreeMap<VolumeName, Arc<Backing>>,
+    volumes: BTreeMap<VolumeName, Served>,
+    mirror_interval: Duration,
     settle: Duration,
     takeover: bool,
     connection_limit: usize,
@@ -62,6 +91,7 @@ impl Filer {
             client,
             endpoint,
             volumes: BTreeMap::new(),
+            mirror_interval: DEFAULT_MIRROR_INTERVAL,
             settle: DEFAULT_SETTLE,
             takeover: false,
             connection_limit: DEFAULT_CONNECTION_LIMIT,
@@ -70,9 +100,29 @@ impl Filer {
 
     /// Serves the directory of `backing` as the volume `name`. The ids of
     /// the volume get the [`Salt`] of this filer.
-    pub fn with_volume(mut self, name: VolumeName, backing: Backing) -> Self {
+    pub fn with_volume(self, name: VolumeName, backing: Backing) -> Self {
+        self.with_role(name, backing, Role::Primary)
+    }
+
+    /// Holds a copy of the volume `name` in the directory of `backing`, and
+    /// lists this filer in the ledger as the replica `replica` of the
+    /// volume. The filer that serves the volume writes the copy: it removes
+    /// from the directory all that the volume does not have.
+    pub fn with_replica(self, name: VolumeName, backing: Backing, replica: ClientName) -> Self {
+        self.with_role(name, backing, Role::Replica(replica))
+    }
+
+    fn with_role(mut self, name: VolumeName, backing: Backing, role: Role) -> Self {
         let salt = Salt::derive(self.endpoint.id().as_bytes(), &name);
-        self.volumes.insert(name, Arc::new(backing.with_salt(salt)));
+        let backing = Arc::new(backing.with_salt(salt));
+        self.volumes.insert(name, Served { backing, role });
+        self
+    }
+
+    /// The time from the end of one copy of the volumes to their replicas
+    /// to the start of the next.
+    pub fn with_mirror_interval(mut self, interval: Duration) -> Self {
+        self.mirror_interval = interval;
         self
     }
 
@@ -100,6 +150,17 @@ impl Filer {
     /// Starts the tasks of the filer. Returns the handle that stops the filer.
     pub fn spawn(self) -> FilerHandle {
         let volumes: Arc<[VolumeName]> = self.volumes.keys().cloned().collect();
+        let roles = self
+            .volumes
+            .iter()
+            .map(|(volume, served)| (volume.clone(), served.role.clone()))
+            .collect();
+        let primaries: BTreeMap<VolumeName, Arc<Backing>> = self
+            .volumes
+            .iter()
+            .filter(|(_, served)| served.role == Role::Primary)
+            .map(|(volume, served)| (volume.clone(), Arc::clone(&served.backing)))
+            .collect();
         let cancel = CancellationToken::new();
         let (view_tx, view) = watch::channel(View::Unreadable);
         let (standings_tx, standings) = watch::channel(BTreeMap::new());
@@ -115,6 +176,7 @@ impl Filer {
             publish::Publisher {
                 client: self.client,
                 volumes,
+                roles: Arc::new(roles),
                 addr: self.endpoint.watch_addr(),
                 view: view.clone(),
                 settle: self.settle,
@@ -123,6 +185,17 @@ impl Filer {
             }
             .run(cancel.clone()),
         );
+        if !primaries.is_empty() {
+            tasks.spawn(
+                mirror::Mirror {
+                    endpoint: self.endpoint.clone(),
+                    volumes: primaries,
+                    view: view.clone(),
+                    interval: self.mirror_interval,
+                }
+                .run(cancel.clone()),
+            );
+        }
         tasks.spawn(
             serve::Gate {
                 endpoint: self.endpoint,

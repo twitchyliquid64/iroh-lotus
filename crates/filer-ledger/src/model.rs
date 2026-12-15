@@ -6,9 +6,12 @@
 //! filers.<volume>:
 //!   endpoint:        { endpoint_id, addrs: [{ type, addr }] }   # the filer serving it
 //!   allowed_clients: { <name>: { endpoint_id, mode: ro | rw } } # an operator's, or an enrolled client's
+//!   replicas:        { <name>: { endpoint: { endpoint_id, addrs } } } # the filers holding a copy
 //! ```
 //!
 //! `endpoint` is an iroh address, in the same format as in `_lotus_nodes`.
+//! The filer that serves the volume copies it to each replica. A replica
+//! serves its copy read-only, and writes its own entry under `replicas`.
 //! All of this module is pure: it takes values and returns their meaning.
 
 use std::collections::BTreeMap;
@@ -25,6 +28,9 @@ pub const ENDPOINT: &str = "endpoint";
 
 /// The field of an entry that names the clients that can connect.
 pub const ALLOWED_CLIENTS: &str = "allowed_clients";
+
+/// The field of an entry that names the filers that hold a copy.
+pub const REPLICAS: &str = "replicas";
 
 /// The field of an allowed client that names its endpoint.
 pub const ENDPOINT_ID: &str = "endpoint_id";
@@ -53,6 +59,11 @@ pub fn entry_path<'a>(
             .collect(),
     )
     .expect("the volume's name is a segment")
+}
+
+/// The path of the schema of the `filers` namespace inside `_lotus_schema`.
+pub fn entry_schema_path() -> SubkeyPath {
+    SubkeyPath::try_new(vec![Subkey::Key(NAMESPACE.to_owned())]).expect("one segment is not empty")
 }
 
 /// The filer to which the ledger assigns a volume.
@@ -172,6 +183,9 @@ pub fn parse_client(client: &Value) -> Option<(EndpointId, Mode)> {
 pub struct Entry {
     pub claim: Claim,
     pub allowed: AllowList,
+    /// The filer that each replica name is assigned to. `None` if the entry
+    /// has no `replicas` map, which a nested write cannot add to.
+    pub replicas: Option<BTreeMap<String, Claim>>,
 }
 
 impl Entry {
@@ -186,20 +200,54 @@ impl Entry {
         }
     }
 
+    /// The replicas that the ledger lists with an address, by name.
+    pub fn replicas(&self) -> impl Iterator<Item = (&str, &EndpointAddr)> {
+        self.replicas
+            .iter()
+            .flatten()
+            .filter_map(|(name, claim)| match claim {
+                Claim::Endpoint(addr) => Some((name.as_str(), addr)),
+                Claim::Unclaimed | Claim::Unreadable(_) => None,
+            })
+    }
+
+    /// Returns true if the ledger lists the filer with endpoint id `id` as
+    /// a replica of the volume.
+    pub fn is_replica(&self, id: EndpointId) -> bool {
+        self.replicas().any(|(_, addr)| addr.id == id)
+    }
+
     fn parse(volume: &str, entry: &Value) -> Self {
         let Value::Map(fields) = entry else {
             return Self {
                 claim: Claim::Unreadable("the entry is not a map".to_owned()),
                 allowed: AllowList::default(),
+                replicas: None,
             };
         };
+        let claim = |holder: &BTreeMap<String, Value>| match holder.get(ENDPOINT) {
+            None => Claim::Unclaimed,
+            Some(endpoint) => EndpointAddr::try_from(endpoint)
+                .map_or_else(|err| Claim::Unreadable(err.to_string()), Claim::Endpoint),
+        };
         Self {
-            claim: match fields.get(ENDPOINT) {
-                None => Claim::Unclaimed,
-                Some(endpoint) => EndpointAddr::try_from(endpoint)
-                    .map_or_else(|err| Claim::Unreadable(err.to_string()), Claim::Endpoint),
-            },
+            claim: claim(fields),
             allowed: AllowList::parse(volume, fields.get(ALLOWED_CLIENTS)),
+            replicas: match fields.get(REPLICAS) {
+                Some(Value::Map(replicas)) => Some(
+                    replicas
+                        .iter()
+                        .map(|(name, replica)| {
+                            let held = match replica {
+                                Value::Map(replica) => claim(replica),
+                                _ => Claim::Unreadable("the replica is not a map".to_owned()),
+                            };
+                            (name.clone(), held)
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            },
         }
     }
 }
@@ -246,20 +294,29 @@ pub fn schema() -> Value {
         ],
         &["type", "addr"],
     );
-    let endpoint = strukt(
-        "The filer serving the volume. Written by filerd when it claims the volume; \
-         clear it to let another filer claim.",
-        [
-            (ENDPOINT_ID, string("The filer's iroh endpoint id.")),
-            (
-                ADDRS,
-                with(
-                    described("array", "Where the filer is reachable, kept by filerd."),
-                    [("items", transport)],
+    let endpoint = |description| {
+        strukt(
+            description,
+            [
+                (ENDPOINT_ID, string("The filer's iroh endpoint id.")),
+                (
+                    ADDRS,
+                    with(
+                        described("array", "Where the filer is reachable, kept by filerd."),
+                        [("items", transport.clone())],
+                    ),
                 ),
-            ),
-        ],
-        &[ENDPOINT_ID, ADDRS],
+            ],
+            &[ENDPOINT_ID, ADDRS],
+        )
+    };
+    let replica = strukt(
+        "A filer that holds a copy of the volume and serves it read-only.",
+        [(
+            ENDPOINT,
+            endpoint("The replica. Written by filerd when it runs as this replica."),
+        )],
+        &[ENDPOINT],
     );
     let client = strukt(
         "A client permitted to connect.",
@@ -278,7 +335,23 @@ pub fn schema() -> Value {
     let volume = strukt(
         "A volume a filer serves.",
         [
-            (ENDPOINT, endpoint),
+            (
+                ENDPOINT,
+                endpoint(
+                    "The filer serving the volume. Written by filerd when it claims the volume; \
+                     clear it to let another filer claim.",
+                ),
+            ),
+            (
+                REPLICAS,
+                with(
+                    described(
+                        "map",
+                        "The filers the volume is copied to, by the name each runs under.",
+                    ),
+                    [("values", replica)],
+                ),
+            ),
             (
                 ALLOWED_CLIENTS,
                 with(
@@ -347,6 +420,37 @@ mod tests {
             .unwrap()
             .check(&namespace_of(entry))
             .unwrap();
+    }
+
+    #[test]
+    fn an_entry_reads_its_replicas() {
+        let replica = |seed| {
+            Value::from_iter([(
+                ENDPOINT,
+                Value::try_from(&EndpointAddr::new(id(seed))).unwrap(),
+            )])
+        };
+        let entry = Value::from_iter([(
+            REPLICAS,
+            Value::from_iter([("attic", replica(5)), ("broken", Value::from("over there"))]),
+        )]);
+        Schema::parse(&schema())
+            .unwrap()
+            .check(&namespace_of(Value::from_iter([(
+                REPLICAS,
+                Value::from_iter([("attic", replica(5))]),
+            )])))
+            .unwrap();
+
+        let entry = Entry::find(Some(&namespace_of(entry)), &volume("scratch")).unwrap();
+        assert!(entry.is_replica(id(5)));
+        assert!(!entry.is_replica(id(6)));
+        let listed: Vec<&str> = entry.replicas().map(|(name, _)| name).collect();
+        assert_eq!(listed, ["attic"]);
+        assert!(matches!(
+            entry.replicas.unwrap()["broken"],
+            Claim::Unreadable(_)
+        ));
     }
 
     #[test]

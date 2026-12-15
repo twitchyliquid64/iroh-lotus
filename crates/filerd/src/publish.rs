@@ -17,6 +17,11 @@
 //!  - Start this filer with a takeover. The takeover applies only to the
 //!    first reconcile. Thus two filers that both have a takeover cannot
 //!    move the volume between them again and again.
+//!
+//! For a volume that this filer is a replica of, the publisher keeps the
+//! entry of the filer in the `replicas` of the volume, under the name of
+//! the replica, by the same rules. It does not list a volume that no filer
+//! listed: a replica is a copy of a volume that exists.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,7 +45,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ledger::{self, Claim, ENDPOINT, Entry},
+    Role,
+    ledger::{self, Claim, ENDPOINT, Entry, REPLICAS},
     view::View,
 };
 
@@ -54,6 +60,12 @@ pub const DEFAULT_SETTLE: Duration = Duration::from_secs(60);
 pub enum Standing {
     /// The ledger names this filer, at the address that its endpoint reports.
     Published,
+    /// The ledger lists this filer as a replica of the volume, at the
+    /// address that its endpoint reports.
+    Replica,
+    /// The ledger does not list the volume, so there is nothing to be a
+    /// replica of.
+    Unlisted,
     /// The ledger names a different filer.
     Other(EndpointId),
     /// The ledger contains a value that is not a valid filer.
@@ -66,6 +78,8 @@ impl fmt::Display for Standing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Standing::Published => f.write_str("published"),
+            Standing::Replica => f.write_str("published as a replica"),
+            Standing::Unlisted => f.write_str("no filer has listed the volume"),
             Standing::Other(id) => write!(f, "claimed by another filer, {}", id.to_z32()),
             Standing::Unreadable(why) => {
                 write!(f, "claimed by an endpoint that does not read: {why}")
@@ -121,6 +135,51 @@ fn step(
     }
 }
 
+/// The step that makes the listing of this filer as the replica `name` of
+/// `volume` agree with `addr`. It writes the smallest possible value, as
+/// [`step`] does.
+fn replica_step(
+    volume: &VolumeName,
+    name: &str,
+    entry: Option<&Entry>,
+    addr: &EndpointAddr,
+    listed: &BTreeMap<String, Value>,
+    takeover: bool,
+) -> Step {
+    let Some(entry) = entry else {
+        return Step::Leave(Standing::Unlisted);
+    };
+    let replica = || Value::from_iter([(ENDPOINT, Value::Map(listed.clone()))]);
+    let list = || Step::Write {
+        path: ledger::entry_path(volume, [REPLICAS, name]),
+        value: replica(),
+    };
+    let Some(replicas) = &entry.replicas else {
+        return Step::Write {
+            path: ledger::entry_path(volume, [REPLICAS]),
+            value: Value::from_iter([(name, replica())]),
+        };
+    };
+    match replicas.get(name) {
+        None => list(),
+        Some(Claim::Unclaimed) => Step::Write {
+            path: ledger::entry_path(volume, [REPLICAS, name, ENDPOINT]),
+            value: Value::Map(listed.clone()),
+        },
+        Some(Claim::Endpoint(held)) if held == addr => Step::Leave(Standing::Replica),
+        Some(Claim::Endpoint(held)) if held.id == addr.id => Step::Write {
+            path: ledger::entry_path(volume, [REPLICAS, name, ENDPOINT, ADDRS]),
+            value: listed
+                .get(ADDRS)
+                .cloned()
+                .expect("an endpoint address is written with its transports"),
+        },
+        Some(Claim::Endpoint(_) | Claim::Unreadable(_)) if takeover => list(),
+        Some(Claim::Endpoint(held)) => Step::Leave(Standing::Other(held.id)),
+        Some(Claim::Unreadable(why)) => Step::Leave(Standing::Unreadable(why.clone())),
+    }
+}
+
 /// Shows if the publisher must still check the `filers` schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaCheck {
@@ -132,6 +191,7 @@ enum SchemaCheck {
 pub(crate) struct Publisher<W> {
     pub(crate) client: Client,
     pub(crate) volumes: Arc<[VolumeName]>,
+    pub(crate) roles: Arc<BTreeMap<VolumeName, Role>>,
     pub(crate) addr: W,
     pub(crate) view: watch::Receiver<View>,
     pub(crate) settle: Duration,
@@ -210,10 +270,20 @@ where
             }
         };
 
+        let roles = Arc::clone(&self.roles);
         let Some(namespace) = namespace else {
             // No volume is listed yet. There is no map for the entry, so
-            // write all of the namespace.
-            let entries = self.volumes.iter().map(|volume| {
+            // write all of the namespace. The write wakes the publisher
+            // again, and then it lists the replicas.
+            let (served, copies): (Vec<_>, Vec<_>) =
+                roles.iter().partition(|(_, role)| **role == Role::Primary);
+            copies
+                .into_iter()
+                .for_each(|(volume, _)| state.stands(volume, Standing::Unlisted));
+            if served.is_empty() {
+                return;
+            }
+            let entries = served.iter().map(|(volume, _)| {
                 (
                     volume.as_str(),
                     Value::from_iter([(ENDPOINT, Value::Map(listed.clone()))]),
@@ -223,31 +293,46 @@ where
                 .client
                 .set(ledger::namespace(), None, Value::from_iter(entries))
                 .await;
-            let volumes = Arc::clone(&self.volumes);
-            volumes
-                .iter()
-                .for_each(|volume| state.landed(volume, outcome.as_ref().map(|_| ())));
+            served.into_iter().for_each(|(volume, _)| {
+                state.landed(volume, Standing::Published, outcome.as_ref().map(|_| ()))
+            });
             return;
         };
 
-        let volumes = Arc::clone(&self.volumes);
-        for volume in volumes.iter() {
+        for (volume, role) in roles.iter() {
             let entry = Entry::find(Some(&namespace), volume);
             let takeover = state.takeover.contains(volume);
-            match step(volume, entry.as_ref(), &addr, &listed, takeover) {
+            let (step, reached) = match role {
+                Role::Primary => (
+                    step(volume, entry.as_ref(), &addr, &listed, takeover),
+                    Standing::Published,
+                ),
+                Role::Replica(name) => (
+                    replica_step(
+                        volume,
+                        name.as_str(),
+                        entry.as_ref(),
+                        &addr,
+                        &listed,
+                        takeover,
+                    ),
+                    Standing::Replica,
+                ),
+            };
+            match step {
                 Step::Leave(standing) => state.stands(volume, standing),
                 Step::Write { path, value } => {
                     let outcome = self.client.set(ledger::namespace(), path, value).await;
-                    state.landed(volume, outcome.as_ref().map(|_| ()));
+                    state.landed(volume, reached, outcome.as_ref().map(|_| ()));
                 }
             }
         }
     }
 
-    /// Installs the `filers` schema if the ledger has no schema for the
-    /// namespace. It does not change a different schema that is already
-    /// there. Otherwise two filer versions would replace the schema again
-    /// and again.
+    /// Makes the schema of the `filers` namespace in the ledger the schema
+    /// of this filer. It replaces a different schema that is there, such as
+    /// the schema of an older filer. It does this one time, at start. Thus
+    /// two filer versions do not replace the schema again and again.
     async fn ensure_schema(&self) -> SchemaCheck {
         let key = NamespaceKey::try_new(SCHEMA_KEY).expect("the reserved key is static");
         let wanted = ledger::schema();
@@ -266,19 +351,19 @@ where
             }
             Some(Value::Map(schemas)) => match schemas.get(ledger::NAMESPACE) {
                 None => {
-                    let path = SubkeyPath::try_new(vec![lotus_sdk::Subkey::Key(
-                        ledger::NAMESPACE.to_owned(),
-                    )])
-                    .expect("one segment is not empty");
-                    self.client.set(key, path, wanted).await
+                    self.client
+                        .set(key, ledger::entry_schema_path(), wanted)
+                        .await
                 }
                 Some(held) if *held == wanted => return SchemaCheck::Done,
                 Some(_) => {
-                    tracing::warn!(
+                    tracing::info!(
                         namespace = ledger::NAMESPACE,
-                        "the ledger holds a different schema for the volumes namespace; leaving it"
+                        "the ledger holds a different schema for the volumes namespace; replacing it"
                     );
-                    return SchemaCheck::Done;
+                    self.client
+                        .set(key, ledger::entry_schema_path(), wanted)
+                        .await
                 }
             },
             Some(_) => {
@@ -320,11 +405,16 @@ struct State {
 
 impl State {
     /// Records the outcome of a write for `volume`.
-    fn landed(&mut self, volume: &VolumeName, outcome: Result<(), &lotus_sdk::Error>) {
+    fn landed(
+        &mut self,
+        volume: &VolumeName,
+        reached: Standing,
+        outcome: Result<(), &lotus_sdk::Error>,
+    ) {
         self.stands(
             volume,
             match outcome {
-                Ok(()) => Standing::Published,
+                Ok(()) => reached,
                 Err(error) => Standing::Failed(error.to_string()),
             },
         );
@@ -332,7 +422,7 @@ impl State {
 
     /// Records the status of `volume`, and logs it if it changed.
     fn stands(&mut self, volume: &VolumeName, standing: Standing) {
-        if standing == Standing::Published {
+        if matches!(standing, Standing::Published | Standing::Replica) {
             self.takeover.remove(volume);
         }
         if self.standings.borrow().get(volume) == Some(&standing) {
@@ -340,6 +430,9 @@ impl State {
         }
         match &standing {
             Standing::Published => tracing::info!(%volume, "volume listed under this filer"),
+            Standing::Replica => {
+                tracing::info!(%volume, "volume listed with this filer as a replica")
+            }
             other => tracing::warn!(%volume, standing = %other, "not serving volume"),
         }
         self.standings.send_modify(|standings| {
@@ -409,6 +502,7 @@ mod tests {
         Entry {
             claim,
             allowed: AllowList::default(),
+            replicas: None,
         }
     }
 
@@ -476,6 +570,86 @@ mod tests {
             ),
             Step::Leave(Standing::Unreadable(_))
         ));
+    }
+
+    fn replica_step_for(entry: Option<&Entry>, ours: &EndpointAddr) -> Step {
+        replica_step(&volume(), "attic", entry, ours, &listed(ours), false)
+    }
+
+    fn with_replicas(replicas: impl IntoIterator<Item = (&'static str, Claim)>) -> Entry {
+        Entry {
+            replicas: Some(
+                replicas
+                    .into_iter()
+                    .map(|(name, claim)| (name.to_owned(), claim))
+                    .collect(),
+            ),
+            ..entry(Claim::Endpoint(addr(9, 1)))
+        }
+    }
+
+    #[test]
+    fn a_replica_does_not_list_a_volume_that_nobody_serves() {
+        assert_eq!(
+            replica_step_for(None, &addr(1, 1)),
+            Step::Leave(Standing::Unlisted)
+        );
+    }
+
+    #[test]
+    fn a_replica_lists_itself_under_its_name_alone() {
+        let ours = addr(1, 1);
+        let replica = Value::from_iter([(ENDPOINT, Value::Map(listed(&ours)))]);
+        assert_eq!(
+            replica_step_for(Some(&entry(Claim::Endpoint(addr(9, 1)))), &ours),
+            Step::Write {
+                path: "scratch.replicas".parse().unwrap(),
+                value: Value::from_iter([("attic", replica.clone())]),
+            }
+        );
+        assert_eq!(
+            replica_step_for(
+                Some(&with_replicas([("cellar", Claim::Endpoint(addr(2, 1)))])),
+                &ours
+            ),
+            Step::Write {
+                path: "scratch.replicas.attic".parse().unwrap(),
+                value: replica,
+            }
+        );
+    }
+
+    #[test]
+    fn a_listed_replica_keeps_its_transports_current() {
+        let ours = addr(1, 2);
+        assert_eq!(
+            replica_step_for(
+                Some(&with_replicas([("attic", Claim::Endpoint(ours.clone()))])),
+                &ours
+            ),
+            Step::Leave(Standing::Replica)
+        );
+        assert_eq!(
+            replica_step_for(
+                Some(&with_replicas([("attic", Claim::Endpoint(addr(1, 1)))])),
+                &ours
+            ),
+            Step::Write {
+                path: "scratch.replicas.attic.endpoint.addrs".parse().unwrap(),
+                value: listed(&ours).remove(ADDRS).unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_replica_name_that_another_filer_holds_is_left_alone() {
+        assert_eq!(
+            replica_step_for(
+                Some(&with_replicas([("attic", Claim::Endpoint(addr(2, 1)))])),
+                &addr(1, 1)
+            ),
+            Step::Leave(Standing::Other(id(2)))
+        );
     }
 
     #[test]

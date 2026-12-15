@@ -990,3 +990,124 @@ async fn a_session_carries_on_across_a_filer_restart() {
 
     handle.shutdown().await;
 }
+
+/// Waits until `reached` is true, for a maximum of [`GRACE`].
+async fn eventually(what: &str, reached: impl Fn() -> bool) {
+    timeout(GRACE, async {
+        while !reached() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A filer that holds a copy of `scratch` in `dir`, as the replica `attic`.
+fn replica(daemon: &Daemon, endpoint: &Endpoint, dir: &TempDir) -> Filer {
+    Filer::new(daemon.client.clone(), endpoint.clone()).with_replica(
+        scratch(),
+        Backing::open(dir.path()).unwrap(),
+        "attic".parse().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_filer_copies_its_volume_to_a_replica() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let primary = endpoint(&network, secret(1)).await;
+    let serving = filer(&daemon, &primary)
+        .with_mirror_interval(Duration::from_millis(100))
+        .spawn();
+    standing(&serving, |s| *s == Standing::Published).await;
+
+    // What the replica holds before the first copy is not in the volume.
+    let copy = TempDir::new().unwrap();
+    std::fs::write(copy.path().join("stray"), b"stray").unwrap();
+    let attic = endpoint(&network, secret(5)).await;
+    let copying = replica(&daemon, &attic, &copy).spawn();
+    standing(&copying, |s| *s == Standing::Replica).await;
+
+    let volume = daemon.volume.path();
+    std::fs::create_dir(volume.join("docs")).unwrap();
+    std::fs::write(volume.join("docs/a"), b"first").unwrap();
+    std::fs::write(volume.join("b"), b"second").unwrap();
+    std::os::unix::fs::symlink("docs/a", volume.join("link")).unwrap();
+    // A put that is not complete is not part of the volume.
+    std::fs::write(volume.join(".x.lotusfs-part"), b"half").unwrap();
+
+    let held = |path: &str| std::fs::read(copy.path().join(path)).ok();
+    eventually("the replica gets the files", || {
+        held("docs/a").as_deref() == Some(b"first") && held("b").as_deref() == Some(b"second")
+    })
+    .await;
+    eventually("the replica gets the symlink", || {
+        std::fs::read_link(copy.path().join("link")).is_ok_and(|to| to.as_os_str() == "docs/a")
+    })
+    .await;
+    assert_eq!(held("stray"), None);
+    assert_eq!(held(".x.lotusfs-part"), None);
+
+    // A change and a removal in the volume reach the replica.
+    std::fs::write(volume.join("b"), b"second, changed").unwrap();
+    std::fs::remove_dir_all(volume.join("docs")).unwrap();
+    eventually("the replica follows the volume", || {
+        held("b").as_deref() == Some(b"second, changed") && !copy.path().join("docs").exists()
+    })
+    .await;
+
+    copying.shutdown().await;
+    serving.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_replica_serves_the_clients_of_the_volume_read_only() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let primary = endpoint(&network, secret(1)).await;
+    let serving = filer(&daemon, &primary).spawn();
+    standing(&serving, |s| *s == Standing::Published).await;
+
+    let copy = TempDir::new().unwrap();
+    let attic = endpoint(&network, secret(5)).await;
+    let copying = replica(&daemon, &attic, &copy).spawn();
+    standing(&copying, |s| *s == Standing::Replica).await;
+
+    let writer = client_endpoint(&network, 2).await;
+    let stranger = client_endpoint(&network, 3).await;
+    daemon
+        .client
+        .set(
+            ledger::namespace(),
+            path(&format!("scratch.{ALLOWED_CLIENTS}")),
+            Value::Map(Default::default()),
+        )
+        .await
+        .unwrap();
+    permit(&daemon, "laptop", writer.id(), "rw").await;
+    sees(&copying, writer.id(), Some(Mode::ReadWrite)).await;
+    sees(&serving, writer.id(), Some(Mode::ReadWrite)).await;
+
+    let (_on_primary, welcome) = connect(&writer, primary.id()).await.unwrap();
+    assert_eq!(welcome.mode, Mode::ReadWrite);
+    let (on_replica, welcome) = connect(&writer, attic.id()).await.unwrap();
+    assert_eq!(welcome.mode, Mode::ReadOnly);
+    let refused = op(
+        &on_replica,
+        Request::Create(Create {
+            parent: NodeId::ROOT,
+            name: Name::try_new("mine").unwrap(),
+            mode: 0o644,
+            exclusive: false,
+        }),
+    )
+    .await;
+    assert_eq!(refused, Reply::Error(Errno::ReadOnly));
+    assert_eq!(
+        connect(&stranger, attic.id()).await.unwrap_err(),
+        Close::NotPermitted
+    );
+
+    copying.shutdown().await;
+    serving.shutdown().await;
+}

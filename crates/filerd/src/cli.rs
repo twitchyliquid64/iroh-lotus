@@ -15,10 +15,10 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use filer_client::{Relay, key};
-use filer_ledger::Ledger;
+use filer_ledger::{ClientName, Ledger};
 use filer_proto::VolumeName;
 
-use crate::{Backing, DEFAULT_SETTLE, Filer};
+use crate::{Backing, DEFAULT_MIRROR_INTERVAL, DEFAULT_SETTLE, Filer};
 use iroh::{Endpoint, endpoint::presets, tls::CaTlsConfig};
 use lotus_sdk::Client;
 
@@ -69,11 +69,36 @@ struct RunArgs {
         short,
         value_name = "NAME=DIRECTORY",
         value_parser = parse_volume,
-        required = true,
+        required_unless_present = "replicas",
         env = "LOTUS_FILER_VOLUMES",
         value_delimiter = ','
     )]
     volumes: Vec<(VolumeName, PathBuf)>,
+
+    /// A volume of another filer to hold a copy of, as NAME=DIRECTORY.
+    /// Repeat for more volumes, or separate them with commas.
+    ///
+    /// The filer that serves the volume makes DIRECTORY the same as the
+    /// volume: it removes from DIRECTORY all that the volume does not have.
+    /// This filer serves the copy read-only to the clients of the volume.
+    #[arg(
+        long = "replica",
+        value_name = "NAME=DIRECTORY",
+        value_parser = parse_volume,
+        env = "LOTUS_FILER_REPLICAS",
+        value_delimiter = ','
+    )]
+    replicas: Vec<(VolumeName, PathBuf)>,
+
+    /// The name under which the ledger lists this filer as a replica
+    /// (default: the hostname of this machine)
+    #[arg(long, env = "LOTUS_FILER_REPLICA_NAME", value_name = "NAME")]
+    replica_name: Option<ClientName>,
+
+    /// The time, in seconds, from the end of one copy of the volumes to
+    /// their replicas to the start of the next
+    #[arg(long, value_name = "SECONDS", value_parser = parse_seconds, default_value_t = DEFAULT_MIRROR_INTERVAL.as_secs_f64())]
+    mirror_interval: f64,
 
     /// The directory for the endpoint key of the filer (default:
     /// iroh-lotus-filer under the state directory of the user, or under the
@@ -143,6 +168,8 @@ pub enum Error {
     NoStateDir,
     #[error("no lotus state directory found; pass --lotus-state-dir to set one")]
     NoLotusStateDir,
+    #[error("this machine's hostname makes no replica name; pass --replica-name")]
+    NoReplicaName,
     #[error("volume {volume} is listed twice")]
     DuplicateVolume { volume: VolumeName },
     #[error("volume {volume}: opening the directory {}", path.display())]
@@ -197,16 +224,26 @@ async fn run(
     args: RunArgs,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
-    let volumes = args.volumes.into_iter().try_fold(
-        Vec::<(VolumeName, Backing)>::new(),
-        |mut volumes, (volume, path)| {
-            if volumes.iter().any(|(listed, _)| *listed == volume) {
+    let replica_name = match args.replicas.is_empty() {
+        true => None,
+        false => Some(
+            args.replica_name
+                .or_else(|| ClientName::of_host(""))
+                .ok_or(Error::NoReplicaName)?,
+        ),
+    };
+    let served = args.volumes.into_iter().map(|volume| (volume, false));
+    let copies = args.replicas.into_iter().map(|volume| (volume, true));
+    let volumes = served.chain(copies).try_fold(
+        Vec::<(VolumeName, Backing, bool)>::new(),
+        |mut volumes, ((volume, path), replica)| {
+            if volumes.iter().any(|(listed, ..)| *listed == volume) {
                 return Err(Error::DuplicateVolume { volume });
             }
             match Backing::open(&path) {
                 Ok(backing) => {
-                    tracing::info!(%volume, path = %path.display(), "serving volume");
-                    volumes.push((volume, backing));
+                    tracing::info!(%volume, path = %path.display(), replica, "serving volume");
+                    volumes.push((volume, backing, replica));
                     Ok(volumes)
                 }
                 Err(source) => Err(Error::OpenVolume {
@@ -251,8 +288,12 @@ async fn run(
         .into_iter()
         .fold(
             Filer::new(client, endpoint.clone()),
-            |filer, (volume, backing)| filer.with_volume(volume, backing),
+            |filer, (volume, backing, replica)| match (&replica_name, replica) {
+                (Some(name), true) => filer.with_replica(volume, backing, name.clone()),
+                _ => filer.with_volume(volume, backing),
+            },
         )
+        .with_mirror_interval(Duration::from_secs_f64(args.mirror_interval))
         .with_takeover(args.takeover)
         .with_settle(Duration::from_secs_f64(args.settle))
         .spawn();
