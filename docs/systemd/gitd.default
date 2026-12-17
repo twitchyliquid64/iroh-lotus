@@ -1,0 +1,38 @@
+# Environment for gitd.service. Install to /etc/default/gitd.
+
+# The directory below which the repositories are. The repository `org/tool`
+# is ROOT/org/tool.git. The unit sets /var/lib/lotus-git/repos. A different
+# directory must be writable by the lotus-git user, and needs a drop-in that
+# adds it to ReadWritePaths= (see docs/systemd.md).
+#LOTUS_GITD_ROOT=/var/lib/lotus-git/repos
+
+# Repositories of a different gitd to hold a copy of, comma-separated. gitd
+# makes each one if it does not exist.
+#LOTUS_GITD_REPLICAS=org/tool,org/docs
+
+# The name under which the ledger lists this gitd as a replica. The default
+# is the hostname.
+#LOTUS_GITD_REPLICA_NAME=attic
+
+# The maximum number of git processes at the same time (default 32). gitd
+# refuses a client above the limit.
+#LOTUS_GITD_GIT_LIMIT=32
+
+# The git program (default: git on the PATH).
+#LOTUS_GITD_GIT=/usr/bin/git
+
+# The directory that contains git-remote-lotus. gitd uses it to push to
+# replicas. The default is the PATH, which contains /usr/local/bin.
+#LOTUS_GITD_HELPER_DIR=/usr/local/bin
+
+# The relays: n0 (the public relays), none (direct connections only), ledger
+# (the relays in relays.servers of the ledger), or the URL of one relay.
+#LOTUS_GITD_RELAY=n0
+
+# The UDP addresses that the endpoint binds, comma-separated, one for each IP
+# family (default 0.0.0.0:0 and [::]:0). Give a fixed port, and open it in
+# the firewall, for direct connections.
+#LOTUS_GITD_BIND=0.0.0.0:0,[::]:0
+
+# The log filter, in the format of tracing_subscriber EnvFilter.
+#RUST_LOG=info

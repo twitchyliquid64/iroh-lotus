@@ -43,6 +43,8 @@ lotusctl get relays servers
 
 To make QUIC address discovery available, add `--quic-bind [::]:7842`. It needs TLS.
 
+To run `relayd` as a system service, see [systemd.md](systemd.md#9-run-a-relay-with-relayd).
+
 ## Use the relays
 
 Give `--relay ledger` to each binary that must use your relays:

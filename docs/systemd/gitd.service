@@ -1,0 +1,72 @@
+# iroh-lotus git server. Install to /etc/systemd/system/gitd.service; see docs/systemd.md.
+[Unit]
+Description=iroh-lotus git server
+Documentation=https://github.com/twitchyliquid64/iroh-lotus
+After=network-online.target lotusd.service
+Wants=network-online.target lotusd.service
+# gitd reads the ledger through the control socket of lotusd. It can start
+# before lotusd: until its first read of the ledger, it admits nobody. When
+# lotusd stops, gitd uses the last ledger data that it read.
+
+[Service]
+Type=exec
+# A user of its own. It owns the repositories and runs git. It is in the
+# lotus group to open the control socket.
+User=lotus-git
+Group=lotus-git
+SupplementaryGroups=lotus
+# /var/lib/lotus-git holds the endpoint key of gitd, the HOME of git, and
+# the state of the helper that pushes to replicas. repos/ is the default
+# root. systemd makes both directories if they are missing.
+StateDirectory=lotus-git lotus-git/repos
+StateDirectoryMode=0700
+Environment=LOTUS_STATE_DIR=/var/lib/lotus
+Environment=LOTUS_GITD_STATE_DIR=/var/lib/lotus-git
+Environment=LOTUS_GITD_ROOT=/var/lib/lotus-git/repos
+Environment=RUST_LOG=info
+EnvironmentFile=-/etc/default/gitd
+ExecStart=/usr/local/bin/gitd run
+# Exit status 2 is a usage error. A restart does not correct it.
+RestartPreventExitStatus=2
+# gitd stops cleanly on SIGTERM and on SIGINT. It disconnects its clients and
+# kills their git processes.
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5s
+
+# Hardening. gitd needs its state directory, the control socket, outbound
+# UDP and HTTPS, netlink, and the git program.
+#
+# ProtectSystem=strict makes all of the filesystem read-only, except the
+# state directory. A root in a different location needs a drop-in that adds
+# it to ReadWritePaths=. See docs/systemd.md.
+#
+# Hooks run under the same settings. MemoryDenyWriteExecute=yes stops a hook
+# that uses a JIT (node, java). If you need such a hook, set it to no in a
+# drop-in.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# The group can read the repositories. Other users cannot.
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

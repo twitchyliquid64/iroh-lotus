@@ -1,8 +1,7 @@
 # Running iroh-lotus under systemd
 
 The unit files for a Debian host (or any systemd host) are in [`systemd/`](systemd/). Each
-release archive also contains them, under `docs/systemd/`. There are no units for `gitd` and
-`relayd` yet. To run them, see [git.md](git.md) and [relay.md](relay.md).
+release archive also contains them, under `docs/systemd/`.
 
 | File | Installs to | Role |
 |------|-------------|------|
@@ -17,6 +16,12 @@ release archive also contains them, under `docs/systemd/`. There are no units fo
 | `filerd.default` | `/etc/default/filerd` | Its environment: the volumes to serve (required), relay, bind addresses, log level. |
 | `lotusfsweb.service` | `/etc/systemd/system/` | The file browser, `lotusfsweb serve`, on loopback, as a temporary user. Optional, and does not need `lotusd` on the host. |
 | `lotusfsweb.default` | `/etc/default/lotusfsweb` | Its environment: the volumes to show, by name or ticket (required), listen address, relay, log level. |
+| `gitd.service` | `/etc/systemd/system/` | The git server, `gitd run`, as the `lotus-git` user. Optional. |
+| `gitd.sysusers.conf` | `/usr/lib/sysusers.d/gitd.conf` | The `lotus-git` system user, and its membership of the `lotus` group. |
+| `gitd.default` | `/etc/default/gitd` | Its environment: root, replicas, git limit, relay, bind addresses, log level. |
+| `relayd.service` | `/etc/systemd/system/` | The relay, `relayd run`, as the `lotus-relay` user. Optional. |
+| `relayd.sysusers.conf` | `/usr/lib/sysusers.d/relayd.conf` | The `lotus-relay` system user, and its membership of the `lotus` group. |
+| `relayd.default` | `/etc/default/relayd` | Its environment: URL (required), certificate, bind addresses, status and metrics addresses, log level. |
 
 The daemon runs as the `lotus` user. The state directory `/var/lib/lotus` is
 `lotus:lotus` `0750`, so no operator account can write to it directly. This is
@@ -347,6 +352,108 @@ proxy (`client_max_body_size 0` in nginx) and turn off request buffering.
 The key in `/var/lib/lotusfsweb` is its identity. If you lose the key, the server starts
 again with a different id, and an operator must list it again. If no volume is set, the
 unit exits with a usage error and stays down. It does not restart.
+
+## 8. Serve git repositories with `gitd`
+
+`gitd` serves bare git repositories to clients over iroh. It lists them in the ledger through
+the daemon on the same host. It is optional. See [git.md](git.md) for the clients.
+
+`gitd` runs `git`, so install the `git` package. Then install the binaries and the unit:
+
+```sh
+sudo apt install git
+sudo install gitd git-remote-lotus lotus-git /usr/local/bin
+sudo install -m 0644 docs/systemd/gitd.service /etc/systemd/system/
+sudo install -m 0644 docs/systemd/gitd.sysusers.conf /usr/lib/sysusers.d/gitd.conf
+sudo install -m 0644 docs/systemd/gitd.default /etc/default/gitd
+sudo systemd-sysusers
+sudo systemctl daemon-reload
+sudo systemctl enable --now gitd
+```
+
+`git-remote-lotus` is necessary on the server only for replicas. `gitd` uses it to push to a
+replica.
+
+The unit keeps all its data under `/var/lib/lotus-git`:
+
+| Path | Contents |
+|------|----------|
+| `gitd-secret` | The endpoint key. It is the identity of this gitd in the ledger. |
+| `repos/` | The root. The repository `org/tool` is `repos/org/tool.git`. |
+| `home/` | The `HOME` of git. Put a `.gitconfig` here for settings of all repositories. |
+| `helper/` | The state of `git-remote-lotus` for the pushes to replicas. |
+
+To make a repository, put a bare repository below the root, or list one from a client
+(`lotus-git create`). For `lotus-git create`, you need the id of this gitd:
+
+```sh
+sudo -u lotus-git env LOTUS_GITD_STATE_DIR=/var/lib/lotus-git gitd id
+```
+
+To use a root in a different location, set `LOTUS_GITD_ROOT` in `/etc/default/gitd`. Give it
+to the `lotus-git` user, and add it to the unit with a drop-in:
+
+```sh
+sudo install -d -o lotus-git -g lotus-git /srv/git
+sudo systemctl edit gitd
+```
+```ini
+[Service]
+ReadWritePaths=/srv/git
+```
+
+Important facts about the unit:
+
+- **Hooks run with the hardening of the unit.** `MemoryDenyWriteExecute=yes` stops a hook that
+  uses a JIT, for example node. If you need such a hook, set `MemoryDenyWriteExecute=no` in a
+  drop-in.
+- **Clients connect directly when possible.** For direct connections, set `LOTUS_GITD_BIND` to
+  a fixed port and open that port.
+- **It runs without the daemon.** When `lotusd` stops, gitd uses the last ledger data that it
+  read.
+
+## 9. Run a relay with `relayd`
+
+`relayd` runs an iroh relay that admits only the servers and devices that the ledger lists.
+It is optional. See [relay.md](relay.md) for what it admits and how to use it.
+
+The host needs a public DNS name, and ports 80 and 443 open. Install the binary and the unit:
+
+```sh
+sudo install relayd /usr/local/bin
+sudo install -m 0644 docs/systemd/relayd.service /etc/systemd/system/
+sudo install -m 0644 docs/systemd/relayd.sysusers.conf /usr/lib/sysusers.d/relayd.conf
+sudo install -m 0644 docs/systemd/relayd.default /etc/default/relayd
+sudo systemd-sysusers
+sudo systemctl daemon-reload
+```
+
+Set the URL and the ACME contact in `/etc/default/relayd`, then start the unit:
+
+```sh
+echo 'LOTUS_RELAYD_URL=https://relay.example.com' | sudo tee -a /etc/default/relayd
+echo 'LOTUS_RELAYD_ACME_CONTACT=admin@example.com' | sudo tee -a /etc/default/relayd
+sudo systemctl enable --now relayd
+lotusctl get relays servers          # relayd lists itself here
+```
+
+If `LOTUS_RELAYD_URL` is not set, `relayd run` exits with a usage error. The unit stays down
+and does not restart.
+
+Important facts about the unit:
+
+- **It binds ports below 1024.** The unit gives it `CAP_NET_BIND_SERVICE` and no other
+  capability.
+- **The ACME cache is in `/var/lib/lotus-relay`.** Keep this directory. If you remove it,
+  relayd requests new certificates, and Let's Encrypt limits how often you can do that.
+- **Certificate files must be readable.** With `LOTUS_RELAYD_TLS=files`, the `lotus-relay`
+  user must be able to read the certificate and the key.
+- **The status page and the metrics are on loopback.** `curl 127.0.0.1:3341/status` shows
+  each connected endpoint.
+
+To make the nodes and services use the relay, set the relay to `ledger`: `LOTUS_RELAY=ledger`
+in `/etc/default/lotusd`, `LOTUS_FILER_RELAY=ledger` in `/etc/default/filerd`, and
+`LOTUS_GITD_RELAY=ledger` in `/etc/default/gitd`.
 
 ## Recovery
 

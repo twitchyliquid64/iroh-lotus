@@ -42,6 +42,8 @@ Important facts:
 - `--git-limit` sets the maximum number of git processes (default 32). `gitd` refuses a client
   over the limit.
 
+To run `gitd` as a system service, see [systemd.md](systemd.md#8-serve-git-repositories-with-gitd).
+
 ## Set up a client
 
 Install `git-remote-lotus` and `lotus-git` on the `PATH` of the client. git finds the helper by

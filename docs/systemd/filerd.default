@@ -12,7 +12,8 @@
 #LOTUS_FILER_VOLUMES=default=/var/lib/lotus-filer/volumes/default
 
 # Relay infrastructure: n0 (public relays, reached over outbound HTTPS),
-# none (direct connections only), or the URL of a relay server of your own,
+# none (direct connections only), ledger (the relays that relayd lists in
+# relays.servers of the ledger), or the URL of a relay server of your own,
 # such as https://relay.example.com (trusted through the host's CA store).
 #LOTUS_FILER_RELAY=n0
 

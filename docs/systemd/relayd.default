@@ -1,0 +1,40 @@
+# Environment for relayd.service. Install to /etc/default/relayd.
+
+# The URL where clients dial this relay. relayd writes it into
+# relays.servers of the ledger. Necessary. With ACME, the host of this URL
+# must resolve to this machine.
+#LOTUS_RELAYD_URL=https://relay.example.com
+
+# The name of this relay in relays.servers. The default is the hostname.
+#LOTUS_RELAYD_NAME=relay1
+
+# The source of the certificate:
+#  - acme:  from Let's Encrypt, for the host of the URL (the default).
+#  - files: from LOTUS_RELAYD_CERT and LOTUS_RELAYD_KEY. relayd reads them
+#           again when they change.
+#  - none:  plain HTTP. Use it only behind a TLS proxy.
+#LOTUS_RELAYD_TLS=acme
+
+# The contact address for Let's Encrypt.
+#LOTUS_RELAYD_ACME_CONTACT=admin@example.com
+
+# The certificate chain and the private key, as PEM, for LOTUS_RELAYD_TLS=files.
+# The lotus-relay user must be able to read them.
+#LOTUS_RELAYD_CERT=/etc/relayd/cert.pem
+#LOTUS_RELAYD_KEY=/etc/relayd/key.pem
+
+# The addresses of the HTTP server and the HTTPS server.
+#LOTUS_RELAYD_HTTP_BIND=[::]:80
+#LOTUS_RELAYD_HTTPS_BIND=[::]:443
+
+# A UDP address for QUIC address discovery. It needs TLS. Open this port in
+# the firewall.
+#LOTUS_RELAYD_QUIC_BIND=[::]:7842
+
+# The address of the Prometheus metrics, and of the JSON status page
+# (/status). Keep them on loopback.
+#LOTUS_RELAYD_METRICS=127.0.0.1:9090
+#LOTUS_RELAYD_STATUS=127.0.0.1:3341
+
+# The log filter, in the format of tracing_subscriber EnvFilter.
+#RUST_LOG=info

@@ -4,9 +4,9 @@ Description=iroh-lotus filer
 Documentation=https://github.com/twitchyliquid64/iroh-lotus
 After=network-online.target lotusd.service
 Wants=network-online.target lotusd.service
-# filerd reaches the ledger through lotusd's control socket but does not need
-# it to start: while the daemon is down it admits no new client, keeps the
-# ones it has, and picks the ledger up again when the daemon returns.
+# filerd reads the ledger through the control socket of lotusd. It can start
+# before lotusd: until its first read of the ledger, it admits nobody. When
+# lotusd stops, filerd uses the last ledger data that it read.
 
 [Service]
 Type=exec

@@ -92,8 +92,8 @@ lotusd run
 
 ## Deployment
 
-- [docs/systemd.md](docs/systemd.md): system units for `lotusd`, `lotusweb`, `filerd` and
-  `lotusfsweb` on Debian.
+- [docs/systemd.md](docs/systemd.md): system units for `lotusd`, `lotusweb`, `filerd`,
+  `lotusfsweb`, `gitd` and `relayd` on Debian.
 - [docs/kubernetes.md](docs/kubernetes.md): `lotusd` on Kubernetes.
 
 ### Containers
