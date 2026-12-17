@@ -67,7 +67,7 @@ jobs:
                   # than relying on that guess on either arch.
                   CC_x86_64_unknown_linux_musl: musl-gcc
                   CC_aarch64_unknown_linux_musl: musl-gcc
-              run: cargo build --release --locked --target ${{ matrix.target }} -p lotusd -p lotusctl -p lotusweb -p filerd -p lotusfs -p lotusfsweb
+              run: cargo build --release --locked --target ${{ matrix.target }} -p lotusd -p lotusctl -p lotusweb -p filerd -p lotusfs -p lotusfsweb -p gitd -p lotus-git -p relayd
 
             - name: Verify the binaries report the tag
               env:
@@ -75,7 +75,8 @@ jobs:
               run: |
                   set -euo pipefail
                   cd target/${{ matrix.target }}/release
-                  for bin in lotusd lotusctl lotusweb filerd lotusfs lotusfsweb; do
+                  # git-remote-lotus is run by git, with no flags of its own.
+                  for bin in lotusd lotusctl lotusweb filerd lotusfs lotusfsweb gitd lotus-git relayd; do
                       reported=$(./"$bin" -V | awk '{print $2}')
                       if [ "$reported" != "${TAG#v}" ]; then
                           echo "::error::$bin reports $reported, expected ${TAG#v}"
@@ -97,6 +98,10 @@ jobs:
                      target/${{ matrix.target }}/release/filerd \
                      target/${{ matrix.target }}/release/lotusfs \
                      target/${{ matrix.target }}/release/lotusfsweb \
+                     target/${{ matrix.target }}/release/gitd \
+                     target/${{ matrix.target }}/release/lotus-git \
+                     target/${{ matrix.target }}/release/git-remote-lotus \
+                     target/${{ matrix.target }}/release/relayd \
                      LICENSE README.md "dist/$name/"
                   # Same docs/ layout as the repo, so docs/systemd.md's install
                   # commands run as written from the unpacked directory.

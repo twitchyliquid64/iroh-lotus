@@ -26,10 +26,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     set -eux; \
     git config --global --add safe.directory /src; \
     cargo build --release --locked -p lotusd -p lotusctl -p lotusweb -p filerd -p lotusfs \
-        -p lotusfsweb; \
+        -p lotusfsweb -p relayd; \
     mkdir -p /out /state; \
     cp target/release/lotusd target/release/lotusctl target/release/lotusweb \
-       target/release/filerd target/release/lotusfs target/release/lotusfsweb /out/
+       target/release/filerd target/release/lotusfs target/release/lotusfsweb \
+       target/release/relayd /out/
 
 # distroless/static carries the CA bundle lotusd trusts for the n0 relay's HTTPS
 # (read live from /etc/ssl/certs, or SSL_CERT_FILE/SSL_CERT_DIR when set, never
@@ -42,8 +43,9 @@ FROM gcr.io/distroless/static-debian12:nonroot
 # daemon, sharing its state volume for the control socket. lotusfs can `id`,
 # `ls`, `cat`, `put`, `mkdir` and `rm` here but not `mount` — there is no fusermount3 in this image.
 # lotusfsweb needs no mount: it is the same client behind a web page.
+# relayd is static too. gitd is not here: it runs git, which this image lacks.
 COPY --from=build /out/lotusd /out/lotusctl /out/lotusweb /out/filerd /out/lotusfs /out/lotusfsweb \
-     /usr/local/bin/
+     /out/relayd /usr/local/bin/
 # Owned by nonroot so a plain `docker run -v` works; under Kubernetes the
 # volume's own ownership wins, hence `fsGroup: 65532` in the pod spec.
 COPY --from=build --chown=65532:65532 /state /var/lib/lotus
