@@ -1020,12 +1020,11 @@ name = "filer-client"
 version = "0.0.1"
 dependencies = [
  "blake3",
- "cbor2",
- "data-encoding",
  "filer-proto",
  "futures",
  "iroh",
- "rand",
+ "lotus-auth",
+ "service-ledger",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1040,11 +1039,10 @@ dependencies = [
  "filer-client",
  "filer-proto",
  "iroh",
+ "lotus-auth",
  "lotus-sdk",
- "nutype",
- "rustix",
+ "service-ledger",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -1055,6 +1053,8 @@ dependencies = [
  "bytes",
  "cbor2",
  "iroh",
+ "iroh-base",
+ "lotus-auth",
  "lz4_flex",
  "nutype",
  "serde",
@@ -1079,9 +1079,11 @@ dependencies = [
  "filer-proto",
  "futures",
  "iroh",
+ "lotus-auth",
  "lotus-sdk",
  "lotusd",
  "rand",
+ "service-runtime",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1317,6 +1319,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
  "polyval",
+]
+
+[[package]]
+name = "git-proto"
+version = "0.0.1"
+dependencies = [
+ "cbor2",
+ "iroh",
+ "iroh-base",
+ "lotus-auth",
+ "nutype",
+ "serde",
+ "service-ledger",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wire",
+]
+
+[[package]]
+name = "gitd"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "dirs",
+ "git-proto",
+ "iroh",
+ "lotus-auth",
+ "lotus-sdk",
+ "service-ledger",
+ "service-runtime",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "version",
 ]
 
 [[package]]
@@ -2125,6 +2165,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "lotus-auth"
+version = "0.0.1"
+dependencies = [
+ "cbor2",
+ "data-encoding",
+ "iroh-base",
+ "rand",
+ "serde",
+ "serde_bytes",
+ "tempfile",
+ "thiserror 2.0.21",
+ "wire",
+]
+
+[[package]]
+name = "lotus-git"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "dirs",
+ "git-proto",
+ "gitd",
+ "iroh",
+ "lotus-auth",
+ "lotus-sdk",
+ "lotusd",
+ "serde",
+ "service-ledger",
+ "service-runtime",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "version",
+]
+
+[[package]]
 name = "lotus-sdk"
 version = "0.0.1"
 dependencies = [
@@ -2175,6 +2254,7 @@ dependencies = [
  "lotusd-rpc",
  "nutype",
  "rand",
+ "relay-ledger",
  "render",
  "serde",
  "state",
@@ -2222,13 +2302,16 @@ dependencies = [
  "futures",
  "iroh",
  "libc",
+ "lotus-auth",
  "lotus-sdk",
  "lotusd",
  "serde",
  "serde_json",
+ "service-runtime",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "version",
@@ -2246,12 +2329,14 @@ dependencies = [
  "filer-ledger",
  "filerd",
  "iroh",
+ "lotus-auth",
  "lotus-sdk",
  "lotusd",
  "maud",
  "percent-encoding",
  "rand",
  "serde",
+ "service-runtime",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3306,6 +3391,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "relay-ledger"
+version = "0.0.1"
+dependencies = [
+ "iroh",
+ "iroh-base",
+ "iroh-relay",
+ "lotus-auth",
+ "lotus-sdk",
+ "schema",
+ "service-ledger",
+ "thiserror 2.0.21",
+ "tracing",
+ "wire",
+]
+
+[[package]]
+name = "relayd"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "clap",
+ "dirs",
+ "filer-ledger",
+ "futures",
+ "git-proto",
+ "iroh",
+ "iroh-relay",
+ "lotus-auth",
+ "lotus-sdk",
+ "lotusd",
+ "relay-ledger",
+ "rustls",
+ "serde",
+ "serde_json",
+ "service-ledger",
+ "service-runtime",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "version",
+ "wire",
+]
+
+[[package]]
 name = "reloadable-core"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3745,6 +3877,44 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct",
  "serde",
+]
+
+[[package]]
+name = "service-ledger"
+version = "0.0.1"
+dependencies = [
+ "cbor2",
+ "data-encoding",
+ "iroh",
+ "lotus-auth",
+ "lotus-sdk",
+ "nutype",
+ "rustix",
+ "schema",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wire",
+]
+
+[[package]]
+name = "service-runtime"
+version = "0.0.1"
+dependencies = [
+ "iroh",
+ "lotus-auth",
+ "lotus-sdk",
+ "lotusd",
+ "relay-ledger",
+ "service-ledger",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "wire",
 ]
 
 [[package]]

@@ -31,7 +31,7 @@ use filer_client::{
         },
     },
 };
-use iroh::Endpoint;
+use lotus_auth::DeviceId;
 use serde::Deserialize;
 
 use crate::{
@@ -72,18 +72,18 @@ pub struct DuplicateVolume(VolumeName);
 
 #[derive(Debug, Clone)]
 struct App {
-    /// The endpoint id by which the filers identify this server.
+    /// The device id by which the filers identify this server.
     id: Arc<str>,
     volumes: Arc<BTreeMap<VolumeName, Arc<Session>>>,
 }
 
-/// The full server: one volume for each session, each reached from
-/// `endpoint`. The server dials a volume only when a user first browses it.
+/// The full server: one volume for each session, all speaking for the
+/// device `id`. The server dials a volume only when a user first browses it.
 pub fn router(
-    endpoint: &Endpoint,
+    id: DeviceId,
     sessions: impl IntoIterator<Item = Session>,
 ) -> Result<Router, DuplicateVolume> {
-    let id: Arc<str> = endpoint.id().to_z32().into();
+    let id: Arc<str> = id.to_z32().into();
     let volumes = sessions
         .into_iter()
         .try_fold(BTreeMap::new(), |mut volumes, session| {
@@ -408,10 +408,10 @@ impl App {
         let described = error.describe();
         tracing::warn!(place = place.map(ToString::to_string), error = %described, "refused");
         // An operator fixes this failure outside this page, with this
-        // endpoint id. It is the only such failure.
+        // device id. It is the only such failure.
         let message = if error.is_not_permitted() {
             format!(
-                "{described}. To admit this page, list its endpoint id under the volume's \
+                "{described}. To admit this page, list its device id under the volume's \
                  allowed_clients in the ledger: {}",
                 self.id
             )

@@ -23,6 +23,7 @@ tokio.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
 
 # Our crates
+lotus-auth.workspace = true
 wire.workspace = true
 
 [features]
@@ -30,6 +31,7 @@ iroh = ["dep:iroh"]
 
 # The link tests run over real endpoints on an in-memory network.
 [dev-dependencies]
+iroh-base.workspace = true
 iroh = { workspace = true, features = ["test-utils", "unstable-custom-transports"] }
 
 [[test]]

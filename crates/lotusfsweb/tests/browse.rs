@@ -18,7 +18,7 @@ use axum::{
     http::{HeaderMap, Request, StatusCode, header},
 };
 use clap::Parser;
-use filer_client::{Session, Ticket, proto::fs::MAX_IO_LEN};
+use filer_client::{DeviceKey, Session, Ticket, proto::fs::MAX_IO_LEN};
 use iroh::Endpoint;
 use lotus_sdk::{Client, NamespaceKey, Value};
 use lotusd::{Core, IfInitialized, Server, ServerHandle};
@@ -48,6 +48,7 @@ struct World {
     volume: TempDir,
     router: Router,
     endpoint: Endpoint,
+    device: DeviceKey,
     filer: Filer,
     // Held so the keys and the control socket exist until the test ends.
     _dirs: [TempDir; 3],
@@ -134,7 +135,7 @@ impl World {
                 .trim()
                 .parse::<Ticket>()
                 .ok()
-                .filter(|ticket| !ticket.filer.is_empty())
+                .filter(|ticket| !ticket.server.is_empty())
         })
         .await;
 
@@ -149,13 +150,20 @@ impl World {
         ])
         .unwrap();
         let endpoint = lotusfsweb::cli::endpoint(&cli).await.unwrap();
+        let device = lotusfsweb::cli::device(&cli).unwrap();
 
         Self {
             router: lotusfsweb::router(
-                &endpoint,
-                [Session::new(endpoint.clone(), ticket.volume, ticket.filer)],
+                device.id(),
+                [Session::new(
+                    endpoint.clone(),
+                    device.clone(),
+                    ticket.name,
+                    ticket.server,
+                )],
             )
             .unwrap(),
+            device,
             ledger,
             volume,
             endpoint,
@@ -183,15 +191,15 @@ impl World {
         world
     }
 
-    /// The endpoint id of the pages, in the format that an operator lists.
+    /// The device id of the pages, in the format that an operator lists.
     fn id(&self) -> String {
-        self.endpoint.id().to_z32()
+        self.device.id().to_z32()
     }
 
-    /// Gives the endpoint of the pages access to `scratch` at `mode` in the
+    /// Gives the device of the pages access to `scratch` at `mode` in the
     /// ledger, as an operator does.
     async fn permit(&self, mode: &str) {
-        let client = Value::from_iter([("endpoint_id", self.id()), ("mode", mode.to_owned())]);
+        let client = Value::from_iter([("device", self.id()), ("mode", mode.to_owned())]);
         let written = self
             .ledger
             .set(

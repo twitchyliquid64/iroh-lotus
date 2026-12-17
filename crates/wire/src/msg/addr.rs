@@ -12,7 +12,7 @@ use super::{ADDRS, Value};
 /// The field names of an [`iroh::EndpointAddr`] in a [`Value::Map`], and
 /// the `type` tags of its transport addresses. They are defined once, so
 /// both directions of the conversion use the same names.
-const ENDPOINT_ID: &str = "endpoint_id";
+use super::ENDPOINT_ID;
 const ADDR_TYPE: &str = "type";
 const ADDR: &str = "addr";
 const RELAY: &str = "relay";

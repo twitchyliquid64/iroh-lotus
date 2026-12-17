@@ -26,12 +26,15 @@ tracing-subscriber.workspace = true
 filer-client.workspace = true
 filer-proto = { workspace = true, features = ["iroh"] }
 filer-ledger.workspace = true
+lotus-auth.workspace = true
 lotus-sdk.workspace = true
+service-runtime.workspace = true
 version.workspace = true
 wire = { workspace = true, features = ["iroh"] }
 
 # The tests run against a real daemon in-process, over an in-memory network.
 [dev-dependencies]
 iroh = { workspace = true, features = ["test-utils", "unstable-custom-transports"] }
+lotus-auth.workspace = true
 lotusd.workspace = true
 tempfile.workspace = true

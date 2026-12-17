@@ -108,7 +108,7 @@ fn link(to: &Place, label: &str) -> Markup {
     html! { a href=(url) hx-get=(url) hx-push-url="true" { (label) } }
 }
 
-/// The pane before the user selects a volume. `id` is the endpoint id by
+/// The pane before the user selects a volume. `id` is the device id by
 /// which the filers identify this server.
 pub fn home(id: &str) -> Markup {
     html! {
@@ -116,7 +116,7 @@ pub fn home(id: &str) -> Markup {
             h1 { "iroh-lotus files" }
             p { "Pick a volume from the sidebar to browse what its filer serves." }
             p.note {
-                "A filer admits this page by its endpoint id, listed under the volume's "
+                "A filer admits this page by its device id, listed under the volume's "
                 code { "allowed_clients" } " in the ledger:"
             }
             pre.value { (id) }

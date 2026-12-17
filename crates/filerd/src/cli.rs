@@ -14,9 +14,10 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use filer_client::{Relay, key};
 use filer_ledger::{ClientName, Ledger};
 use filer_proto::VolumeName;
+use lotus_auth::KeyError;
+use service_runtime::Relay;
 
 use crate::{Backing, DEFAULT_MIRROR_INTERVAL, DEFAULT_SETTLE, Filer};
 use iroh::{Endpoint, endpoint::presets, tls::CaTlsConfig};
@@ -51,7 +52,7 @@ enum Command {
     #[command(long_about = "Prints the ticket a client mounts a volume with.\n\n\
         Read from the ledger, so it works on any node of the cluster once a \
         filer has claimed the volume. The ticket says where the filer is and \
-        nothing more: a client is admitted by its endpoint id (`lotusfs id`), \
+        nothing more: a client is admitted by its device id (`lotusfs id`), \
         which must be listed under the volume's `allowed_clients`.\n\n\
         A client on a node of the cluster needs no ticket: given the volume's \
         name, it finds the filer in the ledger, and follows it when it moves. \
@@ -107,8 +108,9 @@ struct RunArgs {
     state_dir: Option<PathBuf>,
 
     /// The relays that the iroh endpoint uses: `none` (only direct
-    /// connections), `n0` (the n0 public relay network), or the http(s) URL
-    /// of your own relay server
+    /// connections), `n0` (the n0 public relay network), `ledger` (the relays
+    /// in the ledger of the local lotusd), or the http(s) URL of your own
+    /// relay server
     #[arg(long, env = "LOTUS_FILER_RELAY", default_value_t = Relay::N0)]
     relay: Relay,
 
@@ -180,7 +182,7 @@ pub enum Error {
         source: io::Error,
     },
     #[error(transparent)]
-    Key(#[from] key::KeyError),
+    Key(#[from] KeyError),
     #[error("binding the endpoint to the addresses given")]
     BindAddr(#[source] iroh::endpoint::InvalidSocketAddr),
     #[error("binding the endpoint")]
@@ -261,7 +263,7 @@ async fn run(
         .or_else(|| dirs::data_local_dir().map(|dir| dir.join(STATE_DIR_NAME)))
         .ok_or(Error::NoStateDir)?;
 
-    let secret = key::load_or_create(&state_dir.join(SECRET_FILENAME)).await?;
+    let secret = lotus_auth::load_or_create(&state_dir.join(SECRET_FILENAME))?;
     let builder = Endpoint::builder(presets::Minimal)
         .ca_tls_config(CaTlsConfig::system())
         .relay_mode(args.relay.mode())
@@ -278,6 +280,10 @@ async fn run(
             .map_err(Error::BindAddr)?
     };
     let endpoint = builder.bind().await.map_err(Error::Bind)?;
+    // A server needs no relay token: the relays admit it by its id.
+    let relays_cancel = tokio_util::sync::CancellationToken::new();
+    let relays =
+        service_runtime::relays::start(&args.relay, &client, &endpoint, None, &relays_cancel).await;
     tracing::info!(
         socket = %client.socket_path().display(),
         "Endpoint ID: {}",
@@ -300,6 +306,13 @@ async fn run(
 
     shutdown.await;
     handle.shutdown().await;
+    relays_cancel.cancel();
+    if let Some(relays) = relays
+        && let Err(e) = relays.await
+        && e.is_panic()
+    {
+        std::panic::resume_unwind(e.into_panic());
+    }
     endpoint.close().await;
     Ok(())
 }

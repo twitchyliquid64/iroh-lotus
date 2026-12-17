@@ -1,0 +1,27 @@
+[package]
+name = "relay-ledger"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iroh.workspace = true
+iroh-relay.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# Our crates
+lotus-auth.workspace = true
+lotus-sdk = { workspace = true, optional = true }
+service-ledger.workspace = true
+wire = { workspace = true, features = ["iroh"] }
+
+[features]
+# Access to the namespace through the control socket of a lotusd.
+sdk = ["dep:lotus-sdk"]
+
+[dev-dependencies]
+iroh-base.workspace = true
+schema.workspace = true

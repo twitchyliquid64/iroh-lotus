@@ -8,12 +8,11 @@ publish.workspace = true
 
 [dependencies]
 iroh.workspace = true
-nutype.workspace = true
-rustix = { workspace = true, features = ["system"] }
 thiserror.workspace = true
-tracing.workspace = true
 
 # Our crates
 filer-client.workspace = true
 filer-proto.workspace = true
+lotus-auth.workspace = true
 lotus-sdk.workspace = true
+service-ledger = { workspace = true, features = ["sdk"] }

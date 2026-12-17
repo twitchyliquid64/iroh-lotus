@@ -348,7 +348,6 @@ async fn drive(
     let jobs = options.jobs.get();
     // Check before any change, so a filer that does not support offers is not
     // changed.
-    session.require(1).await?;
     if let Some(dest) = options.sweep
         && let Some(dir) = existing_dir(session, &dest).await?
     {

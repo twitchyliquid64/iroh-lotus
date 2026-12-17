@@ -3,10 +3,11 @@
 
 use std::{fmt, str::FromStr};
 
-use iroh::{RelayMode, RelayUrl, endpoint::default_relay_mode};
+use iroh::{RelayMap, RelayMode, RelayUrl, endpoint::default_relay_mode};
 
-/// The relay infrastructure that an endpoint binds with: `none`, `n0`, or the
-/// URL of one relay server that the operator runs.
+/// The relay infrastructure that an endpoint binds with: `none`, `n0`, the
+/// URL of one relay server that the operator runs, or the relays that the
+/// ledger lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Relay {
     /// No relays. Only direct connections.
@@ -15,15 +16,21 @@ pub enum Relay {
     N0,
     /// One relay server, at this URL.
     Url(RelayUrl),
+    /// The relays in `relays.servers` of the ledger of the local lotusd,
+    /// kept current by [`crate::relays`].
+    Ledger,
 }
 
 impl Relay {
-    /// Mode returns the relay mode an iroh endpoint builder takes.
+    /// Mode returns the relay mode an iroh endpoint builder takes. With
+    /// [`Relay::Ledger`], the endpoint starts with no relays; the caller
+    /// adds them with [`crate::relays`].
     pub fn mode(&self) -> RelayMode {
         match self {
             Relay::None => RelayMode::Disabled,
             Relay::N0 => default_relay_mode(),
             Relay::Url(url) => RelayMode::custom([url.clone()]),
+            Relay::Ledger => RelayMode::Custom(RelayMap::empty()),
         }
     }
 }
@@ -31,7 +38,7 @@ impl Relay {
 /// The reason why a relay setting could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum RelayError {
-    #[error("`{0}` is not `none`, `n0` or an http(s) relay URL")]
+    #[error("`{0}` is not `none`, `n0`, `ledger` or an http(s) relay URL")]
     Unknown(String),
     #[error("`{text}` is not a relay URL")]
     Url {
@@ -48,6 +55,7 @@ impl FromStr for Relay {
         match text {
             "none" => Ok(Relay::None),
             "n0" => Ok(Relay::N0),
+            "ledger" => Ok(Relay::Ledger),
             _ if text.starts_with("https://") || text.starts_with("http://") => text
                 .parse()
                 .map(Relay::Url)
@@ -65,6 +73,7 @@ impl fmt::Display for Relay {
         match self {
             Relay::None => f.write_str("none"),
             Relay::N0 => f.write_str("n0"),
+            Relay::Ledger => f.write_str("ledger"),
             Relay::Url(url) => write!(f, "{url}"),
         }
     }
@@ -78,6 +87,7 @@ mod tests {
     fn names_parse() {
         assert_eq!("none".parse::<Relay>().unwrap(), Relay::None);
         assert_eq!("n0".parse::<Relay>().unwrap(), Relay::N0);
+        assert_eq!("ledger".parse::<Relay>().unwrap(), Relay::Ledger);
     }
 
     #[test]
@@ -98,7 +108,7 @@ mod tests {
 
     #[test]
     fn display_reads_back() {
-        ["none", "n0", "https://relay.example.com/"]
+        ["none", "n0", "ledger", "https://relay.example.com/"]
             .into_iter()
             .for_each(|text| assert_eq!(text.parse::<Relay>().unwrap().to_string(), text));
     }

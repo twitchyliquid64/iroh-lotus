@@ -18,7 +18,7 @@
 use std::{collections::BTreeMap, num::NonZeroUsize, pin::pin, sync::Arc, time::Duration};
 
 use filer_client::{
-    Session,
+    DeviceKey, Session,
     push::{self, Options, Plan, Segments, Source, Step},
 };
 use filer_proto::{Mode, VolumeName};
@@ -27,7 +27,7 @@ use iroh::{Endpoint, EndpointAddr};
 use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::{backing::Backing, view::View};
+use crate::{View, backing::Backing};
 
 /// The time from the end of one copy of the volumes to the start of the next.
 pub const DEFAULT_MIRROR_INTERVAL: Duration = Duration::from_secs(300);
@@ -103,7 +103,8 @@ impl Mirror {
     /// The replicas to copy to, from the last read of the ledger: those of
     /// the volumes that the ledger assigns to this filer.
     fn targets(&self) -> BTreeMap<Replica, EndpointAddr> {
-        let View::Read(entries) = &*self.view.borrow() else {
+        let view = self.view.borrow();
+        let Some(entries) = view.get() else {
             return BTreeMap::new();
         };
         let me = self.endpoint.id();
@@ -133,7 +134,11 @@ impl Mirror {
             let (volume, name) = replica;
             let backing = &self.volumes[volume];
             let (_, session) = sessions.entry(replica.clone()).or_insert_with(|| {
-                let session = Session::new(self.endpoint.clone(), volume.clone(), addr.clone());
+                // The filer is its own device: a replica gives write access
+                // to the endpoint that the ledger names for the volume.
+                let device = DeviceKey::from_secret(self.endpoint.secret_key().clone());
+                let session =
+                    Session::new(self.endpoint.clone(), device, volume.clone(), addr.clone());
                 (addr.clone(), session)
             });
             let copied = async {

@@ -129,8 +129,22 @@ impl PublicKey {
         signature: &Signature,
         digest: &EnvelopeSignatureDigest,
     ) -> Result<(), SignatureError> {
+        self.verify_message(signature, digest.as_bytes())
+    }
+
+    /// Verifies `signature` over the bytes `message`, under the same rules
+    /// as [`verify`](Self::verify). It is for signed data outside the
+    /// ledger, such as a delegation. Such data must start with a context
+    /// that no other signed data starts with.
+    pub fn verify_message(
+        &self,
+        signature: &Signature,
+        message: &[u8],
+    ) -> Result<(), SignatureError> {
         match (self, signature) {
-            (Self::Ed25519(key), Signature::Ed25519(signature)) => key.verify(signature, digest),
+            (Self::Ed25519(key), Signature::Ed25519(signature)) => {
+                key.verify_message(signature, message)
+            }
         }
     }
 }
@@ -312,12 +326,18 @@ impl Ed25519PublicKey {
         signature: &Ed25519Signature,
         digest: &EnvelopeSignatureDigest,
     ) -> Result<(), SignatureError> {
+        self.verify_message(signature, digest.as_bytes())
+    }
+
+    /// Verifies `signature` over the bytes `message` under the ZIP 215 rules.
+    pub fn verify_message(
+        &self,
+        signature: &Ed25519Signature,
+        message: &[u8],
+    ) -> Result<(), SignatureError> {
         VerificationKey::try_from(self.0)
             .map_err(SignatureError::Ed25519)?
-            .verify(
-                &ZebraSignature::from_bytes(signature.as_bytes()),
-                digest.as_bytes(),
-            )
+            .verify(&ZebraSignature::from_bytes(signature.as_bytes()), message)
             .map_err(SignatureError::Ed25519)
     }
 }

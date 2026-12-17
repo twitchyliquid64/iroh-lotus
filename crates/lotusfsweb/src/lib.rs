@@ -2,7 +2,7 @@
 //! as web pages.
 //!
 //! The server is a usual filer client: it has one endpoint, and the filer
-//! admits it by its endpoint id. It holds one [`Session`](filer_client::Session)
+//! admits it by its device id. It holds one [`Session`](filer_client::Session)
 //! for each volume that it gets. A volume is given in one of two ways:
 //!  - By name. The server finds the filer in the ledger of the local lotusd.
 //!  - By ticket. No lotusd is necessary.

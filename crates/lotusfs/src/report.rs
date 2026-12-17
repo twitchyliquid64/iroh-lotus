@@ -267,15 +267,15 @@ pub struct Contents {
     pub content: Content,
 }
 
-/// The endpoint id of this client, as `id` prints it.
+/// The device id of this client, as `id` prints it.
 #[derive(Debug, Serialize)]
 pub struct Identity {
-    pub endpoint_id: String,
+    pub device: String,
 }
 
 impl Report for Identity {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
-        writeln!(out, "{}", self.endpoint_id)
+        writeln!(out, "{}", self.device)
     }
 }
 

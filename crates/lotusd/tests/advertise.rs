@@ -269,6 +269,11 @@ struct Node {
 
 impl Node {
     async fn start() -> Self {
+        Self::advertising([]).await
+    }
+
+    /// Starts a node that adds `advertise` to its direct addresses.
+    async fn advertising(advertise: impl IntoIterator<Item = std::net::SocketAddr>) -> Self {
         let (dir, core) = core().await;
         drop(core);
         let core = Core::init_with_state_dir(dir.path().to_path_buf())
@@ -289,6 +294,7 @@ impl Node {
             .unwrap()
             .with_endpoint(endpoint.clone())
             .with_advertise_settle(Duration::from_millis(50))
+            .with_advertise(advertise)
             .run()
             .await;
         Node {
@@ -395,6 +401,23 @@ async fn a_daemon_publishes_the_address_its_endpoint_reports() {
 
     node.wait_listed(&addr).await;
     node.wait_state(PublishState::Published).await;
+
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn an_advertised_address_is_listed_and_invited_with() {
+    let forwarded: std::net::SocketAddr = "203.0.113.7:4433".parse().unwrap();
+    let node = Node::advertising([forwarded]).await;
+    let addr = node.wait_for_transports().await.with_ip_addr(forwarded);
+
+    node.wait_listed(&addr).await;
+    let invite = node
+        .handle
+        .create_invite(1, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(invite.invite.endpoint.ip_addrs().any(|ip| *ip == forwarded));
 
     node.stop().await;
 }

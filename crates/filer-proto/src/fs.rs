@@ -336,9 +336,8 @@ pub enum Request {
     Symlink(Symlink),
     ReadLink(ReadLink),
     Fsync(Fsync),
-    /// Available from [`REVISION`](crate::REVISION) 1.
     Offers(Offers),
-    /// Available from [`REVISION`](crate::REVISION) 1. Its stream contains
+    /// Its stream contains
     /// the bytes of the file after the request. See [`push`](crate::push).
     Put(Put),
 }

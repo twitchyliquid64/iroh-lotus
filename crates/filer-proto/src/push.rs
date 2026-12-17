@@ -23,9 +23,6 @@
 //! A stream contains one batch of offers or one file. Thus a reply does not
 //! need an id to identify it. Many streams run at the same time on one
 //! connection, and no stream waits for another.
-//!
-//! A filer supports these operations from [`REVISION`](crate::REVISION) 1,
-//! as its [`Welcome`](crate::Welcome) shows. An older filer drops the stream.
 
 use core::fmt;
 

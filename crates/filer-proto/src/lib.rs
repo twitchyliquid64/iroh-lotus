@@ -12,9 +12,9 @@
 //!  3. After that, each stream that the client opens is one filesystem
 //!     operation ([`fs`]).
 //!
-//! No frame contains the identity of the client. The identity is the endpoint
-//! id that iroh authenticated at the handshake. The filer finds that id in
-//! the ledger.
+//! The identity of the client is its device id. The [`Hello`] carries a
+//! delegation that binds the endpoint id that iroh authenticated to that
+//! device. The filer finds the device in the ledger.
 //!
 //! A frame is a four-byte big-endian length, followed by that number of bytes
 //! of canonical CBOR. The other protocols of the cluster use the same format.
@@ -38,10 +38,10 @@ pub mod lz4;
 pub mod push;
 
 /// The ALPN of a filer connection whose streams are not compressed.
-pub const ALPN: &[u8] = b"lotus-filer/0";
+pub const ALPN: &[u8] = b"lotus-filer/1";
 
 /// The ALPN of a filer connection whose streams are compressed with [`lz4`].
-pub const ALPN_LZ4: &[u8] = b"lotus-filer/0+lz4";
+pub const ALPN_LZ4: &[u8] = b"lotus-filer/1+lz4";
 
 /// The format of the streams of a connection. The ALPN of the connection
 /// selects it.
@@ -91,9 +91,8 @@ impl fmt::Display for Framing {
 }
 
 /// The protocol revision of this build, as a [`Welcome`] sends it. Revision
-/// 0 supports only the operations of [`fs`]. Revision 1 also supports
-/// [`push`].
-pub const REVISION: u32 = 1;
+/// 0 supports the operations of [`fs`] and [`push`].
+pub const REVISION: u32 = 0;
 
 /// The largest frame body either side will read or write.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
@@ -138,29 +137,17 @@ impl VolumeName {
     }
 }
 
-/// The permissions of a client on a volume. The order is from the fewest
-/// permissions to the most.
-#[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    ReadOnly,
-    ReadWrite,
-}
+pub use lotus_auth::Mode;
 
-impl fmt::Display for Mode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Mode::ReadOnly => "read-only",
-            Mode::ReadWrite => "read-write",
-        })
-    }
-}
-
-/// The first frame from the client. It names the volume that the client wants.
+/// The first frame from the client. It names the volume that the client
+/// wants, and carries the delegation from the device key of the client to
+/// the endpoint of the connection, for the ALPN of the connection.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Hello {
     #[cbor(key = 1)]
     pub volume: VolumeName,
+    #[cbor(key = 2)]
+    pub delegation: lotus_auth::Signed,
 }
 
 /// The reply from the filer to a [`Hello`] that it accepts.
@@ -170,8 +157,7 @@ pub struct Welcome {
     /// the grant increases later, the client must reconnect to get it.
     #[cbor(key = 1)]
     pub mode: Mode,
-    /// The [`REVISION`] of the filer. A filer that is older than this field
-    /// sends `None`, which means revision 0.
+    /// The [`REVISION`] of the filer. `None` means revision 0.
     #[cbor(key = 2)]
     pub revision: Option<u32>,
 }
@@ -329,8 +315,17 @@ mod tests {
 
     #[tokio::test]
     async fn frames_roundtrip() {
+        let device = lotus_auth::DeviceKey::from_secret(iroh_base::SecretKey::from_bytes(&[1; 32]));
         let hello = Hello {
             volume: VolumeName::try_new("scratch").unwrap(),
+            delegation: lotus_auth::delegate(
+                &device,
+                device.id().public(),
+                ALPN,
+                lotus_auth::TTL,
+                std::time::SystemTime::now(),
+            )
+            .unwrap(),
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &hello).await.unwrap();
@@ -344,27 +339,6 @@ mod tests {
             read_frame::<Welcome, _>(&mut reader).await.unwrap(),
             Welcome::new(Mode::ReadOnly)
         );
-    }
-
-    /// A filer that is older than revisions sends a welcome without a revision.
-    #[tokio::test]
-    async fn a_welcome_without_a_revision_is_revision_zero() {
-        #[derive(Cbor)]
-        struct Old {
-            #[cbor(key = 1)]
-            mode: Mode,
-        }
-        let mut buf = Vec::new();
-        write_frame(
-            &mut buf,
-            &Old {
-                mode: Mode::ReadWrite,
-            },
-        )
-        .await
-        .unwrap();
-        let welcome = read_frame::<Welcome, _>(&mut buf.as_slice()).await.unwrap();
-        assert_eq!((welcome.mode, welcome.revision()), (Mode::ReadWrite, 0));
     }
 
     #[tokio::test]

@@ -410,6 +410,9 @@ impl<K: Into<String>, V: Into<Value>> FromIterator<(K, V)> for Value {
 /// have to write the whole address again.
 pub const ADDRS: &str = "addrs";
 
+/// The field of an address that contains the endpoint id.
+pub const ENDPOINT_ID: &str = "endpoint_id";
+
 #[cfg(feature = "iroh")]
 mod addr;
 #[cfg(feature = "iroh")]

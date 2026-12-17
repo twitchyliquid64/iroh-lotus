@@ -4,3 +4,6 @@ target/
 # Claude Code / git worktree scratch dirs (agent worktrees, embedded repos)
 .claude/
 .worktrees/
+
+# Working plan, not committed
+PLAN.md

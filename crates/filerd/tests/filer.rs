@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use filer_client::Session;
+use filer_client::{DeviceKey, Session};
 use filer_proto::{
     Close, Framing, Hello, Mode, REVISION, VolumeName, Welcome,
     fs::{Create, Errno, Lookup, MAX_IO_LEN, Name, NodeId, Read, Reply, Request, Time, Write},
@@ -11,7 +11,7 @@ use filer_proto::{
     read_frame, write_frame,
 };
 use filerd::{
-    Backing, Filer, FilerHandle, Standing, View,
+    Backing, Filer, FilerHandle, Standing,
     ledger::{self, ALLOWED_CLIENTS, ENDPOINT},
 };
 use iroh::{
@@ -19,6 +19,7 @@ use iroh::{
     endpoint::{Connection, ConnectionError, presets},
     test_utils::test_transport::TestNetwork,
 };
+use lotus_auth::DeviceId;
 use lotus_sdk::{Client, NamespaceKey, SubkeyPath, Value, schema::SCHEMA_KEY};
 use lotusd::{Core, IfInitialized, Server, ServerHandle};
 use tempfile::TempDir;
@@ -35,8 +36,17 @@ struct Daemon {
     volume: TempDir,
     // Keep this, so that the socket and the mainloop stay alive until the test ends.
     _dir: TempDir,
-    _handle: ServerHandle,
-    _join: JoinHandle<()>,
+    handle: ServerHandle,
+    join: JoinHandle<()>,
+}
+
+impl Daemon {
+    /// Stops the daemon, and waits until its socket no longer answers.
+    async fn stop(self) -> (Client, TempDir) {
+        self.handle.shutdown().await.unwrap();
+        timeout(GRACE, self.join).await.unwrap().unwrap();
+        (self.client, self.volume)
+    }
 }
 
 async fn daemon() -> Daemon {
@@ -50,8 +60,8 @@ async fn daemon() -> Daemon {
         client: Client::in_state_dir(dir.path()),
         volume: TempDir::new().unwrap(),
         _dir: dir,
-        _handle: handle,
-        _join: join,
+        handle,
+        join,
     }
 }
 
@@ -110,20 +120,26 @@ async fn standing(handle: &FilerHandle, wanted: impl Fn(&Standing) -> bool) -> S
     reached[&scratch()].clone()
 }
 
-/// Waits until the filer has read the permission of `client` on `scratch`.
+/// The device of a test client: its own endpoint key, unless a test
+/// delegates on purpose.
+fn device_of(endpoint: &Endpoint) -> DeviceKey {
+    DeviceKey::from_secret(endpoint.secret_key().clone())
+}
+
+/// Waits until the filer has read the permission of the device `client` on
+/// `scratch`.
 async fn sees(handle: &FilerHandle, client: EndpointId, wanted: Option<Mode>) {
     let mut view = handle.view();
     timeout(
         GRACE,
-        view.wait_for(|view| match view {
-            View::Read(volumes) => {
+        view.wait_for(|view| {
+            view.get().is_some_and(|volumes| {
                 volumes
                     .get(&scratch())
-                    .and_then(|entry| entry.allowed.grant(client))
+                    .and_then(|entry| entry.allowed.grant(DeviceId::from_public(client)))
                     .map(|grant| grant.mode)
                     == wanted
-            }
-            View::Unreadable => false,
+            })
         }),
     )
     .await
@@ -142,15 +158,15 @@ async fn listed(daemon: &Daemon) -> Option<EndpointId> {
         .map(|endpoint| EndpointAddr::try_from(&endpoint).unwrap().id)
 }
 
-/// Permits `client` on `scratch` under `name`, with `mode` in the ledger
-/// format.
+/// Permits the device `client` on `scratch` under `name`, with `mode` in
+/// the ledger format.
 async fn permit(daemon: &Daemon, name: &str, client: EndpointId, mode: &str) {
     daemon
         .client
         .set(
             ledger::namespace(),
             path(&format!("scratch.{ALLOWED_CLIENTS}.{name}")),
-            Value::from_iter([("endpoint_id", client.to_z32()), ("mode", mode.to_owned())]),
+            Value::from_iter([("device", client.to_z32()), ("mode", mode.to_owned())]),
         )
         .await
         .unwrap();
@@ -193,8 +209,20 @@ async fn closed(conn: &Connection) -> Close {
     }
 }
 
-/// Connects `from` to the filer at `to` and requests `scratch`.
+/// Connects `from` to the filer at `to` and requests `scratch`, as the
+/// device of `from`.
 async fn connect(from: &Endpoint, to: EndpointId) -> Result<(Connection, Welcome), Close> {
+    connect_as(from, &device_of(from), from.id(), to).await
+}
+
+/// Connects `from` to the filer at `to` and requests `scratch`, with a
+/// delegation from `device` to the endpoint `named`.
+async fn connect_as(
+    from: &Endpoint,
+    device: &DeviceKey,
+    named: EndpointId,
+    to: EndpointId,
+) -> Result<(Connection, Welcome), Close> {
     let conn = timeout(
         GRACE,
         from.connect(EndpointAddr::new(to), filer_proto::ALPN),
@@ -203,9 +231,23 @@ async fn connect(from: &Endpoint, to: EndpointId) -> Result<(Connection, Welcome
     .unwrap()
     .unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    write_frame(&mut send, &Hello { volume: scratch() })
-        .await
-        .unwrap();
+    let delegation = lotus_auth::delegate(
+        device,
+        named,
+        filer_proto::ALPN,
+        lotus_auth::TTL,
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    write_frame(
+        &mut send,
+        &Hello {
+            volume: scratch(),
+            delegation,
+        },
+    )
+    .await
+    .unwrap();
     match timeout(GRACE, read_frame::<Welcome, _>(&mut recv))
         .await
         .unwrap()
@@ -327,6 +369,115 @@ async fn a_permitted_client_is_welcomed_at_its_mode_and_others_refused() {
         connect(&stranger, endpoint.id()).await.unwrap_err(),
         Close::NotPermitted
     );
+
+    handle.shutdown().await;
+}
+
+/// Each process of a device has its own endpoint key and a delegation from
+/// the one device key. The processes connect at the same time, and do not
+/// take each other's traffic.
+#[tokio::test]
+async fn two_processes_of_one_device_connect_at_once() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let endpoint = endpoint(&network, secret(1)).await;
+    let device = DeviceKey::from_secret(secret(2));
+    let first = client_endpoint(&network, 20).await;
+    let second = client_endpoint(&network, 21).await;
+
+    list(&daemon, None).await;
+    let handle = filer(&daemon, &endpoint).spawn();
+    standing(&handle, |s| *s == Standing::Published).await;
+    permit(&daemon, "laptop", device.id().public(), "rw").await;
+    sees(&handle, device.id().public(), Some(Mode::ReadWrite)).await;
+
+    let one = Session::new(
+        first.clone(),
+        device.clone(),
+        scratch(),
+        EndpointAddr::new(endpoint.id()),
+    );
+    let two = Session::new(
+        second.clone(),
+        device,
+        scratch(),
+        EndpointAddr::new(endpoint.id()),
+    );
+    let (a, b) = tokio::join!(one.connect(), two.connect());
+    assert_eq!((a.unwrap(), b.unwrap()), (Mode::ReadWrite, Mode::ReadWrite));
+
+    std::fs::write(daemon.volume.path().join("shared"), b"both see this").unwrap();
+    let (a, b) = tokio::join!(one.walk("shared"), two.walk("shared"));
+    assert_eq!(a.unwrap().node, b.unwrap().node);
+
+    handle.shutdown().await;
+}
+
+/// A delegation names the endpoint that may present it. Another endpoint
+/// that presents a copy is refused.
+#[tokio::test]
+async fn a_delegation_presented_by_another_endpoint_is_refused() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let endpoint = endpoint(&network, secret(1)).await;
+    let device = DeviceKey::from_secret(secret(2));
+    let owner = client_endpoint(&network, 20).await;
+    let thief = client_endpoint(&network, 21).await;
+
+    list(&daemon, None).await;
+    let handle = filer(&daemon, &endpoint).spawn();
+    standing(&handle, |s| *s == Standing::Published).await;
+    permit(&daemon, "laptop", device.id().public(), "rw").await;
+    sees(&handle, device.id().public(), Some(Mode::ReadWrite)).await;
+
+    assert_eq!(
+        connect_as(&thief, &device, owner.id(), endpoint.id())
+            .await
+            .unwrap_err(),
+        Close::NotPermitted
+    );
+    let (_conn, welcome) = connect_as(&owner, &device, owner.id(), endpoint.id())
+        .await
+        .unwrap();
+    assert_eq!(welcome.mode, Mode::ReadWrite);
+
+    handle.shutdown().await;
+}
+
+/// While lotusd is down, the filer judges by the last state it read: it
+/// keeps its clients and admits new ones that the ledger permitted.
+#[tokio::test]
+async fn a_filer_admits_by_the_last_known_ledger_while_lotusd_is_down() {
+    let daemon = daemon().await;
+    let network = TestNetwork::new();
+    let endpoint = endpoint(&network, secret(1)).await;
+    let client = client_endpoint(&network, 2).await;
+    let stranger = client_endpoint(&network, 3).await;
+
+    list(&daemon, None).await;
+    let handle = filer(&daemon, &endpoint).spawn();
+    standing(&handle, |s| *s == Standing::Published).await;
+    permit(&daemon, "laptop", client.id(), "rw").await;
+    sees(&handle, client.id(), Some(Mode::ReadWrite)).await;
+    let (kept, _) = connect(&client, endpoint.id()).await.unwrap();
+
+    let _stopped = daemon.stop().await;
+    let mut view = handle.view();
+    timeout(
+        GRACE,
+        view.wait_for(|view| !view.is_fresh() && view.get().is_some()),
+    )
+    .await
+    .expect("the filer notices the daemon is gone")
+    .unwrap();
+
+    let (_conn, welcome) = connect(&client, endpoint.id()).await.unwrap();
+    assert_eq!(welcome.mode, Mode::ReadWrite);
+    assert_eq!(
+        connect(&stranger, endpoint.id()).await.unwrap_err(),
+        Close::NotPermitted
+    );
+    assert!(kept.close_reason().is_none());
 
     handle.shutdown().await;
 }
@@ -596,9 +747,15 @@ async fn operations_run_side_by_side_on_one_connection() {
     handle.shutdown().await;
 }
 
-/// A session from `from` for `scratch` on the filer at `to`.
+/// A session from `from` for `scratch` on the filer at `to`, as the device
+/// of `from`.
 fn session(from: &Endpoint, to: EndpointId) -> Session {
-    Session::new(from.clone(), scratch(), EndpointAddr::new(to))
+    Session::new(
+        from.clone(),
+        device_of(from),
+        scratch(),
+        EndpointAddr::new(to),
+    )
 }
 
 #[tokio::test]

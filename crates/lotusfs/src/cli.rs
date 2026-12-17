@@ -18,7 +18,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use filer_client::{
-    CopyError, Relay, Session, TicketError, key,
+    CopyError, DeviceKey, Session, TicketError,
     push::{self, DIR_MODE, Plan, Segments, spelled},
 };
 use filer_ledger::{ClientName, Ledger, Volume};
@@ -30,7 +30,9 @@ use filer_proto::{
     },
 };
 use futures::TryStreamExt;
-use iroh::{Endpoint, SecretKey, endpoint::presets, tls::CaTlsConfig};
+use iroh::{Endpoint, endpoint::presets, tls::CaTlsConfig};
+use lotus_auth::{DeviceId, KeyError};
+use service_runtime::Relay;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::report::{
@@ -38,10 +40,10 @@ use crate::report::{
     Pushed, Removed, Report, Step, TicketFor,
 };
 
-/// The default directory for the client key, in the state directory of the user.
+/// The default directory for the device key, in the state directory of the user.
 const STATE_DIR_NAME: &str = "iroh-lotus-fs";
 
-/// The file that contains the endpoint key of the client, in its state directory.
+/// The file that contains the device key of the client, in its state directory.
 const SECRET_FILENAME: &str = "client-secret";
 
 #[derive(Debug, Parser)]
@@ -51,15 +53,16 @@ pub struct Cli {
     #[command(subcommand)]
     command: Command,
 
-    /// The directory for the endpoint key of the client (default:
+    /// The directory for the device key of the client (default:
     /// iroh-lotus-fs in the state directory of the user, or in the local data
     /// directory if the platform has no state directory)
     #[arg(long, env = "LOTUS_FS_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
 
     /// The relays that the iroh endpoint uses: `none` (direct connections
-    /// only), `n0` (the n0 public relay network), or the http(s) URL of your
-    /// own relay server
+    /// only), `n0` (the n0 public relay network), `ledger` (the relays in the
+    /// ledger of the local lotusd), or the http(s) URL of your own relay
+    /// server
     #[arg(long, env = "LOTUS_FS_RELAY", default_value_t = Relay::N0, global = true)]
     relay: Relay,
 
@@ -87,18 +90,19 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Prints the endpoint id of this client. Creates its key if necessary
+    /// Prints the device id of this client. Creates its key if necessary
     #[command(
-        long_about = "Prints this client's endpoint id, creating its key if need be.\n\n\
+        long_about = "Prints this client's device id, creating its key if need be.\n\n\
         The id is all a filer knows a client by: an operator lists it under \
         the volume's `allowed_clients` in the ledger, with the mode it may \
-        have."
+        have. Each command connects from a fresh endpoint that the device key \
+        vouches for, so any number of commands and mounts run at once."
     )]
     Id,
     /// Gives this client access to a volume, in the ledger of the local lotusd
     #[command(
         long_about = "Allows this client on a volume, in the ledger of the lotusd beside it.\n\n\
-        Lists this client's endpoint id under the volume's `allowed_clients`, \
+        Lists this client's device id under the volume's `allowed_clients`, \
         as an operator would, under --name. A client listed already keeps its \
         names and is given --mode under each. The filer sees the change once \
         the ledger reaches its node, which may take a moment."
@@ -307,7 +311,7 @@ pub enum Error {
     #[error("no state directory found; pass --state-dir to set one")]
     NoStateDir,
     #[error(transparent)]
-    Key(#[from] key::KeyError),
+    Key(#[from] KeyError),
     #[error("binding the endpoint")]
     Bind(#[source] iroh::endpoint::BindError),
     #[error(transparent)]
@@ -417,28 +421,29 @@ impl Error {
     }
 }
 
-/// The key in the state directory of `cli`. It is created there on first use.
-async fn secret_key(cli: &Cli) -> Result<SecretKey, Error> {
+/// The device key in the state directory of `cli`. It is created there on
+/// first use.
+pub fn device(cli: &Cli) -> Result<DeviceKey, Error> {
     let state_dir = cli
         .state_dir
         .clone()
         .or_else(|| dirs::state_dir().map(|dir| dir.join(STATE_DIR_NAME)))
         .or_else(|| dirs::data_local_dir().map(|dir| dir.join(STATE_DIR_NAME)))
         .ok_or(Error::NoStateDir)?;
-    Ok(key::load_or_create(&state_dir.join(SECRET_FILENAME)).await?)
+    Ok(DeviceKey::load_or_create(&state_dir.join(SECRET_FILENAME))?)
 }
 
-/// The endpoint from which the command dials. The key in the state directory
-/// of `cli` identifies it. The key is created there on first use.
+/// An endpoint from which the command dials, with a fresh key that lives in
+/// memory only. Its connections speak for the [`device`] of `cli`.
 pub async fn endpoint(cli: &Cli) -> Result<Endpoint, Error> {
-    bind(&cli.relay, secret_key(cli).await?).await
+    bind(&cli.relay).await
 }
 
-async fn bind(relay: &Relay, secret: SecretKey) -> Result<Endpoint, Error> {
+async fn bind(relay: &Relay) -> Result<Endpoint, Error> {
     Endpoint::builder(presets::Minimal)
         .ca_tls_config(CaTlsConfig::system())
         .relay_mode(relay.mode())
-        .secret_key(secret)
+        .secret_key(lotus_auth::endpoint_key())
         .bind()
         .await
         .map_err(Error::Bind)
@@ -452,22 +457,19 @@ pub async fn execute(
     out: &mut impl Write,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
-    // Only an op binds an endpoint. If this command binds an endpoint with
-    // the key of a running client, the new endpoint takes the traffic of
-    // that client.
-    let secret = secret_key(&cli).await?;
+    let device = device(&cli)?;
     let format = cli.format();
     let lotus_state_dir = cli.lotus_state_dir;
     let ledger = || Ledger::in_state_dir(lotus_state_dir.clone());
     let op = match cli.command {
         Command::Id => {
             let id = Identity {
-                endpoint_id: secret.public().to_z32(),
+                device: device.id().to_z32(),
             };
             return show(out, format, &id);
         }
         Command::Enroll(args) => {
-            let enrolled = enroll(&ledger()?, secret.public(), args).await?;
+            let enrolled = enroll(&ledger()?, device.id(), args).await?;
             return show(out, format, &enrolled);
         }
         Command::Ticket(args) => {
@@ -481,8 +483,22 @@ pub async fn execute(
         Command::Op(op) => op,
     };
 
-    let endpoint = bind(&cli.relay, secret).await?;
-    let session = |volume: Volume| volume.session(endpoint.clone(), ledger);
+    let endpoint = bind(&cli.relay).await?;
+    let relays_cancel = tokio_util::sync::CancellationToken::new();
+    let relays = match &cli.relay {
+        Relay::Ledger => {
+            service_runtime::relays::start(
+                &cli.relay,
+                ledger()?.client(),
+                &endpoint,
+                Some(device.clone()),
+                &relays_cancel,
+            )
+            .await
+        }
+        _ => None,
+    };
+    let session = |volume: Volume| volume.session(endpoint.clone(), device.clone(), ledger);
     let done = async {
         match op {
             Op::Ls(args) => show(out, format, &ls(session(args.volume)?, &args.path).await?),
@@ -553,6 +569,13 @@ pub async fn execute(
         }
     }
     .await;
+    relays_cancel.cancel();
+    if let Some(relays) = relays
+        && let Err(e) = relays.await
+        && e.is_panic()
+    {
+        std::panic::resume_unwind(e.into_panic());
+    }
     endpoint.close().await;
     done
 }
@@ -562,11 +585,7 @@ fn show(out: &mut impl Write, format: Format, report: &impl Report) -> Result<()
     report::emit(out, format, report).map_err(Error::Output)
 }
 
-async fn enroll(
-    ledger: &Ledger,
-    id: iroh::EndpointId,
-    args: EnrollArgs,
-) -> Result<Enrollment, Error> {
+async fn enroll(ledger: &Ledger, id: DeviceId, args: EnrollArgs) -> Result<Enrollment, Error> {
     let name = args
         .name
         .or_else(|| ClientName::of_host(""))

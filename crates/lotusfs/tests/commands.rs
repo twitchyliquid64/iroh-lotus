@@ -15,7 +15,7 @@ use std::{
 
 use clap::Parser;
 use filer_client::{
-    Session, Ticket,
+    DeviceKey, Session, Ticket,
     proto::{
         Close, VolumeName,
         fs::{Create, Errno, Kind, Lookup, MAX_IO_LEN, Mkdir, Request, Unlink},
@@ -181,7 +181,12 @@ impl World {
         Filer { stop, task }
     }
 
-    /// The endpoint id of this client, as `lotusfs id` prints it.
+    /// The device key of this client, as `lotusfs` keeps it.
+    fn device(&self) -> DeviceKey {
+        lotusfs::cli::device(&self.lotusfs_cli(&["id"])).unwrap()
+    }
+
+    /// The device id of this client, as `lotusfs id` prints it.
     async fn client_id(&self) -> String {
         self.lotusfs(&["id"]).await.unwrap().trim().to_owned()
     }
@@ -190,7 +195,7 @@ impl World {
     /// operator does.
     async fn permit(&self, mode: &str) {
         let client = Value::from_iter([
-            ("endpoint_id", self.client_id().await),
+            ("device", self.client_id().await),
             ("mode", mode.to_owned()),
         ]);
         let written = self
@@ -212,7 +217,7 @@ impl World {
         let listed = |ticket: &str| {
             ticket
                 .parse::<Ticket>()
-                .is_ok_and(|ticket| !ticket.filer.is_empty())
+                .is_ok_and(|ticket| !ticket.server.is_empty())
         };
         eventually(async || {
             self.filerd(&["ticket", "scratch"])
@@ -270,10 +275,11 @@ fn scratch() -> VolumeName {
     VolumeName::try_new("scratch").unwrap()
 }
 
-/// A session for the volume that `ticket` names, at the address in the ticket.
-fn ticket_session(endpoint: &iroh::Endpoint, ticket: &str) -> Session {
+/// A session for the volume that `ticket` names, at the address in the
+/// ticket, as `device`.
+fn ticket_session(endpoint: &iroh::Endpoint, device: DeviceKey, ticket: &str) -> Session {
     let ticket: Ticket = ticket.parse().unwrap();
-    Session::new(endpoint.clone(), ticket.volume, ticket.filer)
+    Session::new(endpoint.clone(), device, ticket.name, ticket.server)
 }
 
 fn name(text: &str) -> filer_client::proto::fs::Name {
@@ -1006,7 +1012,7 @@ async fn every_command_reports_in_json_when_asked() {
     let run = async |args: &[&str]| parse(world.lotusfs(args).await.unwrap());
 
     let id = run(&["id", "--json"]).await;
-    assert_eq!(id, json!({"endpoint_id": world.client_id().await}));
+    assert_eq!(id, json!({"device": world.client_id().await}));
 
     let made = run(&["mkdir", "--json", &ticket, "-p", "docs/a"]).await;
     assert_eq!(
@@ -1191,7 +1197,7 @@ async fn a_push_makes_the_symlinks_and_directory_modes_of_its_plan() {
     let endpoint = lotusfs::cli::endpoint(&world.lotusfs_cli(&["id"]))
         .await
         .unwrap();
-    let session = ticket_session(&endpoint, &ticket);
+    let session = ticket_session(&endpoint, world.device(), &ticket);
     let at = |path: &str| -> Vec<Name> {
         path.split('/')
             .map(|name| Name::try_new(name).unwrap())
@@ -1291,7 +1297,7 @@ async fn the_fuse_layer_works_a_volume_through_a_filer_restart() {
     let endpoint = lotusfs::cli::endpoint(&world.lotusfs_cli(&["id"]))
         .await
         .unwrap();
-    let session = Arc::new(ticket_session(&endpoint, &ticket));
+    let session = Arc::new(ticket_session(&endpoint, world.device(), &ticket));
     let volume = Volume::new(session, (1000, 1000));
     let mkdir = |parent, name| {
         Request::Mkdir(Mkdir {
@@ -1417,7 +1423,10 @@ async fn narrowing_a_client_in_the_ledger_stops_its_writes() {
     let endpoint = lotusfs::cli::endpoint(&world.lotusfs_cli(&["id"]))
         .await
         .unwrap();
-    let volume = Volume::new(Arc::new(ticket_session(&endpoint, &ticket)), (1000, 1000));
+    let volume = Volume::new(
+        Arc::new(ticket_session(&endpoint, world.device(), &ticket)),
+        (1000, 1000),
+    );
     let lookup = |parent, name| Request::Lookup(Lookup { parent, name });
     let seed = volume.entry(ROOT, name("seed.txt"), lookup).await.unwrap();
     volume
@@ -1513,7 +1522,7 @@ async fn a_client_beside_lotusd_enrolls_itself_and_names_the_volume() {
     );
 
     // An enroll does not take a name that is listed for another client.
-    let other = iroh::SecretKey::from_bytes(&[9; 32]).public();
+    let other = DeviceKey::from_secret(iroh::SecretKey::from_bytes(&[9; 32])).id();
     world
         .ledger
         .set(
@@ -1550,7 +1559,7 @@ async fn a_named_volume_follows_its_filer_to_a_new_address() {
         .await
         .unwrap();
     let ledger = Ledger::new(world.ledger.clone());
-    let session = Session::new(endpoint.clone(), scratch(), ledger.clone());
+    let session = Session::new(endpoint.clone(), world.device(), scratch(), ledger.clone());
     session.walk("seed.txt").await.unwrap();
 
     // The filer starts again at a different address, and writes the address
@@ -1560,7 +1569,7 @@ async fn a_named_volume_follows_its_filer_to_a_new_address() {
     let filer = world.start_filer_on(moved);
     eventually(async || {
         ledger
-            .filer(&scratch())
+            .server(&scratch())
             .await
             .ok()
             .filter(|addr| addr.ip_addrs().any(|ip| ip.port() == moved))
@@ -1572,6 +1581,42 @@ async fn a_named_volume_follows_its_filer_to_a_new_address() {
         .unwrap()
         .unwrap();
     assert_eq!(found.size, 4);
+
+    filer.stop().await;
+    endpoint.close().await;
+}
+
+/// Each command connects from its own fresh endpoint with a delegation from
+/// the one device key. Thus a mount and a put run at once, and neither takes
+/// the traffic of the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_and_a_put_of_one_device_run_at_once() {
+    let world = World::new().await;
+    std::fs::write(world.volume.path().join("seed.txt"), b"seed").unwrap();
+    let filer = world.start_filer();
+    let ticket = world.ticket().await;
+    world.permit("rw").await;
+    world.admitted(&["ls", &ticket]).await;
+
+    let endpoint = lotusfs::cli::endpoint(&world.lotusfs_cli(&["id"]))
+        .await
+        .unwrap();
+    let mounted = ticket_session(&endpoint, world.device(), &ticket);
+    mounted.walk("seed.txt").await.unwrap();
+
+    let args = ["put", ticket.as_str(), "both.txt"];
+    let (put, walked) = tokio::join!(
+        world.lotusfs_fed(&args, b"at once"),
+        mounted.walk("seed.txt"),
+    );
+    put.unwrap();
+    walked.unwrap();
+
+    let found = timeout(GRACE, mounted.walk("both.txt"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.size, 7);
 
     filer.stop().await;
     endpoint.close().await;

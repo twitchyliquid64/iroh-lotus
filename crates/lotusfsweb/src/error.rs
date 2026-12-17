@@ -72,7 +72,7 @@ impl Error {
     }
 
     /// Whether the filer refused this client access to the volume. To fix
-    /// this, list the endpoint id of the client in the ledger.
+    /// this, list the device id of the client in the ledger.
     pub fn is_not_permitted(&self) -> bool {
         match self {
             Error::Filer(filer_client::Error::Refused(Close::NotPermitted | Close::Revoked)) => {

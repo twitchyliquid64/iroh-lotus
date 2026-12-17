@@ -1,0 +1,32 @@
+[package]
+name = "service-ledger"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+cbor2.workspace = true
+data-encoding.workspace = true
+iroh.workspace = true
+nutype.workspace = true
+rustix = { workspace = true, features = ["system"] }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+# Our crates
+lotus-auth.workspace = true
+lotus-sdk = { workspace = true, optional = true }
+wire = { workspace = true, features = ["iroh"] }
+
+[features]
+# Access to a namespace through the control socket of a lotusd. Off for a
+# client that is not near a cluster.
+sdk = ["dep:lotus-sdk"]
+
+[dev-dependencies]
+schema.workspace = true
+tempfile.workspace = true

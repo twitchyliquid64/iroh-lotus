@@ -32,6 +32,8 @@ use tokio::{
     time::timeout,
 };
 
+use lotus_auth::{AuthError, DeviceKey};
+
 use crate::{Locate, LocateError};
 
 /// The time the filer has to send its close reason after it closes the connection.
@@ -42,6 +44,8 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 pub enum Error {
     #[error("finding the filer")]
     Locate(#[source] LocateError),
+    #[error("signing the delegation for the connection")]
+    Delegate(#[source] AuthError),
     #[error("connecting to the filer")]
     Connect(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The filer closed the connection, with this reason.
@@ -144,6 +148,7 @@ struct Cut {
 #[derive(Debug)]
 pub struct Session {
     endpoint: Endpoint,
+    device: DeviceKey,
     volume: VolumeName,
     locate: Box<dyn Locate>,
     /// The current connection and its welcome. It is `None` before the first
@@ -153,11 +158,18 @@ pub struct Session {
 
 impl Session {
     /// A session for `volume`. It dials from `endpoint` to the filer address
-    /// that `locate` gives. It does not dial until a connection is necessary.
-    /// See [`connect`](Self::connect).
-    pub fn new(endpoint: Endpoint, volume: VolumeName, locate: impl Locate + 'static) -> Self {
+    /// that `locate` gives, and speaks for `device`: each connection carries
+    /// a fresh delegation from `device` to `endpoint`. It does not dial until
+    /// a connection is necessary. See [`connect`](Self::connect).
+    pub fn new(
+        endpoint: Endpoint,
+        device: DeviceKey,
+        volume: VolumeName,
+        locate: impl Locate + 'static,
+    ) -> Self {
         Self {
             endpoint,
+            device,
             volume,
             locate: Box::new(locate),
             link: Mutex::new(None),
@@ -204,9 +216,7 @@ impl Session {
         {
             return Ok((link.clone(), *welcome));
         }
-        let filer = self
-            .locate
-            .locate(&self.volume)
+        let filer = service_ledger::Locate::locate(&*self.locate, &self.volume)
             .await
             .map_err(Error::Locate)?;
         // The filer selects the first ALPN that it supports. An older filer selects plain.
@@ -221,7 +231,18 @@ impl Session {
             .await
             .map_err(|e| Error::Connect(Box::new(e)))?;
         let link = Link::new(conn).map_err(|e| Error::Connect(Box::new(e)))?;
-        let welcome = Self::greet(&link, &self.volume).await?;
+        let hello = Hello {
+            volume: self.volume.clone(),
+            delegation: lotus_auth::delegate(
+                &self.device,
+                self.endpoint.id(),
+                link.framing().alpn(),
+                lotus_auth::TTL,
+                std::time::SystemTime::now(),
+            )
+            .map_err(Error::Delegate)?,
+        };
+        let welcome = Self::greet(&link, &hello).await?;
         tracing::debug!(
             volume = %self.volume,
             mode = %welcome.mode,
@@ -233,19 +254,12 @@ impl Session {
         Ok((link, welcome))
     }
 
-    /// Sends the volume name and reads the welcome from the filer.
-    async fn greet(link: &Link, volume: &VolumeName) -> Result<Welcome, Error> {
+    /// Sends the hello and reads the welcome from the filer.
+    async fn greet(link: &Link, hello: &Hello) -> Result<Welcome, Error> {
         let conn = link.connection();
         let greeted = async {
             let (mut send, mut recv) = link.open().await.map_err(lost)?;
-            write_frame(
-                &mut send,
-                &Hello {
-                    volume: volume.clone(),
-                },
-            )
-            .await
-            .map_err(Error::Frame)?;
+            write_frame(&mut send, hello).await.map_err(Error::Frame)?;
             send.finish()
                 .await
                 .map_err(|e| Error::Frame(FrameError::Io(e)))?;
@@ -386,7 +400,6 @@ impl Session {
     /// What the filer has at the destination of each of `offers`, in the
     /// same order. A maximum of [`MAX_OFFERS`](filer_proto::push::MAX_OFFERS).
     pub async fn offers(&self, offers: Vec<Offer>) -> Result<Vec<Verdict>, Error> {
-        self.require(1).await?;
         let count = offers.len();
         match self.call(Request::Offers(Offers { offers })).await? {
             Reply::Offers(response) if response.verdicts.len() == count => Ok(response.verdicts),
@@ -410,7 +423,6 @@ impl Session {
         R: AsyncRead + Unpin,
         Opening: Future<Output = io::Result<R>>,
     {
-        self.require(1).await?;
         let reply = match self.attempt_put(&put, &open).await {
             Err(PutCut::Cut(error)) => {
                 tracing::debug!(%error, "putting again on a fresh connection");

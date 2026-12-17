@@ -4,12 +4,14 @@
 use core::fmt;
 use std::{
     collections::BTreeMap,
+    net::SocketAddr,
     num::NonZeroU32,
     ops::ControlFlow,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, Watcher};
 use lotusd_rpc as rpc;
 use state::Insert;
 use storage::{LogEntry, NodeKind, StoredAt, ValueMeta};
@@ -35,6 +37,7 @@ use crate::{
     ip_family::IpFamily,
     peer_egress::{PeerEgress, PeerEgressHandle, PeerState, PeerStatus, Route},
     peer_ingress::{PeerIngress, PeerIngressHandle},
+    relay_follow,
 };
 
 /// The maximum time that an invite is valid. A token is a bearer secret.
@@ -241,7 +244,17 @@ pub struct Server {
     endpoint: Option<Endpoint>,
     peer_connection_limit: Option<usize>,
     advertise_settle: Option<Duration>,
+    advertise: Arc<[SocketAddr]>,
+    ledger_relays: bool,
     keep_envelopes: NonZeroU32,
+}
+
+/// The address of `endpoint`, with the `advertise` addresses added to its
+/// direct addresses.
+fn advertised(addr: EndpointAddr, advertise: &[SocketAddr]) -> EndpointAddr {
+    advertise
+        .iter()
+        .fold(addr, |addr, ip| addr.with_ip_addr(*ip))
 }
 
 impl Server {
@@ -252,6 +265,8 @@ impl Server {
             endpoint: None,
             peer_connection_limit: None,
             advertise_settle: None,
+            advertise: Arc::from([]),
+            ledger_relays: false,
             keep_envelopes: DEFAULT_KEEP_ENVELOPES,
         })
     }
@@ -282,6 +297,22 @@ impl Server {
         self
     }
 
+    /// Adds `addrs` to the direct addresses of this node, in its ledger
+    /// listing, its invites and its status. They are addresses where an
+    /// operator knows the node is reachable, such as a forwarded port, that
+    /// the endpoint cannot find by itself.
+    pub fn with_advertise(mut self, addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
+        self.advertise = addrs.into_iter().collect();
+        self
+    }
+
+    /// Keeps the relays of the endpoint the same as `relays.servers` in the
+    /// ledger. The endpoint must be bound with no relays of its own.
+    pub fn with_ledger_relays(mut self) -> Self {
+        self.ledger_relays = true;
+        self
+    }
+
     /// Sets the number of newest envelopes that compaction keeps, whatever
     /// their age. Overrides [`DEFAULT_KEEP_ENVELOPES`]. The min-keep-minutes
     /// floor of the ledger always applies. This setting can only keep more.
@@ -303,6 +334,8 @@ impl Server {
             endpoint,
             peer_connection_limit,
             advertise_settle,
+            advertise,
+            ledger_relays,
             keep_envelopes,
         } = self;
         let (hnd_tx, mut hnd_recv) = mpsc::channel(8);
@@ -324,7 +357,9 @@ impl Server {
             .clone()
             .map(|ep| PeerEgress::new(ep, weak.clone(), core.key_id()).spawn(&core));
         let publisher = endpoint.as_ref().map(|ep| {
-            let publisher = AddrPublish::new(ep.watch_addr(), weak.clone(), core.key_id());
+            let extra = Arc::clone(&advertise);
+            let addr = ep.watch_addr().map(move |addr| advertised(addr, &extra));
+            let publisher = AddrPublish::new(addr, weak.clone(), core.key_id());
             match advertise_settle {
                 Some(settle) => publisher.with_settle(settle),
                 None => publisher,
@@ -332,12 +367,19 @@ impl Server {
             .spawn(&core)
         });
 
+        let relays = endpoint
+            .as_ref()
+            .filter(|_| ledger_relays)
+            .map(|ep| relay_follow::spawn(ep.clone(), weak.clone(), &core));
+
         let join_hnd = tokio::spawn(async move {
             let mut peers = Peers {
                 ingress,
                 egress,
                 publisher,
                 endpoint,
+                advertise,
+                relays,
             };
             let mut invites = Invites::default();
             let mut compact = tokio::time::interval(COMPACT_INTERVAL);
@@ -427,7 +469,7 @@ impl Server {
             ServerMsg::Peers(r) => r.handle(peers.statuses()).await,
             ServerMsg::Identity(r) => r.respond(Ok(Identity {
                 node: core.key_id(),
-                endpoint: peers.endpoint.as_ref().map(Endpoint::addr),
+                endpoint: peers.addr(),
                 ip_family: peers.endpoint.as_ref().and_then(IpFamily::of),
             })),
             ServerMsg::Read(read, r) => r.respond(
@@ -511,11 +553,7 @@ impl Server {
         weight: u32,
         ttl: Duration,
     ) -> Result<Issued, InviteError> {
-        let endpoint = peers
-            .endpoint
-            .as_ref()
-            .map(Endpoint::addr)
-            .ok_or(InviteError::NoEndpoint)?;
+        let endpoint = peers.addr().ok_or(InviteError::NoEndpoint)?;
         core.signs_alone()
             .map_err(InviteError::Chain)?
             .map_err(InviteError::CannotSignAlone)?;
@@ -626,9 +664,18 @@ struct Peers {
     egress: Option<PeerEgressHandle>,
     publisher: Option<AddrPublishHandle>,
     endpoint: Option<Endpoint>,
+    advertise: Arc<[SocketAddr]>,
+    relays: Option<JoinHandle<()>>,
 }
 
 impl Peers {
+    /// The address of the endpoint, with the advertised addresses.
+    fn addr(&self) -> Option<EndpointAddr> {
+        self.endpoint
+            .as_ref()
+            .map(|ep| advertised(ep.addr(), &self.advertise))
+    }
+
     /// The number of connected peers. Zero if there is no endpoint.
     async fn connections(&self) -> Result<usize, ()> {
         match &self.ingress {
@@ -657,6 +704,9 @@ impl Peers {
     /// Stops the actors, then closes the endpoint. Keep this order: if the
     /// endpoint closes first, the actors lose it while they still use it.
     async fn close(&mut self) {
+        if let Some(relays) = self.relays.take() {
+            relays.abort();
+        }
         if let Some(publisher) = self.publisher.take() {
             publisher.shutdown().await;
         }

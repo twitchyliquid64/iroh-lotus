@@ -1,0 +1,26 @@
+[package]
+name = "service-runtime"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iroh.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+# Our crates
+lotus-auth.workspace = true
+lotus-sdk.workspace = true
+relay-ledger = { workspace = true, features = ["sdk"] }
+service-ledger = { workspace = true, features = ["sdk"] }
+wire = { workspace = true, features = ["iroh"] }
+
+[dev-dependencies]
+iroh = { workspace = true, features = ["test-utils", "unstable-custom-transports"] }
+lotusd.workspace = true
+tempfile.workspace = true

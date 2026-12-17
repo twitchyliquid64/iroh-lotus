@@ -4,6 +4,10 @@ members = [
     "crates/filer-ledger",
     "crates/filer-proto",
     "crates/filerd",
+    "crates/git-proto",
+    "crates/gitd",
+    "crates/lotus-auth",
+    "crates/lotus-git",
     "crates/lotus-sdk",
     "crates/lotusctl",
     "crates/lotusd",
@@ -11,8 +15,12 @@ members = [
     "crates/lotusfsweb",
     "crates/lotusd-rpc",
     "crates/lotusweb",
+    "crates/relay-ledger",
+    "crates/relayd",
     "crates/render",
     "crates/schema",
+    "crates/service-ledger",
+    "crates/service-runtime",
     "crates/state",
     "crates/storage",
     "crates/sync",
@@ -61,6 +69,9 @@ ed25519-zebra = "5.0"
 # is spoken directly and `fusermount3` does the mounting.
 fuser = { version = "0.19", default-features = false }
 iroh = { version = "1.7", features = ["platform-verifier"] }
+# The key types alone, for crates that name endpoints but run none.
+iroh-relay = { version = "1.7", default-features = false }
+iroh-base = { version = "1.7", default-features = false, features = ["key"] }
 # Compile-time HTML templates for lotusweb; `axum` makes a rendered page a response.
 # errno values for the FUSE mount's replies.
 libc = "0.2"
@@ -80,9 +91,12 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 # File contents as CBOR byte strings rather than arrays of integers.
 serde_bytes = "0.11"
 serde_json = "1.0"
+rustls = { version = "0.23", default-features = false }
 tempfile = "3.27"
 thiserror = "2.0"
 thunderdome = "0.6"
+# The configuration file of lotus-git.
+toml = "1.2"
 tokio = { version = "1.54", features = ["full"] }
 tokio-stream = "0.1"
 # `ServiceExt::oneshot`, to drive a router in tests without a socket.
@@ -96,12 +110,19 @@ filer-client = { path = "crates/filer-client" }
 filer-ledger = { path = "crates/filer-ledger" }
 filer-proto = { path = "crates/filer-proto" }
 filerd = { path = "crates/filerd" }
+git-proto = { path = "crates/git-proto" }
+gitd = { path = "crates/gitd" }
+lotus-auth = { path = "crates/lotus-auth" }
+lotus-git = { path = "crates/lotus-git" }
 lotus-sdk = { path = "crates/lotus-sdk" }
 lotusd = { path = "crates/lotusd" }
 lotusd-rpc = { path = "crates/lotusd-rpc" }
 lotusweb = { path = "crates/lotusweb" }
 render = { path = "crates/render" }
 schema = { path = "crates/schema" }
+service-ledger = { path = "crates/service-ledger" }
+relay-ledger = { path = "crates/relay-ledger" }
+service-runtime = { path = "crates/service-runtime" }
 state = { path = "crates/state" }
 # No backend by default: `schema` wants the value helpers alone, and a member
 # cannot switch off defaults the workspace leaves on. Whoever opens a store

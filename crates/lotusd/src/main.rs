@@ -86,6 +86,18 @@ struct RunArgs {
     /// setting can only keep more envelopes.
     #[arg(long, env = "LOTUS_KEEP_ENVELOPES", default_value_t = lotusd::DEFAULT_KEEP_ENVELOPES)]
     keep_envelopes: std::num::NonZeroU32,
+
+    /// A direct address where this node is reachable that the endpoint
+    /// cannot find itself, such as a forwarded port on a public address.
+    /// It goes into the ledger listing of this node and into its invites.
+    /// Repeat for more addresses, or separate them with commas
+    #[arg(
+        long,
+        env = "LOTUS_ADVERTISE",
+        value_name = "IP:PORT",
+        value_delimiter = ','
+    )]
+    advertise: Vec<SocketAddr>,
 }
 
 /// The arguments for the completions subcommand.
@@ -133,8 +145,9 @@ pub struct GlobalArgs {
     state_dir: Option<PathBuf>,
 
     /// The relays that the iroh endpoint uses: `none` (direct connections
-    /// only), `n0` (the n0 public relay network), or the http(s) URL of a
-    /// relay server that you run
+    /// only), `n0` (the n0 public relay network), `ledger` (the relays that
+    /// `relays.servers` in the ledger lists), or the http(s) URL of a relay
+    /// server that you run
     ///
     /// Relays carry traffic. `--addr-discovery` controls whether other
     /// nodes can find this node. With relays on, this node registers with a
@@ -203,7 +216,7 @@ impl GlobalArgs {
                 // only route to this node, so publish them.
                 let publisher = match self.relay {
                     Relay::None => PkarrPublisher::n0_dns().addr_filter(AddrFilter::unfiltered()),
-                    Relay::N0 | Relay::Url(_) => PkarrPublisher::n0_dns(),
+                    Relay::N0 | Relay::Url(_) | Relay::Ledger => PkarrPublisher::n0_dns(),
                 };
                 builder
                     .address_lookup(publisher)
@@ -388,12 +401,15 @@ async fn async_main() -> Result<(), MainError> {
             .await
             .map_err(MainError::Bind)?;
 
-        let (serv, join_hnd) = Server::new(core, listener)
+        let serv = Server::new(core, listener)
             .map_err(MainError::Init)?
             .with_endpoint(endpoint)
-            .with_keep_envelopes(run.keep_envelopes)
-            .run()
-            .await;
+            .with_advertise(run.advertise.iter().copied());
+        let serv = match cli.global_args.relay {
+            Relay::Ledger => serv.with_ledger_relays(),
+            _ => serv,
+        };
+        let (serv, join_hnd) = serv.with_keep_envelopes(run.keep_envelopes).run().await;
 
         let mut sig_int = tokio::signal::unix::signal(SignalKind::interrupt()).unwrap();
         sig_int.recv().await;

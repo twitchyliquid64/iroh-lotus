@@ -224,8 +224,9 @@ The filer claims each volume in the ledger when it starts. After that, on any no
 lotusctl get filers                 # the volume, and the filer's endpoint under it
 ```
 
-The filer admits a client by its endpoint id. The id is listed under the volume, with the
-operations that the client can do. On a node of the cluster, a client lists itself through
+The filer admits a client by its device id. The id is listed under the volume, with the
+operations that the client can do. Each command of a client connects from a fresh endpoint
+that its device key vouches for, so a mount and a `put` of one client run at the same time. On a node of the cluster, a client lists itself through
 the local lotusd, and then names the volume. The client finds the filer in the ledger on
 every connection, so it follows a filer that moves:
 
@@ -249,12 +250,13 @@ id. On a node:
 
 ```sh
 lotusfs ticket default                    # the lotusfs1… word; `filerd ticket` prints it too
-lotusctl set filers default.allowed_clients \
-  '{"toms-laptop": {"endpoint_id": "<what lotusfs id printed on the client>", "mode": "rw"}}'
+lotusctl set filers default.allowed_clients.toms-laptop \
+  '{"device": "<what lotusfs id printed on the client>", "mode": "rw"}'
 ```
 
-That command writes the whole map, so also include the clients that are already in it
-(`lotusctl get filers` shows them).
+That command writes one entry, so it does not touch the clients that are already listed. A
+nested write does not make missing parents: if the volume has no `allowed_clients` yet,
+set `default.allowed_clients` to a map that holds the entry.
 
 Then, on the client, use `lotusfs ls lotusfs1… /` and the other commands. A ticket contains
 the address of the filer at the time when the ticket was printed. If the filer moves to
@@ -269,16 +271,17 @@ Important facts about the unit:
   which the ledger lists each volume. If you lose the key, the filer starts again as an
   unknown endpoint. The ledger still names the old endpoint. The new endpoint does not take
   over the volume unless you start it one time with `filerd run --takeover`.
-- **It runs without the daemon, with limits.** When `lotusd` is down, the filer continues
-  to serve its current clients. It admits no new clients, because it cannot read which
-  clients are permitted.
+- **It runs without the daemon.** When `lotusd` is down, the filer judges clients with
+  the last state of the ledger that it read, and logs a warning. A filer that has never
+  read the ledger admits nobody. A client that names a volume finds the filer at the last
+  address that it found in the ledger.
 - **Clients connect directly when possible.** By default, the endpoint binds an ephemeral
   UDP port and falls back to the n0 relays. For direct connections, set `LOTUS_FILER_BIND`
   to a fixed port and open that port.
 
 ## 7. Browse files with `lotusfsweb`
 
-`lotusfsweb` is `lotusfs` as a web page. It is a filer client with its own key, and it
+`lotusfsweb` is `lotusfs` as a web page. It is a filer client with its own device key, and it
 shows every volume that you give it, by name or by ticket. If you give it tickets, it
 connects only to filers over iroh, and to nothing else. Thus it also runs on a host that
 is not a node of the cluster. Install the binary, the unit and its environment file, and
@@ -314,10 +317,10 @@ Then start it:
 
 ```sh
 sudo systemctl enable --now lotusfsweb
-journalctl -u lotusfsweb -n 5       # "serving http://127.0.0.1:8081 … id=<endpoint id>"
+journalctl -u lotusfsweb -n 5       # "serving http://127.0.0.1:8081 … id=<device id>"
 ```
 
-A filer admits it by that endpoint id. The journal line and the home page both show the
+A filer admits it by that device id. The journal line and the home page both show the
 id. Until the id is listed, the page of the volume is a 403 that tells you this. On a node,
 with the drop-in above, lotusfsweb lists itself under the name of this host followed by
 `-web`:
@@ -327,11 +330,11 @@ sudo env LOTUS_FSWEB_STATE_DIR=/var/lib/lotusfsweb LOTUS_STATE_DIR=/var/lib/lotu
   lotusfsweb enroll default --mode rw
 ```
 
-On other hosts, an operator lists it on a node, and writes the whole map as above:
+On other hosts, an operator lists it on a node, as above:
 
 ```sh
-lotusctl set filers default.allowed_clients \
-  '{"web": {"endpoint_id": "<the id it logged>", "mode": "rw"}, …}'
+lotusctl set filers default.allowed_clients.web \
+  '{"device": "<the id it logged>", "mode": "rw"}'
 ```
 
 `mode: ro` makes the page read-only. Everyone who reaches the page reads and writes the

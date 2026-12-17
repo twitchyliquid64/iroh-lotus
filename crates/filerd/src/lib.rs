@@ -13,23 +13,27 @@
 //! A filer serves a volume, or holds a copy of a volume that a different
 //! filer serves ([`Role`]). It serves a copy read-only.
 //!
-//! There are four tasks. They share one copy of the ledger data:
+//! There are four tasks. They share one copy of the ledger data, the last
+//! known good state of the namespace:
 //!
 //!  - The view follows the `filers` namespace ([`View`]).
 //!  - The publisher claims the volumes of the filer and keeps their listed
 //!    addresses current.
 //!  - The gate accepts clients and limits each client to the permission
-//!    that the ledger gives its endpoint id. It does the operations of the
+//!    that the ledger gives its device. It does the operations of the
 //!    clients on the directory of the volume.
 //!  - The mirror copies each volume that the filer serves to the replicas
 //!    of the volume.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use filer_client::Filers;
 use filer_ledger::ClientName;
 use filer_proto::VolumeName;
 use iroh::Endpoint;
 use lotus_sdk::Client;
+pub use service_runtime::{DEFAULT_CONNECTION_LIMIT, DEFAULT_SETTLE, Role, Snapshot, Standing};
+use service_runtime::{Publisher, view::follow_entries};
 use tokio::{sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -42,26 +46,10 @@ pub use filer_ledger as ledger;
 mod mirror;
 pub use mirror::DEFAULT_MIRROR_INTERVAL;
 
-mod publish;
-pub use publish::{DEFAULT_SETTLE, Standing};
-
 mod serve;
-pub use serve::DEFAULT_CONNECTION_LIMIT;
 
-mod view;
-pub use view::View;
-
-/// What a filer does with a volume.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Role {
-    /// The filer serves the volume. The ledger names it in the `endpoint`
-    /// of the volume.
-    Primary,
-    /// The filer holds a copy of the volume, which the filer that serves the
-    /// volume writes. The ledger lists it under this name in the `replicas`
-    /// of the volume.
-    Replica(ClientName),
-}
+/// The ledger data about the volumes: the entries of the `filers` namespace.
+pub type View = service_runtime::View<Filers>;
 
 /// A volume of a filer: its directory, and what the filer does with it.
 #[derive(Debug, Clone)]
@@ -85,7 +73,9 @@ pub struct Filer {
 impl Filer {
     /// A filer that announces itself through the daemon at `client` and
     /// serves on `endpoint`. `endpoint` must be bound with the ALPNs of the
-    /// framings that the filer serves ([`filer_proto::Framing::alpns`]).
+    /// framings that the filer serves ([`filer_proto::Framing::alpns`]). Its
+    /// key is long-lived: the ledger names the filer by its endpoint id. The
+    /// filer is also its own device when it writes to a replica.
     pub fn new(client: Client, endpoint: Endpoint) -> Self {
         Self {
             client,
@@ -149,12 +139,14 @@ impl Filer {
 
     /// Starts the tasks of the filer. Returns the handle that stops the filer.
     pub fn spawn(self) -> FilerHandle {
-        let volumes: Arc<[VolumeName]> = self.volumes.keys().cloned().collect();
         let roles = self
             .volumes
             .iter()
             .map(|(volume, served)| (volume.clone(), served.role.clone()))
             .collect();
+        // The volumes of a filer are fixed, so the sender is dropped and
+        // the publisher never sees a change of them.
+        let (_, roles) = watch::channel(roles);
         let primaries: BTreeMap<VolumeName, Arc<Backing>> = self
             .volumes
             .iter()
@@ -162,21 +154,19 @@ impl Filer {
             .map(|(volume, served)| (volume.clone(), Arc::clone(&served.backing)))
             .collect();
         let cancel = CancellationToken::new();
-        let (view_tx, view) = watch::channel(View::Unreadable);
+        let (view_tx, view) = watch::channel(Snapshot::Unread);
         let (standings_tx, standings) = watch::channel(BTreeMap::new());
 
         let mut tasks = JoinSet::new();
-        tasks.spawn(view::run(
+        tasks.spawn(follow_entries::<Filers>(
             self.client.clone(),
-            Arc::clone(&volumes),
             view_tx,
             cancel.clone(),
         ));
         tasks.spawn(
-            publish::Publisher {
+            Publisher::<Filers, _> {
                 client: self.client,
-                volumes,
-                roles: Arc::new(roles),
+                roles,
                 addr: self.endpoint.watch_addr(),
                 view: view.clone(),
                 settle: self.settle,
@@ -231,7 +221,8 @@ impl FilerHandle {
         self.standings.clone()
     }
 
-    /// The ledger data from the last read by the filer.
+    /// The ledger data from the last read by the filer, kept while the
+    /// ledger cannot be read.
     pub fn view(&self) -> watch::Receiver<View> {
         self.view.clone()
     }

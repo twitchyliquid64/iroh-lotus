@@ -29,6 +29,8 @@ tracing-subscriber.workspace = true
 # Our crates
 filer-client.workspace = true
 filer-ledger.workspace = true
+lotus-auth.workspace = true
+service-runtime.workspace = true
 version.workspace = true
 
 # The tests drive the router against a real filer and a real daemon in-process.

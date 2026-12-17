@@ -1,42 +1,45 @@
-//! The publisher. It claims the volumes of this filer in the ledger. It keeps
-//! the listed address of each volume the same as the current address of the
+//! The publisher. It claims the items of this server in the ledger. It keeps
+//! the listed address of each item the same as the current address of the
 //! endpoint.
 //!
-//! The publisher is the only writer of the `endpoint` field of a volume. In
+//! The publisher is the only writer of the `endpoint` field of an item. In
 //! the same way, the address publisher of `lotusd` is the only writer of the
 //! listing of its node, and the two have the same design. The publisher is
-//! level-triggered. Each wake (a ledger change, or a settled endpoint
-//! address) does one read of the namespace and the writes that make the
-//! namespace correct.
+//! level-triggered. Each wake (a ledger change, a change of the items, or a
+//! settled endpoint address) does one read of the namespace and the writes
+//! that make the namespace correct.
 //!
-//! The publisher claims a volume that names no filer. It does not change or
-//! serve a volume that names a different filer. The first filer that writes
-//! the field serves the volume. Only an operator can change that, in one of
-//! two ways:
+//! The publisher claims an item that names no server. It does not change or
+//! serve an item that names a different server. The first server that
+//! writes the field serves the item. Only an operator can change that, in
+//! one of two ways:
 //!  - Clear the field.
-//!  - Start this filer with a takeover. The takeover applies only to the
-//!    first reconcile. Thus two filers that both have a takeover cannot
-//!    move the volume between them again and again.
+//!  - Start this server with a takeover. The takeover applies only to the
+//!    first reconcile of each item that the server has at start. Thus two
+//!    servers that both have a takeover cannot move an item between them
+//!    again and again.
 //!
-//! For a volume that this filer is a replica of, the publisher keeps the
-//! entry of the filer in the `replicas` of the volume, under the name of
-//! the replica, by the same rules. It does not list a volume that no filer
-//! listed: a replica is a copy of a volume that exists.
+//! For an item that this server is a replica of, the publisher keeps the
+//! entry of the server in the `replicas` of the item, under the name of the
+//! replica, by the same rules. It does not list an item that no server
+//! listed: a replica is a copy of an item that exists.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     pin::Pin,
-    sync::Arc,
     time::Duration,
 };
 
-use filer_proto::VolumeName;
 use iroh::{EndpointAddr, EndpointId, Watcher};
 use lotus_sdk::{
     Client, SubkeyPath, Value,
     schema::SCHEMA_KEY,
     wire::msg::{ADDRS, NamespaceKey},
+};
+use service_ledger::{
+    Claim, ClientName, ENDPOINT, Entry, REPLICAS, Service, entry_path, namespace, schema,
+    schema_path,
 };
 use tokio::{
     sync::watch,
@@ -44,31 +47,39 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    Role,
-    ledger::{self, Claim, ENDPOINT, Entry, REPLICAS},
-    view::View,
-};
+use crate::view::View;
 
 /// The time that the address must stay the same after a change before the
 /// publisher publishes it. Each publish is a signed envelope on a permanent
 /// chain.
 pub const DEFAULT_SETTLE: Duration = Duration::from_secs(60);
 
-/// The status of the listing of a volume, from the last reconcile.
+/// What a server does with an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    /// The server serves the item. The ledger names it in the `endpoint` of
+    /// the item.
+    Primary,
+    /// The server holds a copy of the item, which the server that serves the
+    /// item writes. The ledger lists it under this name in the `replicas` of
+    /// the item.
+    Replica(ClientName),
+}
+
+/// The status of the listing of an item, from the last reconcile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
-    /// The ledger names this filer, at the address that its endpoint reports.
+    /// The ledger names this server, at the address that its endpoint reports.
     Published,
-    /// The ledger lists this filer as a replica of the volume, at the
+    /// The ledger lists this server as a replica of the item, at the
     /// address that its endpoint reports.
     Replica,
-    /// The ledger does not list the volume, so there is nothing to be a
+    /// The ledger does not list the item, so there is nothing to be a
     /// replica of.
     Unlisted,
-    /// The ledger names a different filer.
+    /// The ledger names a different server.
     Other(EndpointId),
-    /// The ledger contains a value that is not a valid filer.
+    /// The ledger contains a value that is not a valid server.
     Unreadable(String),
     /// The write that was to correct the listing failed.
     Failed(String),
@@ -79,8 +90,8 @@ impl fmt::Display for Standing {
         match self {
             Standing::Published => f.write_str("published"),
             Standing::Replica => f.write_str("published as a replica"),
-            Standing::Unlisted => f.write_str("no filer has listed the volume"),
-            Standing::Other(id) => write!(f, "claimed by another filer, {}", id.to_z32()),
+            Standing::Unlisted => f.write_str("no server has listed it"),
+            Standing::Other(id) => write!(f, "claimed by another server, {}", id.to_z32()),
             Standing::Unreadable(why) => {
                 write!(f, "claimed by an endpoint that does not read: {why}")
             }
@@ -89,41 +100,41 @@ impl fmt::Display for Standing {
     }
 }
 
-/// The action of one reconcile on one volume.
+/// The action of one reconcile on one item.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
     Leave(Standing),
     Write { path: SubkeyPath, value: Value },
 }
 
-/// The step that makes the listing of `volume` agree with `addr`, given the
-/// `entry` that the ledger has for the volume.
+/// The step that makes the listing of `name` agree with `addr`, given the
+/// `entry` that the ledger has for the item.
 ///
 /// The step writes the smallest possible value. A nested write does not
 /// create missing parents on its path. Thus:
 ///  - If the entry does not exist, the step writes all of the entry.
 ///  - If the entry exists, the step sets only the field, or only the
 ///    transports.
-fn step(
-    volume: &VolumeName,
+fn step<S: Service>(
+    name: &S::Name,
     entry: Option<&Entry>,
     addr: &EndpointAddr,
     listed: &BTreeMap<String, Value>,
     takeover: bool,
 ) -> Step {
     let claim = || Step::Write {
-        path: ledger::entry_path(volume, [ENDPOINT]),
+        path: entry_path::<S>(name, [ENDPOINT]),
         value: Value::Map(listed.clone()),
     };
     match entry.map(|entry| &entry.claim) {
         None => Step::Write {
-            path: ledger::entry_path(volume, []),
+            path: entry_path::<S>(name, []),
             value: Value::from_iter([(ENDPOINT, Value::Map(listed.clone()))]),
         },
         Some(Claim::Unclaimed) => claim(),
         Some(Claim::Endpoint(held)) if held == addr => Step::Leave(Standing::Published),
         Some(Claim::Endpoint(held)) if held.id == addr.id => Step::Write {
-            path: ledger::entry_path(volume, [ENDPOINT, ADDRS]),
+            path: entry_path::<S>(name, [ENDPOINT, ADDRS]),
             value: listed
                 .get(ADDRS)
                 .cloned()
@@ -135,12 +146,12 @@ fn step(
     }
 }
 
-/// The step that makes the listing of this filer as the replica `name` of
-/// `volume` agree with `addr`. It writes the smallest possible value, as
+/// The step that makes the listing of this server as the replica `replica`
+/// of `name` agree with `addr`. It writes the smallest possible value, as
 /// [`step`] does.
-fn replica_step(
-    volume: &VolumeName,
-    name: &str,
+fn replica_step<S: Service>(
+    name: &S::Name,
+    replica_name: &str,
     entry: Option<&Entry>,
     addr: &EndpointAddr,
     listed: &BTreeMap<String, Value>,
@@ -151,24 +162,24 @@ fn replica_step(
     };
     let replica = || Value::from_iter([(ENDPOINT, Value::Map(listed.clone()))]);
     let list = || Step::Write {
-        path: ledger::entry_path(volume, [REPLICAS, name]),
+        path: entry_path::<S>(name, [REPLICAS, replica_name]),
         value: replica(),
     };
     let Some(replicas) = &entry.replicas else {
         return Step::Write {
-            path: ledger::entry_path(volume, [REPLICAS]),
-            value: Value::from_iter([(name, replica())]),
+            path: entry_path::<S>(name, [REPLICAS]),
+            value: Value::from_iter([(replica_name, replica())]),
         };
     };
-    match replicas.get(name) {
+    match replicas.get(replica_name) {
         None => list(),
         Some(Claim::Unclaimed) => Step::Write {
-            path: ledger::entry_path(volume, [REPLICAS, name, ENDPOINT]),
+            path: entry_path::<S>(name, [REPLICAS, replica_name, ENDPOINT]),
             value: Value::Map(listed.clone()),
         },
         Some(Claim::Endpoint(held)) if held == addr => Step::Leave(Standing::Replica),
         Some(Claim::Endpoint(held)) if held.id == addr.id => Step::Write {
-            path: ledger::entry_path(volume, [REPLICAS, name, ENDPOINT, ADDRS]),
+            path: entry_path::<S>(name, [REPLICAS, replica_name, ENDPOINT, ADDRS]),
             value: listed
                 .get(ADDRS)
                 .cloned()
@@ -180,35 +191,46 @@ fn replica_step(
     }
 }
 
-/// Shows if the publisher must still check the `filers` schema.
+/// Shows if the publisher must still check the schema of the namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaCheck {
     Due,
     Done,
 }
 
+/// The items of a server and its role on each.
+pub type Roles<S> = BTreeMap<<S as Service>::Name, Role>;
+
+/// The status of the listing of each item of a server.
+pub type Standings<S> = BTreeMap<<S as Service>::Name, Standing>;
+
 /// The publisher, before it runs.
-pub(crate) struct Publisher<W> {
-    pub(crate) client: Client,
-    pub(crate) volumes: Arc<[VolumeName]>,
-    pub(crate) roles: Arc<BTreeMap<VolumeName, Role>>,
-    pub(crate) addr: W,
-    pub(crate) view: watch::Receiver<View>,
-    pub(crate) settle: Duration,
-    pub(crate) takeover: bool,
-    pub(crate) standings: watch::Sender<BTreeMap<VolumeName, Standing>>,
+pub struct Publisher<S: Service, W> {
+    pub client: Client,
+    /// The items of the server. The publisher reconciles when they change.
+    /// A server whose items never change can drop the sender.
+    pub roles: watch::Receiver<Roles<S>>,
+    pub addr: W,
+    pub view: watch::Receiver<View<S>>,
+    pub settle: Duration,
+    pub takeover: bool,
+    pub standings: watch::Sender<Standings<S>>,
 }
 
-impl<W> Publisher<W>
+impl<S, W> Publisher<S, W>
 where
+    S: Service,
     W: Watcher<Value = EndpointAddr> + Send + Unpin + 'static,
 {
-    pub(crate) async fn run(mut self, cancel: CancellationToken) {
+    /// Runs the publisher until `cancel` is cancelled, the endpoint closes,
+    /// or the view ends.
+    pub async fn run(mut self, cancel: CancellationToken) {
         let mut timer = Settle::default();
-        let mut state = State {
+        let mut roles_open = true;
+        let mut state = State::<S> {
             schema: SchemaCheck::Due,
             takeover: if self.takeover {
-                self.volumes.iter().cloned().collect()
+                self.roles.borrow().keys().cloned().collect()
             } else {
                 BTreeSet::new()
             },
@@ -230,13 +252,21 @@ where
                     Err(_) => return,
                 },
                 changed = self.view.changed() => {
-                    // The task of the view ended, so the filer is stopping.
+                    // The task of the view ended, so the server is stopping.
                     if changed.is_err() {
                         return;
                     }
-                    if *self.view.borrow_and_update() == View::Unreadable {
+                    if !self.view.borrow_and_update().is_fresh() {
                         continue;
                     }
+                }
+                changed = self.roles.changed(), if roles_open => {
+                    // A server whose items never change drops the sender.
+                    if changed.is_err() {
+                        roles_open = false;
+                        continue;
+                    }
+                    self.roles.borrow_and_update();
                 }
             }
             tokio::select! {
@@ -247,8 +277,8 @@ where
     }
 
     /// Reads the namespace and does the writes that correct the listing of
-    /// each volume. A failure is logged, and the next wake tries again.
-    async fn reconcile(&mut self, state: &mut State) {
+    /// each item. A failure is logged, and the next wake tries again.
+    async fn reconcile(&mut self, state: &mut State<S>) {
         if state.schema == SchemaCheck::Due {
             state.schema = self.ensure_schema().await;
         }
@@ -262,55 +292,55 @@ where
                 return;
             }
         };
-        let namespace = match self.client.read(ledger::namespace(), None).await {
+        let held = match self.client.read(namespace::<S>(), None).await {
             Ok(at) => at.value,
             Err(error) => {
-                tracing::warn!(%error, "reading the volumes the ledger lists");
+                tracing::warn!(%error, namespace = S::NAMESPACE, "reading the items the ledger lists");
                 return;
             }
         };
 
-        let roles = Arc::clone(&self.roles);
-        let Some(namespace) = namespace else {
-            // No volume is listed yet. There is no map for the entry, so
+        let roles = self.roles.borrow().clone();
+        let Some(held) = held else {
+            // No item is listed yet. There is no map for the entry, so
             // write all of the namespace. The write wakes the publisher
             // again, and then it lists the replicas.
             let (served, copies): (Vec<_>, Vec<_>) =
                 roles.iter().partition(|(_, role)| **role == Role::Primary);
             copies
                 .into_iter()
-                .for_each(|(volume, _)| state.stands(volume, Standing::Unlisted));
+                .for_each(|(name, _)| state.stands(name, Standing::Unlisted));
             if served.is_empty() {
                 return;
             }
-            let entries = served.iter().map(|(volume, _)| {
+            let entries = served.iter().map(|(name, _)| {
                 (
-                    volume.as_str(),
+                    name.as_ref(),
                     Value::from_iter([(ENDPOINT, Value::Map(listed.clone()))]),
                 )
             });
             let outcome = self
                 .client
-                .set(ledger::namespace(), None, Value::from_iter(entries))
+                .set(namespace::<S>(), None, Value::from_iter(entries))
                 .await;
-            served.into_iter().for_each(|(volume, _)| {
-                state.landed(volume, Standing::Published, outcome.as_ref().map(|_| ()))
+            served.into_iter().for_each(|(name, _)| {
+                state.landed(name, Standing::Published, outcome.as_ref().map(|_| ()))
             });
             return;
         };
 
-        for (volume, role) in roles.iter() {
-            let entry = Entry::find(Some(&namespace), volume);
-            let takeover = state.takeover.contains(volume);
+        for (name, role) in roles.iter() {
+            let entry = Entry::find::<S>(Some(&held), name);
+            let takeover = state.takeover.contains(name);
             let (step, reached) = match role {
                 Role::Primary => (
-                    step(volume, entry.as_ref(), &addr, &listed, takeover),
+                    step::<S>(name, entry.as_ref(), &addr, &listed, takeover),
                     Standing::Published,
                 ),
-                Role::Replica(name) => (
-                    replica_step(
-                        volume,
-                        name.as_str(),
+                Role::Replica(replica) => (
+                    replica_step::<S>(
+                        name,
+                        replica.as_str(),
                         entry.as_ref(),
                         &addr,
                         &listed,
@@ -320,22 +350,23 @@ where
                 ),
             };
             match step {
-                Step::Leave(standing) => state.stands(volume, standing),
+                Step::Leave(standing) => state.stands(name, standing),
                 Step::Write { path, value } => {
-                    let outcome = self.client.set(ledger::namespace(), path, value).await;
-                    state.landed(volume, reached, outcome.as_ref().map(|_| ()));
+                    let outcome = self.client.set(namespace::<S>(), path, value).await;
+                    state.landed(name, reached, outcome.as_ref().map(|_| ()));
                 }
             }
         }
+        state.forget(&roles);
     }
 
-    /// Makes the schema of the `filers` namespace in the ledger the schema
-    /// of this filer. It replaces a different schema that is there, such as
-    /// the schema of an older filer. It does this one time, at start. Thus
-    /// two filer versions do not replace the schema again and again.
+    /// Makes the schema of the namespace in the ledger the schema of this
+    /// server. It replaces a different schema that is there, such as the
+    /// schema of an older server. It does this one time, at start. Thus two
+    /// server versions do not replace the schema again and again.
     async fn ensure_schema(&self) -> SchemaCheck {
         let key = NamespaceKey::try_new(SCHEMA_KEY).expect("the reserved key is static");
-        let wanted = ledger::schema();
+        let wanted = schema::<S>();
         let held = match self.client.read(key.clone(), None).await {
             Ok(at) => at.value,
             Err(error) => {
@@ -346,24 +377,18 @@ where
         let installed = match held {
             None => {
                 self.client
-                    .set(key, None, Value::from_iter([(ledger::NAMESPACE, wanted)]))
+                    .set(key, None, Value::from_iter([(S::NAMESPACE, wanted)]))
                     .await
             }
-            Some(Value::Map(schemas)) => match schemas.get(ledger::NAMESPACE) {
-                None => {
-                    self.client
-                        .set(key, ledger::entry_schema_path(), wanted)
-                        .await
-                }
+            Some(Value::Map(schemas)) => match schemas.get(S::NAMESPACE) {
+                None => self.client.set(key, schema_path::<S>(), wanted).await,
                 Some(held) if *held == wanted => return SchemaCheck::Done,
                 Some(_) => {
                     tracing::info!(
-                        namespace = ledger::NAMESPACE,
-                        "the ledger holds a different schema for the volumes namespace; replacing it"
+                        namespace = S::NAMESPACE,
+                        "the ledger holds a different schema for the namespace; replacing it"
                     );
-                    self.client
-                        .set(key, ledger::entry_schema_path(), wanted)
-                        .await
+                    self.client.set(key, schema_path::<S>(), wanted).await
                 }
             },
             Some(_) => {
@@ -373,20 +398,17 @@ where
         };
         match installed {
             Ok(_) => {
-                tracing::info!(
-                    namespace = ledger::NAMESPACE,
-                    "installed the volumes schema"
-                );
+                tracing::info!(namespace = S::NAMESPACE, "installed the schema");
                 SchemaCheck::Done
             }
             // A new attempt gets the same result: the data in the namespace
             // does not conform. An operator must correct it.
             Err(error) if error.is_rejected() => {
-                tracing::error!(%error, "the ledger refused the volumes schema; running without it");
+                tracing::error!(%error, namespace = S::NAMESPACE, "the ledger refused the schema; running without it");
                 SchemaCheck::Done
             }
             Err(error) => {
-                tracing::warn!(%error, "installing the volumes schema");
+                tracing::warn!(%error, namespace = S::NAMESPACE, "installing the schema");
                 SchemaCheck::Due
             }
         }
@@ -394,25 +416,34 @@ where
 }
 
 /// The state that the publisher keeps from one reconcile to the next.
-struct State {
+struct State<S: Service> {
     schema: SchemaCheck,
-    /// The volumes that still need a takeover.
-    takeover: BTreeSet<VolumeName>,
-    /// The last status of each volume. Thus a status is logged when it
+    /// The items that still need a takeover.
+    takeover: BTreeSet<S::Name>,
+    /// The last status of each item. Thus a status is logged when it
     /// changes, not on each wake.
-    standings: watch::Sender<BTreeMap<VolumeName, Standing>>,
+    standings: watch::Sender<Standings<S>>,
 }
 
-impl State {
-    /// Records the outcome of a write for `volume`.
+impl<S: Service> State<S> {
+    /// Forgets the status of the items that the server no longer has.
+    fn forget(&mut self, roles: &Roles<S>) {
+        self.standings.send_if_modified(|standings| {
+            let before = standings.len();
+            standings.retain(|name, _| roles.contains_key(name));
+            standings.len() != before
+        });
+    }
+
+    /// Records the outcome of a write for `name`.
     fn landed(
         &mut self,
-        volume: &VolumeName,
+        name: &S::Name,
         reached: Standing,
         outcome: Result<(), &lotus_sdk::Error>,
     ) {
         self.stands(
-            volume,
+            name,
             match outcome {
                 Ok(()) => reached,
                 Err(error) => Standing::Failed(error.to_string()),
@@ -420,23 +451,24 @@ impl State {
         );
     }
 
-    /// Records the status of `volume`, and logs it if it changed.
-    fn stands(&mut self, volume: &VolumeName, standing: Standing) {
+    /// Records the status of `name`, and logs it if it changed.
+    fn stands(&mut self, name: &S::Name, standing: Standing) {
         if matches!(standing, Standing::Published | Standing::Replica) {
-            self.takeover.remove(volume);
+            self.takeover.remove(name);
         }
-        if self.standings.borrow().get(volume) == Some(&standing) {
+        if self.standings.borrow().get(name) == Some(&standing) {
             return;
         }
+        let item = S::ITEM;
         match &standing {
-            Standing::Published => tracing::info!(%volume, "volume listed under this filer"),
+            Standing::Published => tracing::info!(item, %name, "listed under this server"),
             Standing::Replica => {
-                tracing::info!(%volume, "volume listed with this filer as a replica")
+                tracing::info!(item, %name, "listed with this server as a replica")
             }
-            other => tracing::warn!(%volume, standing = %other, "not serving volume"),
+            other => tracing::warn!(item, %name, standing = %other, "not serving"),
         }
         self.standings.send_modify(|standings| {
-            standings.insert(volume.clone(), standing);
+            standings.insert(name.clone(), standing);
         });
     }
 }
@@ -470,9 +502,20 @@ impl Settle {
 #[cfg(test)]
 mod tests {
     use iroh::TransportAddr;
+    use service_ledger::AllowList;
 
     use super::*;
-    use crate::ledger::AllowList;
+
+    #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+    struct Things;
+
+    impl Service for Things {
+        type Name = String;
+        const NAMESPACE: &'static str = "things";
+        const TICKET_PREFIX: &'static str = "thing1";
+        const SERVER: &'static str = "thinger";
+        const ITEM: &'static str = "thing";
+    }
 
     fn id(seed: u8) -> EndpointId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
@@ -494,8 +537,8 @@ mod tests {
         }
     }
 
-    fn volume() -> VolumeName {
-        VolumeName::try_new("scratch").unwrap()
+    fn volume() -> String {
+        "scratch".to_owned()
     }
 
     fn entry(claim: Claim) -> Entry {
@@ -507,7 +550,7 @@ mod tests {
     }
 
     fn step_for(entry: Option<&Entry>, ours: &EndpointAddr, takeover: bool) -> Step {
-        step(&volume(), entry, ours, &listed(ours), takeover)
+        step::<Things>(&volume(), entry, ours, &listed(ours), takeover)
     }
 
     #[test]
@@ -573,7 +616,7 @@ mod tests {
     }
 
     fn replica_step_for(entry: Option<&Entry>, ours: &EndpointAddr) -> Step {
-        replica_step(&volume(), "attic", entry, ours, &listed(ours), false)
+        replica_step::<Things>(&volume(), "attic", entry, ours, &listed(ours), false)
     }
 
     fn with_replicas(replicas: impl IntoIterator<Item = (&'static str, Claim)>) -> Entry {

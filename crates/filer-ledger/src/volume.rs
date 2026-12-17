@@ -3,7 +3,7 @@
 
 use core::{fmt, str::FromStr};
 
-use filer_client::{Session, TICKET_PREFIX, Ticket, TicketError};
+use filer_client::{Cached, DeviceKey, Session, TICKET_PREFIX, Ticket, TicketError};
 use filer_proto::VolumeName;
 use iroh::Endpoint;
 
@@ -24,21 +24,25 @@ impl Volume {
     pub fn name(&self) -> &VolumeName {
         match self {
             Volume::Named(name) => name,
-            Volume::Ticket(ticket) => &ticket.volume,
+            Volume::Ticket(ticket) => &ticket.name,
         }
     }
 
-    /// A session for the volume, which dials from `endpoint`. It calls
-    /// `ledger` only for a volume given by name. Thus a ticket does not need
-    /// a lotusd.
+    /// A session for the volume, which dials from `endpoint` and speaks for
+    /// `device`. It calls `ledger` only for a volume given by name. Thus a
+    /// ticket does not need a lotusd.
+    ///
+    /// A session for a name remembers the last address that the ledger gave,
+    /// and uses it while the ledger cannot be read.
     pub fn session(
         self,
         endpoint: Endpoint,
+        device: DeviceKey,
         ledger: impl FnOnce() -> Result<Ledger, Error>,
     ) -> Result<Session, Error> {
         Ok(match self {
-            Volume::Named(name) => Session::new(endpoint, name, ledger()?),
-            Volume::Ticket(ticket) => Session::new(endpoint, ticket.volume, ticket.filer),
+            Volume::Named(name) => Session::new(endpoint, device, name, Cached::new(ledger()?)),
+            Volume::Ticket(ticket) => Session::new(endpoint, device, ticket.name, ticket.server),
         })
     }
 }
@@ -88,10 +92,10 @@ mod tests {
     #[test]
     fn a_name_is_a_name_and_a_ticket_a_ticket() {
         let scratch = VolumeName::try_new("scratch").unwrap();
-        let ticket = Ticket {
-            volume: scratch.clone(),
-            filer: EndpointAddr::new(SecretKey::from_bytes(&[1; 32]).public()),
-        };
+        let ticket = Ticket::new(
+            scratch.clone(),
+            EndpointAddr::new(SecretKey::from_bytes(&[1; 32]).public()),
+        );
 
         assert_eq!(
             "scratch".parse::<Volume>().unwrap(),
