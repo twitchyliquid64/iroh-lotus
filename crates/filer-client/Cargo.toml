@@ -17,6 +17,7 @@ tracing.workspace = true
 # Our crates
 filer-proto = { workspace = true, features = ["iroh"] }
 lotus-auth.workspace = true
+relay-ledger.workspace = true
 service-ledger.workspace = true
 wire = { workspace = true, features = ["iroh"] }
 

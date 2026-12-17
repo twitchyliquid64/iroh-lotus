@@ -66,6 +66,7 @@ pub async fn open(
     service: GitService,
     protocol: Option<GitProtocol>,
 ) -> Result<Opened, Error> {
+    relay_ledger::vouch(endpoint, device, &addr).await;
     let conn = endpoint
         .connect(addr, ALPN)
         .await

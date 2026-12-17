@@ -16,7 +16,9 @@
 //!    `allowed_clients` of an item of `filers` or `repos`, or be the key of
 //!    a server above.
 //!
-//! This module is pure: it takes values and returns their meaning.
+//! A client presents its token at the relays of a server before it dials
+//! the server ([`vouch`]). Apart from that, this crate is pure: it takes
+//! values and returns their meaning.
 
 use std::{
     collections::BTreeMap,
@@ -26,8 +28,11 @@ use std::{
 use iroh::{EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayUrl};
 use iroh_relay::RelayQuicConfig;
 use lotus_auth::{AuthError, DeviceId, DeviceKey, Policy, RELAY_ALPN, RELAY_TTL, Signed};
-pub use service_ledger::{ALLOWED_CLIENTS, DEVICE, ENDPOINT, REPLICAS};
+pub use service_ledger::{ALLOWED_CLIENTS, ClientName, DEVICE, ENDPOINT, REPLICAS};
 use wire::msg::{NamespaceKey, Value};
+
+mod vouch;
+pub use vouch::vouch;
 
 #[cfg(feature = "sdk")]
 mod ledger;

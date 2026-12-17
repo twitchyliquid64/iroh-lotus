@@ -162,3 +162,6 @@ Each service binary has a `--relay` option:
 
 With `ledger`, the endpoint follows the list in the ledger. A client also sends a relay token
 from its device, so that `relayd` admits it.
+
+With every value, a client sends a relay token to the relays that the address of a server names,
+before it dials the server. Thus a client always reaches a server that uses a `relayd`.

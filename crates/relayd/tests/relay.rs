@@ -518,3 +518,76 @@ async fn a_node_with_relay_ledger_uses_the_relay_by_its_listing() {
     daemon.stop().await;
     node.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_vouches_at_the_relay_of_the_server_it_dials() {
+    let daemon = daemon().await;
+    let relay = relay(&daemon).await;
+    let server_key = SecretKey::generate();
+    let server_id = server_key.public();
+    let laptop = DeviceKey::from_secret(SecretKey::generate());
+    daemon
+        .set(
+            "filers",
+            &[],
+            Value::from_iter([(
+                "scratch",
+                Value::from_iter([
+                    (ENDPOINT, addr_value(server_id)),
+                    (
+                        ALLOWED_CLIENTS,
+                        Value::from_iter([(
+                            "laptop",
+                            service_ledger::client(laptop.id(), lotus_auth::Mode::ReadOnly),
+                        )]),
+                    ),
+                ]),
+            )]),
+        )
+        .await;
+    relay
+        .sees(|admitted| {
+            admitted
+                .label(server_id, relay_ledger::Admission::Server)
+                .is_some()
+                && admitted
+                    .label(server_id, relay_ledger::Admission::Device(laptop.id()))
+                    .is_some()
+        })
+        .await;
+
+    let server = endpoint(server_key, &relay.url, None).await;
+    online(&server).await;
+    let accepting = {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let got = recv.read_to_end(64).await.unwrap();
+            send.write_all(&got).await.unwrap();
+            send.finish().unwrap();
+            conn.closed().await;
+        })
+    };
+
+    // The client has no relays of its own and does not read the ledger:
+    // only the address of the server names the relay.
+    let client = ledger_endpoint(SecretKey::generate()).await;
+    let addr = EndpointAddr::new(server_id).with_relay_url(relay.url.clone());
+    relay_ledger::vouch(&client, &laptop, &addr).await;
+    let conn = timeout(GRACE, client.connect(addr, ALPN))
+        .await
+        .expect("the connection goes through")
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"ping").await.unwrap();
+    send.finish().unwrap();
+    assert_eq!(recv.read_to_end(64).await.unwrap(), b"ping");
+    conn.close(0u32.into(), b"done");
+    accepting.await.unwrap();
+
+    client.close().await;
+    server.close().await;
+    relay.handle.shutdown().await;
+    daemon.stop().await;
+}

@@ -219,6 +219,7 @@ impl Session {
         let filer = service_ledger::Locate::locate(&*self.locate, &self.volume)
             .await
             .map_err(Error::Locate)?;
+        relay_ledger::vouch(&self.endpoint, &self.device, &filer).await;
         // The filer selects the first ALPN that it supports. An older filer selects plain.
         let [preferred, fallbacks @ ..] = Framing::ALL;
         let options = ConnectOptions::new()

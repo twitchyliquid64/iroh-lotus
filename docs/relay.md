@@ -47,7 +47,12 @@ To run `relayd` as a system service, see [systemd.md](systemd.md#9-run-a-relay-w
 
 ## Use the relays
 
-Give `--relay ledger` to each binary that must use your relays:
+A client needs no setting to reach a server through your relays. Before it dials a server, the
+client sends a relay token to each relay that the address of the server names. Thus a client
+reaches a filer or gitd that uses your relays, whatever its own `--relay` setting is, and also
+when it has only a ticket.
+
+Give `--relay ledger` to each binary that must also use your relays for its own traffic:
 
 ```sh
 lotusd run --relay ledger
@@ -62,7 +67,8 @@ With `ledger`, the endpoint follows `relays.servers`. When you add or remove a r
 endpoint changes its relays.
 
 `ledger` reads the list through the local `lotusd`. Thus only a client on a node of the cluster
-can use it. A client that gives the URL of your relay sends no token, and `relayd` refuses it.
+can use it. A client that gives the URL of your relay sends no token there, so it cannot use that
+relay for its own traffic. It still reaches the servers on that relay.
 
 ## Allow a client
 
