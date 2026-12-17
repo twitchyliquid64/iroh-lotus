@@ -1,7 +1,8 @@
-# Running lotusd under systemd
+# Running iroh-lotus under systemd
 
-Unit files for a Debian (or any systemd) host live in [`systemd/`](systemd/), and ship in
-each release tarball under `docs/systemd/`:
+The unit files for a Debian host (or any systemd host) are in [`systemd/`](systemd/). Each
+release archive also contains them, under `docs/systemd/`. There are no units for `gitd` and
+`relayd` yet. To run them, see [git.md](git.md) and [relay.md](relay.md).
 
 | File | Installs to | Role |
 |------|-------------|------|
