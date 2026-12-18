@@ -12,12 +12,12 @@
 #
 # Options (or the environment variable in brackets):
 #
-#   --dir DIR       where to install (LOTUS_INSTALL_DIR, default /usr/local/bin)
+#   --dir DIR       where to install (LOTUS_INSTALL_DIR, default ~/.local/bin)
 #   --version TAG   the release to install (LOTUS_VERSION, default the release
 #                   that this script is attached to, else the latest)
 #
 # It runs on Linux (x86_64, aarch64) and on Macs with Apple Silicon. If DIR is
-# not writable, it installs with sudo.
+# not writable (for example /usr/local/bin), it installs with sudo.
 
 set -eu
 
@@ -100,7 +100,9 @@ sha256() {
 }
 
 main() {
-    dir=${LOTUS_INSTALL_DIR:-/usr/local/bin}
+    [ -n "${HOME:-}" ] || [ -n "${LOTUS_INSTALL_DIR:-}" ] ||
+        fail "HOME is not set; pass --dir"
+    dir=${LOTUS_INSTALL_DIR:-${HOME:-}/.local/bin}
     tag=${LOTUS_VERSION:-$RELEASE_TAG}
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -159,7 +161,12 @@ main() {
 report() {
     case ":$PATH:" in
         *":$1:"*) ;;
-        *) say ""; say "Warning: $1 is not on your PATH. git finds git-remote-lotus only on the PATH." ;;
+        *)
+            say ""
+            say "Warning: $1 is not on your PATH. git finds git-remote-lotus only on the PATH."
+            say "Add this line to your shell profile (~/.zshrc, ~/.bashrc, ...):"
+            say "  export PATH=\"$1:\$PATH\""
+            ;;
     esac
     command -v git >/dev/null 2>&1 ||
         say "Warning: git is not installed. lotus-git and git-remote-lotus need it."
