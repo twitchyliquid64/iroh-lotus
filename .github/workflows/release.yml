@@ -29,12 +29,20 @@ jobs:
             fail-fast: false
             matrix:
                 include:
-                    - arch: amd64
+                    - os: linux
+                      arch: amd64
                       target: x86_64-unknown-linux-musl
                       runner: ubuntu-24.04
-                    - arch: arm64
+                    - os: linux
+                      arch: arm64
                       target: aarch64-unknown-linux-musl
                       runner: ubuntu-24.04-arm
+                    # Apple Silicon only. The linker signs the binaries ad hoc,
+                    # which is all that arm64 macOS requires to run them.
+                    - os: darwin
+                      arch: arm64
+                      target: aarch64-apple-darwin
+                      runner: macos-15
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 45
         steps:
@@ -51,12 +59,17 @@ jobs:
             # while rustc links musl's libc.a self-contained. Static binaries
             # drop the glibc floor entirely.
             - name: Install musl toolchain
+              if: matrix.os == 'linux'
               run: |
                   set -euo pipefail
                   sudo apt-get update
                   sudo apt-get install -y --no-install-recommends musl-tools
                   musl-gcc --version
                   rustup target add ${{ matrix.target }}
+
+            - name: Install the macOS target
+              if: matrix.os == 'darwin'
+              run: rustup target add ${{ matrix.target }}
 
             - name: Build the binaries
               env:
@@ -90,7 +103,7 @@ jobs:
                   TAG: ${{ github.event.inputs.tag || github.ref_name }}
               run: |
                   set -euo pipefail
-                  name="iroh-lotus-${TAG}-linux-${{ matrix.arch }}"
+                  name="iroh-lotus-${TAG}-${{ matrix.os }}-${{ matrix.arch }}"
                   mkdir -p "dist/$name"
                   cp target/${{ matrix.target }}/release/lotusd \
                      target/${{ matrix.target }}/release/lotusctl \
@@ -108,7 +121,8 @@ jobs:
                   mkdir -p "dist/$name/docs"
                   cp -r docs/systemd docs/systemd.md "dist/$name/docs/"
                   tar -czf "dist/$name.tar.gz" -C dist "$name"
-                  (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+                  # shasum, not sha256sum: macOS has only the former.
+                  (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
                   echo "name=$name" >> "$GITHUB_OUTPUT"
 
             - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -138,12 +152,25 @@ jobs:
                   path: dist
                   merge-multiple: true
 
+            # The attached install.sh installs its own release by default, so
+            # releases/latest/download/install.sh always matches its archives.
+            - name: Stamp the install script
+              env:
+                  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+              run: |
+                  set -euo pipefail
+                  grep -qx 'RELEASE_TAG=""' install.sh
+                  sed "s/^RELEASE_TAG=\"\"\$/RELEASE_TAG=\"${TAG}\"/" install.sh > dist/install.sh
+                  grep -qx "RELEASE_TAG=\"${TAG}\"" dist/install.sh
+                  sh -n dist/install.sh
+                  (cd dist && shasum -a 256 install.sh > install.sh.sha256)
+
             - name: Collect checksums
               run: |
                   set -euo pipefail
                   cd dist
-                  cat ./*.tar.gz.sha256 > SHA256SUMS
-                  rm ./*.tar.gz.sha256
+                  cat ./*.sha256 > SHA256SUMS
+                  rm ./*.sha256
                   ls -l
 
             # A tag carrying a pre-release identifier (v1.2.3-rc1) is published

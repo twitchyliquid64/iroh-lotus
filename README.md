@@ -55,6 +55,13 @@ cd iroh-lotus-v*-linux-amd64
 sudo install lotusd lotusctl lotusweb /usr/local/bin
 ```
 
+To install only the clients (`lotusfs`, `lotus-git` and `git-remote-lotus`) on Linux or on a
+Mac with Apple Silicon, run the install script of the release:
+
+```sh
+curl -fsSL https://github.com/twitchyliquid64/iroh-lotus/releases/latest/download/install.sh | sh
+```
+
 **2. Start the first node.** `init` makes a new cluster on this machine. `run` serves it in
 the foreground:
 
