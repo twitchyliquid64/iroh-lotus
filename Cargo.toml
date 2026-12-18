@@ -113,11 +113,9 @@ filerd = { path = "crates/filerd" }
 git-proto = { path = "crates/git-proto" }
 gitd = { path = "crates/gitd" }
 lotus-auth = { path = "crates/lotus-auth" }
-lotus-git = { path = "crates/lotus-git" }
 lotus-sdk = { path = "crates/lotus-sdk" }
 lotusd = { path = "crates/lotusd" }
 lotusd-rpc = { path = "crates/lotusd-rpc" }
-lotusweb = { path = "crates/lotusweb" }
 render = { path = "crates/render" }
 schema = { path = "crates/schema" }
 service-ledger = { path = "crates/service-ledger" }
