@@ -1,16 +1,19 @@
 //! The git daemon. It serves the bare repositories below a root directory
-//! to git clients directly over iroh, and lists them in the `repos`
-//! namespace of the ledger of the local lotusd.
+//! (`--root`) to git clients directly over iroh, and lists them in the
+//! `repos` namespace of the ledger of the local lotusd. It serves on its
+//! own iroh endpoint, with its own key in its own state directory.
 //!
 //! The repository `a/b` is the directory `ROOT/a/b.git`. There are five
 //! tasks. They share one copy of the ledger data, the last known good state
-//! of the namespace:
+//! of the namespace. The view, the publisher and the checks of the gate are
+//! those of `service-runtime`, which every service server shares:
 //!
 //!  - The view follows the `repos` namespace ([`View`]).
-//!  - The scanner finds the repositories below the root, and makes each
-//!    that the ledger assigns to this gitd and that does not exist yet
-//!    (`lotus-git create`). It never deletes a repository: an entry that
-//!    goes only stops the serving.
+//!  - The scanner finds the repositories below the root. It makes, with
+//!    `git init --bare`, each repository that does not exist yet and that
+//!    the ledger assigns to this gitd (`lotus-git create`) or that this
+//!    gitd holds a copy of (`--replica`). It never deletes a repository: an
+//!    entry that goes only stops the serving.
 //!  - The publisher claims the repositories that nobody claimed and keeps
 //!    their listed addresses current.
 //!  - The gate accepts clients, judges each by its device, and runs one git

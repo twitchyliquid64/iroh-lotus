@@ -17,8 +17,12 @@
 //!    a server above.
 //!
 //! A client presents its token at the relays of a server before it dials
-//! the server ([`vouch`]). Apart from that, this crate is pure: it takes
-//! values and returns their meaning.
+//! the server ([`vouch()`]). Apart from that, and from `Ledger`, this crate is
+//! pure: it takes values and returns their meaning.
+//!
+//! With the `sdk` feature, `Ledger` is the namespace through the control
+//! socket of a lotusd: it lists a relay, enrolls a device and installs the
+//! schema.
 
 use std::{
     collections::BTreeMap,
@@ -271,6 +275,7 @@ impl Admitted {
     }
 
     /// Returns true if the ledger still admits `endpoint` for `admission`.
+    /// A relay asks this for each open connection after the ledger changes.
     pub fn holds(&self, endpoint: EndpointId, admission: Admission) -> bool {
         match admission {
             Admission::Server => self.servers.contains_key(&endpoint),

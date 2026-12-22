@@ -1,10 +1,12 @@
-//! The protocol that a git client uses to talk to `gitd` directly over iroh.
+//! The protocol that a git client uses to talk to `gitd` directly over iroh,
+//! under the ALPN `lotus-git/1` ([`ALPN`]).
 //!
 //! A connection carries one git service ([`GitService`]) on one repository:
 //!
 //!  1. The client opens a bidirectional stream and sends a [`Hello`] that
-//!     names the repository and the service, and carries a delegation from
-//!     its device key to the endpoint of the connection.
+//!     names the repository and the service, and carries the `GIT_PROTOCOL`
+//!     value of the client and a delegation from its device key to the
+//!     endpoint of the connection.
 //!  2. gitd replies with a [`Welcome`] that gives the permissions of the
 //!     device on the repository, or closes the connection with a [`Close`]
 //!     code.
@@ -15,6 +17,10 @@
 //!
 //! A frame is a four-byte big-endian length, followed by that number of
 //! bytes of canonical CBOR, as in the other protocols of the cluster.
+//!
+//! The crate also defines the [`Repos`] service of `service-ledger`: the
+//! `repos` namespace and the `lotusgit1…` tickets. [`client`] opens a
+//! connection and pipes git through it.
 
 use core::{fmt, str::FromStr};
 use std::io;
@@ -83,7 +89,8 @@ impl RepoName {
     }
 }
 
-/// The git service: the `repos` namespace lists its repositories.
+/// The git service: the `repos` namespace lists its repositories, and a
+/// ticket for a repository starts with `lotusgit1`.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub struct Repos;
 

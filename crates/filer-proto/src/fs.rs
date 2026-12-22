@@ -5,6 +5,9 @@
 //! independent, so operations run concurrently and no operation waits for
 //! another.
 //!
+//! The set of operations is the set that a FUSE filesystem needs, without
+//! open and release.
+//!
 //! The filer keeps no state per connection. Each operation names its file by
 //! the [`NodeId`] of the file. There is no open and no handle. Thus a client
 //! that reconnects continues with the ids that it has. If the filer does not
@@ -76,7 +79,8 @@ impl NodeId {
 }
 
 /// The name of one entry in a directory. A name is not empty, has no `/` or
-/// NUL, and is not `.` or `..`. Thus a name is never a path.
+/// NUL, and is not `.` or `..`. Thus a name is never a path. Decoding
+/// validates the name, so no request that decodes can contain a path.
 ///
 /// A name must be UTF-8. The filer does not serve a file whose name is not UTF-8.
 #[nutype(
@@ -337,8 +341,9 @@ pub enum Request {
     ReadLink(ReadLink),
     Fsync(Fsync),
     Offers(Offers),
-    /// Its stream contains
-    /// the bytes of the file after the request. See [`push`](crate::push).
+    /// The only operation whose stream is not one frame in each direction.
+    /// Its stream contains the bytes of the file after the request, then a
+    /// [`Sealed`](crate::push::Sealed) frame. See [`push`](crate::push).
     Put(Put),
 }
 

@@ -31,6 +31,8 @@ pub use device::{DeviceKey, KeyError, load_or_create};
 
 /// The permissions that a service grants a device. The order is from the
 /// fewest permissions to the most.
+///
+/// The type is in this crate so that every service shares it.
 #[derive(Debug, Copy, Clone, Cbor, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -64,8 +66,10 @@ pub const RELAY_ALPN: &[u8] = b"lotus-relay/1";
 /// The clock difference between two machines that a check accepts.
 pub const SKEW: Duration = Duration::from_secs(30);
 
-/// The bytes that every signed delegation starts with. No other data that a
-/// lotus key signs starts with them.
+/// The bytes that every signed delegation starts with: the device signs
+/// `CONTEXT` followed by the body. No other data that a lotus key signs
+/// starts with them. Thus no other lotus signature is valid as the signature
+/// of a delegation.
 const CONTEXT: &[u8] = b"lotus-delegation/1\0";
 
 /// The device that a delegation speaks for, by its public key. It has the
@@ -133,9 +137,9 @@ pub struct Delegation {
 
 /// A [`Delegation`] with the signature of its device key.
 ///
-/// The body is kept as the bytes that arrived, and the signature is checked
-/// over them. Thus no decode and re-encode stands between the signer and
-/// the verifier.
+/// The body is the canonical CBOR of the delegation. It is kept as the bytes
+/// that arrived, and the signature is checked over them. Thus no decode and
+/// re-encode stands between the signer and the verifier.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct Signed {
     #[cbor(key = 1)]
@@ -154,7 +158,8 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// The policy for a delegation on a connection: [`TTL`] and [`SKEW`].
+    /// The policy for a delegation on a connection, which the client sends
+    /// in its `Hello`: [`TTL`] and [`SKEW`].
     pub const CONNECTION: Policy = Policy {
         max_ttl: TTL,
         skew: SKEW,
@@ -230,8 +235,16 @@ pub fn delegate(
 /// Checks `signed` for a connection from `remote` with ALPN `alpn` at
 /// `now`. Returns the device that the connection speaks for.
 ///
-/// A key that is not a valid point fails the signature check. It is never a
-/// decode error.
+/// `remote` must be the id that iroh authenticated for the connection. The
+/// checks are, in this sequence:
+///  - The delegation names `remote` as its endpoint.
+///  - The signature of the device is valid, through `wire` (ZIP 215).
+///  - The delegation is for `alpn`.
+///  - The delegation is not expired, and its lifetime is not longer than
+///    `policy` permits.
+///
+/// A key that is not a valid point, or a signature that is malformed, fails
+/// the signature check. It is never a decode error.
 pub fn verify(
     signed: &Signed,
     remote: EndpointId,
@@ -277,8 +290,8 @@ pub enum TokenError {
 }
 
 impl Signed {
-    /// The delegation as one word of unpadded base64url, for an HTTP bearer
-    /// token.
+    /// The delegation as one word of unpadded base64url. A relay takes it as
+    /// an HTTP bearer token.
     pub fn to_token(&self) -> Result<String, AuthError> {
         wire::encode(self)
             .map(|bytes| BASE64URL_NOPAD.encode(&bytes))

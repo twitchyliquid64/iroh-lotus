@@ -7,12 +7,21 @@
 //!  - By name. The server finds the filer in the ledger of the local lotusd.
 //!  - By ticket. No lotusd is necessary.
 //!
+//! The server has its own device key and its own state directory. It does not
+//! use the device of `lotusfs`, because the filer gives a device that is
+//! listed under two names the lowest of their modes. Thus a shared device
+//! could not get a different grant for the web page.
+//!
 //! All users of the page read and write the volumes as this one client.
-//! Thus the server listens on loopback by default.
+//! Thus the server listens on loopback by default. If the filer gives the
+//! client only `ro`, the pages show no forms. The filer refuses a write from
+//! a read-only client in all cases; the pages only hide the forms.
 //!
 //! The pages are plain HTML over htmx, with the same layout as `lotusweb`: a
 //! sidebar of volumes next to a main pane. The user moves through the main
-//! pane as in a file browser.
+//! pane as in a file browser. The htmx file in `static/` is the same htmx 4
+//! build that `lotusweb` vendors. The two crates share no code, so each has
+//! its own copy of that file, its own stylesheet and its own `Frame`.
 //!
 //! - [`Place`] is a volume and a path in it. It also gives the URL form of the path.
 //! - `app` routes requests to the filer and renders the replies.

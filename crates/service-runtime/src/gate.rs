@@ -49,7 +49,8 @@ pub struct Peer {
     pub endpoint: EndpointId,
 }
 
-/// Checks the delegation that the client of `conn` presented. Returns the
+/// Checks the delegation that the client of `conn` presented, for the
+/// remote id and the ALPN of `conn`, with `Policy::CONNECTION`. Returns the
 /// peer on the other side.
 pub fn authenticate(conn: &Connection, delegation: &Signed) -> Result<Peer, AuthError> {
     let endpoint = conn.remote_id();
@@ -137,6 +138,9 @@ pub fn revoked<S: Service>(
 /// Accepts connections on `endpoint` until `cancel` is cancelled or the
 /// endpoint closes, and runs `serve` for each on its own task. At most
 /// `limit` connections are served at the same time; more are refused.
+///
+/// When the loop ends, it waits for the open connections to close. After a
+/// fixed time, it aborts the tasks that still run.
 ///
 /// `serve` gets the connection after the QUIC handshake. Handshake failures
 /// are logged and dropped: the UDP socket of the endpoint receives all data

@@ -4,12 +4,19 @@
 //! This actor handles inbound connections only. Other components dial
 //! peers and schedule pulls. Each protocol that a peer can use has its own
 //! ALPN ([`Protocol`]), so a connection has exactly one protocol. The actor
-//! dispatches the connection once, at accept. Sessions on a connection are
-//! served one at a time, outside the mainloop, through the same actor
+//! dispatches the connection once, at accept. Each session on a connection
+//! runs on its own task, outside the mainloop, through the same actor
 //! messages that all other callers use.
 //!
+//! The actor serves a sync connection only if `_lotus_nodes` lists an
+//! endpoint with the id of the peer. It reads `_lotus_nodes` one time, at
+//! accept: a node that is delisted during a connection keeps that
+//! connection until the connection drops. If the actor cannot read the
+//! ledger, it refuses the connection. A bootstrap connection is exempt,
+//! because a node joins in order to be listed.
+//!
 //! The server actor spawns and owns this actor. This actor reaches the
-//! server through a [`WeakServerHandle`], which it upgrades for each
+//! server through a `WeakServerHandle`, which it upgrades for each
 //! connection. If this actor held a strong handle, the mainloop and this
 //! actor would keep each other alive, and neither would shut down.
 
@@ -48,7 +55,7 @@ pub enum Protocol {
     /// A peer pulls the canonical path of this node: the protocol of the
     /// [`sync`] crate.
     Sync,
-    /// A blank node joins by invite: [`bootstrap`](crate::bootstrap).
+    /// A blank node joins by invite: [`bootstrap`].
     Bootstrap,
 }
 

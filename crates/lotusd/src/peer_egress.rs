@@ -5,7 +5,7 @@
 //! [`peer_ingress`](crate::peer_ingress).
 //!
 //! The actor is level-triggered, not edge-triggered. A subscription on the
-//! `cluster-nodes` namespace tells *that* the set changed. It does not tell
+//! `_lotus_nodes` namespace tells *that* the set changed. It does not tell
 //! the value of each entry before and after. A subscriber that is late is
 //! woken one time for many merged movements. Thus each wake reads the full
 //! namespace again and compares the set with the connection table:
@@ -18,8 +18,18 @@
 //! There is one task for each peer. The task owns the connection to that
 //! peer and dials it again with backoff. Over each connection, the task
 //! announces the head of this node when the head moves. A second
-//! subscription gives the head to all peer tasks. The task also serves
-//! the pulls that the peer opens in reply.
+//! subscription gives the head to all peer tasks. An announce is one
+//! `sync::Announce` on a uni-stream. If the head of the peer is different,
+//! the peer pulls back over the same connection, and the task serves that
+//! pull.
+//!
+//! The task also pulls one time on connect. From this pull, it learns the
+//! software version of the peer (`software` in [`PeerState::Connected`],
+//! which `lotusctl status` and the `/peers` page of `lotusweb` show).
+//! Without this pull, a peer that is in sync never opens a session.
+//!
+//! `route` in [`PeerState::Connected`] follows the selected path of the
+//! connection (`paths_stream`): direct, relay, or a custom transport.
 //!
 //! The actor never awaits the mainloop, in its loop or in the subscriptions
 //! before the loop, because the mainloop awaits *this actor* on shutdown
@@ -119,6 +129,9 @@ pub enum Route {
     /// that a caller gives to lotusd (for example, in tests) can. The value
     /// is the address as iroh formats it: its type is public only with an
     /// unstable feature.
+    ///
+    /// The in-memory network of the tests is a custom transport. Thus only
+    /// a test over loopback UDP sees [`Route::Direct`].
     Custom(String),
 }
 
@@ -152,7 +165,7 @@ impl fmt::Display for Route {
 /// One peer, as known to the egress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerStatus {
-    /// The id of the node in the cluster. This is its key in `cluster-nodes`.
+    /// The id of the node in the cluster. This is its key in `_lotus_nodes`.
     pub node: KeyId,
     /// The address of the node in the ledger.
     pub addr: EndpointAddr,

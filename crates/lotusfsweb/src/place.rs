@@ -1,5 +1,10 @@
 //! The location on a volume that a request points to, and the URL form of
 //! that location.
+//!
+//! The URL of a place is `/v/<volume>/<path>`, with each name of the path
+//! percent-encoded. The extractor validates the URL into `Name`s at the
+//! boundary. A `Name` cannot be `.` or `..`, so such a URL gives a 400 and
+//! no request can go above the root of the volume.
 
 use core::fmt;
 

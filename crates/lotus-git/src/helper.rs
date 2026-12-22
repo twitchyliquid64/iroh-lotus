@@ -5,12 +5,13 @@
 //! other service), it opens one stream to gitd and pipes standard input and
 //! output through it, as an ssh channel would. It forwards `GIT_PROTOCOL`,
 //! but git sets none for a `connect` helper (v2 needs `stateless-connect`),
-//! so git speaks protocol v0 through it.
+//! so git speaks protocol v0 through it. The exit code of the helper is
+//! that of git on the server ([`HelperError::exit_code`]).
 //!
 //! A remote names its repository in one of two ways:
 //!  - `lotus://org/tool` or `lotus::org/tool`: by name. The helper finds
-//!    gitd in the ledger of the local lotusd, and else at the last address
-//!    it found there.
+//!    gitd in the ledger of the local lotusd. While lotusd is down, it
+//!    uses the last address it found there, which it keeps in a cache.
 //!  - `lotus::lotusgit1…`: by ticket. No lotusd is needed.
 
 use core::{fmt, str::FromStr};

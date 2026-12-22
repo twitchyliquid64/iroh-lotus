@@ -1,7 +1,8 @@
 //! Writes an iroh address into the ledger and reads it back.
 //!
 //! This module is behind the `iroh` feature. Only the daemon and the ledger
-//! rules dial peers. A client that reads a status must not need a QUIC
+//! rules dial peers, so the feature is on for `lotusd` and `state`. It is
+//! off for `lotusd-rpc`. A client that reads a status must not need a QUIC
 //! stack.
 
 use core::fmt;

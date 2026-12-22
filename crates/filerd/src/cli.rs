@@ -49,15 +49,18 @@ enum Command {
     /// Runs the filer in the foreground
     Run(RunArgs),
     /// Prints the ticket that a client uses to mount a volume
-    #[command(long_about = "Prints the ticket a client mounts a volume with.\n\n\
-        Read from the ledger, so it works on any node of the cluster once a \
-        filer has claimed the volume. The ticket says where the filer is and \
-        nothing more: a client is admitted by its device id (`lotusfs id`), \
-        which must be listed under the volume's `allowed_clients`.\n\n\
-        A client on a node of the cluster needs no ticket: given the volume's \
-        name, it finds the filer in the ledger, and follows it when it moves. \
-        A ticket is for a client with no lotusd beside it, and names the \
-        filer where it is now.")]
+    #[command(
+        long_about = "Prints the ticket of a volume, for a client that has no local lotusd.\n\n\
+        The command reads the ledger. Thus it works on any node of the \
+        cluster, after a filer has claimed the volume. The ticket contains the \
+        address of the filer and no secret. The filer admits a client by its \
+        device id (`lotusfs id`), which must be listed under the \
+        `allowed_clients` of the volume.\n\n\
+        A client on a node of the cluster needs no ticket. It gives the name \
+        of the volume, finds the filer in the ledger, and follows the filer \
+        when the filer moves. A ticket contains the address of the filer at \
+        this time."
+    )]
     Ticket(TicketArgs),
 }
 
@@ -115,7 +118,7 @@ struct RunArgs {
     relay: Relay,
 
     /// Bind the UDP socket of the iroh endpoint to this address, not to
-    /// 0.0.0.0:0 and [::]:0. Repeat for one address per IP family
+    /// `0.0.0.0:0` and `[::]:0`. Repeat for one address per IP family
     #[arg(long, env = "LOTUS_FILER_BIND", value_delimiter = ',')]
     bind: Vec<SocketAddr>,
 
@@ -214,7 +217,9 @@ pub async fn execute(
     }
 }
 
-/// Prints the ticket for a volume, with the data that the ledger lists.
+/// Prints the ticket for a volume, with the data that the ledger lists. It
+/// needs only the local lotusd, so it runs on any node, not only on the
+/// node of the filer.
 async fn ticket(client: Client, args: TicketArgs, out: &mut impl Write) -> Result<(), Error> {
     let ticket = Ledger::new(client).ticket(&args.volume).await?;
     writeln!(out, "{}", ticket.encode().map_err(Error::Ticket)?).map_err(Error::Output)

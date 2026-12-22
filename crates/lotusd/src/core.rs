@@ -1,4 +1,5 @@
-//! The initialized internals for a lotus node.
+//! The initialized internals for a lotus node: the [`Core`], which is the
+//! cluster as this node has it on disk.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -41,7 +42,12 @@ const ROOT_KEY_WEIGHT: u32 = 2;
 /// this node.
 pub type ChainError = state::Error<storage::sqlite::Error>;
 
-/// The initialized internals of lotusd.
+/// The initialized internals of lotusd: the on-disk cluster. It contains the
+/// store, the chain and the keys of this node.
+///
+/// The [`Server`](crate::Server) owns the core on its mainloop task. During
+/// a join there is no server yet, so [`bootstrap`](crate::bootstrap) uses a
+/// bare core.
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct Core {
@@ -200,6 +206,12 @@ impl Core {
     /// envelope and state, which the node got during bootstrap. This is the
     /// second phase of a `Core` initialization from a bootstrap. It follows
     /// [`Core::prepare_join`].
+    ///
+    /// Without a state, the root is an `Init`, which contains its own
+    /// state. With a state, the root is a compaction cut, and the chain
+    /// opens from the cut and the checkpoint ([`Chain::adopt`]).
+    ///
+    /// [`Chain::adopt`]: state::Chain::adopt
     pub async fn join_in_state_dir(
         state_dir: PathBuf,
         root: Envelope,
@@ -416,7 +428,17 @@ impl Core {
     /// Prunes only if at least `min_prune` envelopes are eligible, so that
     /// a periodic pass does not do a sweep for one stale envelope.
     ///
+    /// The prune is [`Chain::compact`]: it removes the log entries and the
+    /// versions below a cut on the canonical path. The `oldest_envelope`
+    /// file records the cut durably *before* the prune. If the node crashes
+    /// during a prune, it reopens at the cut, and the next pass completes
+    /// the prune.
+    ///
+    /// A peer whose head is older than the cut gets `NoCommonHistory` from
+    /// sync. It recovers when it joins again with an invite.
+    ///
     /// [`MIN_KEEP_MINUTES_KEY`]: state::MIN_KEEP_MINUTES_KEY
+    /// [`Chain::compact`]: state::Chain::compact
     pub async fn compact(
         &mut self,
         keep_envelopes: NonZeroU32,
@@ -573,7 +595,7 @@ impl Core {
     }
 
     /// The address of each node that the cluster lists, keyed by node id.
-    /// Reads the reserved `cluster-nodes` namespace at the current head.
+    /// Reads the reserved `_lotus_nodes` namespace at the current head.
     pub fn peer_addresses(&self) -> Result<BTreeMap<KeyId, iroh::EndpointAddr>, ChainError> {
         self.chain
             .ledger()
@@ -582,7 +604,7 @@ impl Core {
     }
 
     /// The name of each node that has a name in the cluster listing, keyed
-    /// by node id. Reads the reserved `cluster-nodes` namespace at the
+    /// by node id. Reads the reserved `_lotus_nodes` namespace at the
     /// current head.
     pub fn node_names(&self) -> Result<BTreeMap<KeyId, String>, ChainError> {
         Ok(self
@@ -654,7 +676,7 @@ impl Core {
     }
 
     /// Admits a node to the cluster. It trusts `key` under its own id, then
-    /// lists `addr` under that id in `cluster-nodes`. Each step is one
+    /// lists `addr` under that id in `_lotus_nodes`. Each step is one
     /// envelope signed by this node. Returns the digest of the listing. The
     /// joiner watches for this digest, because it is the last envelope.
     ///
@@ -693,7 +715,7 @@ impl Core {
         Ok(digest)
     }
 
-    /// Makes the `cluster-nodes` listing of this node agree with `addr`, the
+    /// Makes the `_lotus_nodes` listing of this node agree with `addr`, the
     /// current reachable address of its endpoint.
     ///
     /// Compares and writes under one borrow. Thus the write chains onto the
@@ -884,7 +906,7 @@ impl Core {
         }
     }
 
-    /// The path to the `iroh` field of the `cluster-nodes` entry of this
+    /// The path to the `iroh` field of the `_lotus_nodes` entry of this
     /// node, followed by `below`.
     fn listing_path(&self, below: impl IntoIterator<Item = Subkey>) -> SubkeyPath {
         SubkeyPath::try_new(

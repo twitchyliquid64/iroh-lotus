@@ -19,9 +19,13 @@
 //! A frame is a four-byte big-endian length, followed by that number of bytes
 //! of canonical CBOR. The other protocols of the cluster use the same format.
 //!
-//! This crate does not depend on iroh or on a running lotus. It uses `wire`
-//! only for its codec. Thus a client does not need a ledger or a control
-//! socket to use the protocol.
+//! This crate does not depend on `lotus-sdk` or on a running lotus. It uses
+//! `wire` only for its codec, without the iroh conversions. Thus a client does
+//! not need a ledger or a control socket to use the protocol.
+//!
+//! The crate depends on iroh only with the `iroh` feature (on for `filerd`
+//! and `filer-client`). With that feature, [`link`] gives the streams of a
+//! connection in its framing.
 
 use core::fmt;
 use std::io;
@@ -54,7 +58,9 @@ pub enum Framing {
 }
 
 impl Framing {
-    /// All framings, in order of preference.
+    /// All framings, in order of preference. A client offers the ALPNs in
+    /// this order, and the filer selects the first ALPN that it supports.
+    /// Thus a filer that is older than [`lz4`] selects [`Framing::Plain`].
     pub const ALL: [Framing; 2] = [Framing::Lz4, Framing::Plain];
 
     /// The ALPN of a connection that uses this framing.
@@ -91,7 +97,8 @@ impl fmt::Display for Framing {
 }
 
 /// The protocol revision of this build, as a [`Welcome`] sends it. Revision
-/// 0 supports the operations of [`fs`] and [`push`].
+/// 0 supports the operations of [`fs`] and [`push`]. It is the baseline of
+/// the `/1` ALPNs.
 pub const REVISION: u32 = 0;
 
 /// The largest frame body either side will read or write.

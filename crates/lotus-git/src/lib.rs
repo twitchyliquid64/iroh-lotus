@@ -7,6 +7,9 @@
 //!   `lotus://NAME` and `lotus::TICKET` remotes.
 //!
 //! The state of a client is in `~/.lotus_git/` ([`home`]).
+//!
+//! `tests/git.rs` runs real git through the built `git-remote-lotus` binary,
+//! against a gitd and a lotusd in the test process.
 
 pub mod cli;
 pub mod helper;

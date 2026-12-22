@@ -1,13 +1,23 @@
 //! A session is a connection to one volume on one filer. The session
 //! reconnects each time the connection is lost.
 //!
+//! The session asks its locator for the address of the filer before each
+//! dial. Thus a session follows a filer that moves. On each new connection,
+//! the session signs a delegation from the device to the endpoint, for the
+//! ALPN of the connection.
+//!
 //! The filer keeps no state per connection. When a session loses its
 //! connection, the next operation dials again and continues with the same
-//! node ids. If the connection is lost after an operation was sent, the
-//! filer may or may not have done the operation:
+//! node ids. An operation that is cut off before it was sent is sent again
+//! on a new connection. If the connection is lost after an operation was
+//! sent, the filer may or may not have done the operation:
 //!  - An operation that changes nothing is sent again.
 //!  - An operation that changes something is reported as failed. The
 //!    caller decides what to do.
+//!  - A put ([`Session::put`]) is the exception. It is the only operation
+//!    that changes something and that the session does again. It starts
+//!    again from a new `open`, because a put replaces all of the file or
+//!    nothing.
 
 use std::{io, time::Duration};
 
@@ -480,7 +490,10 @@ impl Session {
 
     /// Writes all of `input` into the file `node` from the start of the
     /// file, one request at a time. Returns the number of bytes written.
-    /// The bytes of the file after that point do not change.
+    /// The bytes of the file after that point do not change. Each request
+    /// contains a maximum of [`MAX_IO_LEN`] bytes. `lotusfs put` from
+    /// standard input and an upload of `lotusfsweb` both write through this
+    /// function.
     pub async fn write_all(
         &self,
         node: NodeId,

@@ -1,12 +1,16 @@
-//! A running lotusd, as a Rust API.
+//! A running lotusd, as a Rust API. `lotusctl` uses it, and it is the API
+//! for all other programs that use the control socket.
 //!
 //! A [`Client`] identifies the control socket of the daemon.
 //! [`Client::discover`] finds the socket at the default location of `lotusd`.
-//! If the user runs no daemon, it uses the daemon of the machine. The client
-//! opens one connection for each request, as the protocol requires. Thus
-//! there is no connection to keep open, share, or reconnect. Each method of
-//! the protocol has a typed method on the client. For other cases,
-//! [`Client::call`] and [`Client::stream`] accept any [`rpc::Method`].
+//! If the state directory of the user does not exist, it uses the directory
+//! of the machine, `/var/lib/lotus`. Only clients use this fallback: `lotusd`
+//! never does.
+//!
+//! The client opens one connection for each request, as the protocol
+//! requires. Thus there is no connection to keep open, share, or reconnect.
+//! Each method of the protocol has a typed method on the client. For other
+//! cases, [`Client::call`] and [`Client::stream`] accept any [`rpc::Method`].
 //!
 //! ```no_run
 //! use lotus_sdk::{Client, NamespaceKey, Value};
@@ -54,7 +58,8 @@
 //! The request and response types come from [`lotusd-rpc`](lotusd_rpc), which
 //! is available here as [`rpc`]. The values that a program builds come from
 //! [`wire`]. The crate root re-exports the types that all programs use, so
-//! most programs need no other crate.
+//! most programs need no other crate. It also re-exports [`schema`], to read
+//! the contents of the `_lotus_schema` namespace.
 
 mod discover;
 pub use discover::{

@@ -92,7 +92,11 @@ pub struct Grant {
     pub name: String,
 }
 
-/// The devices that can connect to an item.
+/// The devices that can connect to an item, from its `allowed_clients`.
+///
+/// An entry that is not valid grants nothing. A device that is listed under
+/// more than one name gets the lowest mode of those names. Both rules prefer
+/// to refuse.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowList(BTreeMap<DeviceId, Grant>);
 

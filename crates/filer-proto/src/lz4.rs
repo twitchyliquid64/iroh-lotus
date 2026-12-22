@@ -15,8 +15,9 @@
 //! A block is packed only if packing makes it smaller. Thus data that does
 //! not compress increases by four bytes for each block. The decompressed
 //! length of a block comes before the block and has a limit of
-//! [`BLOCK_LEN`]. Thus a reader never holds more than one block of data,
-//! whatever lengths the stream contains.
+//! [`BLOCK_LEN`]. A reader checks the length against that limit before it
+//! decompresses the block. Thus a reader never holds more than one block of
+//! data, whatever lengths the stream contains.
 //!
 //! A writer ([`writer`]) ends a block at each flush. Thus a frame that is
 //! written and flushed gets to the other side complete.

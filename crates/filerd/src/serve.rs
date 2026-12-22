@@ -13,7 +13,15 @@
 //! operation on the volume ([`filer_proto::fs`]). Each operation runs on its
 //! own task. The mode of a connection is fixed when the gate accepts it. A
 //! grant that decreases closes the connection, and does not change it. Thus
-//! each operation is limited to the mode in the welcome.
+//! each operation is limited to the mode in the welcome. The gate refuses
+//! an operation that changes the volume from a read-only client
+//! ([`Errno::ReadOnly`]) before the operation gets to the directory.
+//!
+//! The operations on the directory block, so the gate runs each of them
+//! with `spawn_blocking`. The gate itself serves a put: it reads the bytes
+//! from the stream into the partial file. After each operation, the gate
+//! stops the bytes of the stream that it did not read. Thus a client whose
+//! put is refused does not continue to write into a full window.
 //!
 //! The gate judges with the last known good state of the ledger. If the
 //! ledger cannot be read, it keeps admitting and closing by that state, so

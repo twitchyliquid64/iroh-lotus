@@ -9,7 +9,12 @@
 //!  - Red: the last attempt failed.
 //!  - Grey: there is nothing to attempt.
 //!
-//! The page polls itself, so the dots change without a reload.
+//! For a peer, green is connected, amber is dialing, and red is backing off
+//! after a failed dial. The route of the traffic to a connected peer is next
+//! to its dot: direct, relay, or a custom transport.
+//!
+//! The pane polls itself every 5 s, so the dots change without a reload. It
+//! also polls after a failure, so the page recovers when the daemon recovers.
 
 use lotus_sdk::{
     KeyId, NamespaceKey, NodeStatus, Subkey,

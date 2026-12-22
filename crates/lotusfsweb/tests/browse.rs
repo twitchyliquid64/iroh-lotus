@@ -4,6 +4,11 @@
 //!  - Browsing down a volume.
 //!  - Getting a file, as a full file and in ranges.
 //!  - Each write that the forms make.
+//!
+//! The tests drive the router directly, with no listener. A test that cuts
+//! an upload off sends the body through a channel, piece by piece. A body
+//! that is a stream that is always ready does not work for this: multer
+//! reads such a stream to its error before it parses the data that arrived.
 
 use std::{
     io,

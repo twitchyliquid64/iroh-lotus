@@ -1,5 +1,20 @@
 //! The `lotusfs` command: its arguments, and the actions of each subcommand.
 //!
+//! A command names a volume by name or by ticket (the `Volume` of
+//! `filer-ledger`). The command finds a name through the local lotusd. `id`,
+//! `enroll` and `ticket` do not connect to a filer. Each other command binds
+//! a fresh endpoint that the device key vouches for. Thus a mount and a
+//! `put` of one device run at the same time.
+//!
+//! `put` writes standard input with [`Session::write_all`]. It writes local
+//! files, given as arguments or in the list of `--from`, with the `push` of
+//! `filer-client`. It checks each local path before it changes the volume.
+//! `--delete` is the sweep of that push.
+//!
+//! `chmod` accepts only an octal mode, and there is no `chown`, because the
+//! protocol does not send ownership. `cat --json` reads all of the file
+//! before it prints.
+//!
 //! This code is in the library and not in the binary, so a test can run the
 //! command as a user does, in the test process. [`execute`] does all that
 //! `main` does, except to read the arguments, set up logging and listen for
@@ -92,29 +107,30 @@ impl Cli {
 enum Command {
     /// Prints the device id of this client. Creates its key if necessary
     #[command(
-        long_about = "Prints this client's device id, creating its key if need be.\n\n\
-        The id is all a filer knows a client by: an operator lists it under \
-        the volume's `allowed_clients` in the ledger, with the mode it may \
-        have. Each command connects from a fresh endpoint that the device key \
-        vouches for, so any number of commands and mounts run at once."
+        long_about = "Prints the device id of this client. Creates its key if necessary.\n\n\
+        A filer knows a client only by this id. An operator lists the id under \
+        the `allowed_clients` of a volume in the ledger, with a mode. Each \
+        command connects from a new endpoint that the device key vouches for. \
+        Thus many commands and mounts of one device can run at the same time."
     )]
     Id,
     /// Gives this client access to a volume, in the ledger of the local lotusd
     #[command(
-        long_about = "Allows this client on a volume, in the ledger of the lotusd beside it.\n\n\
-        Lists this client's device id under the volume's `allowed_clients`, \
-        as an operator would, under --name. A client listed already keeps its \
-        names and is given --mode under each. The filer sees the change once \
-        the ledger reaches its node, which may take a moment."
+        long_about = "Gives this client access to a volume, in the ledger of the local \
+        lotusd.\n\n\
+        Lists the device id of this client under the `allowed_clients` of the \
+        volume, with the name --name. If the client is already listed, it \
+        keeps its names, and each name gets the mode --mode. The filer applies \
+        the change when the ledger reaches its node. This can take a moment."
     )]
     Enroll(EnrollArgs),
     /// Prints a ticket for a volume, for a client that has no local lotusd
     #[command(
-        long_about = "Prints a ticket for a volume, for a client with no lotusd beside it.\n\n\
-        Read from the ledger of the lotusd beside this one. A client given the \
-        ticket in place of the volume's name needs no lotusd, but dials the \
-        filer where it is now: one that moves, or a volume another filer takes \
-        over, leaves the ticket behind."
+        long_about = "Prints a ticket for a volume, for a client that has no local lotusd.\n\n\
+        The command reads the ledger of the local lotusd. A client that uses \
+        the ticket in place of the volume name needs no lotusd. The ticket \
+        contains the address of the filer at this time. If the filer moves, or \
+        a different filer takes over the volume, print a new ticket."
     )]
     Ticket(TicketArgs),
     #[command(flatten)]
@@ -130,64 +146,67 @@ enum Op {
     Ls(PathArgs),
     /// Writes a file of a volume to standard output
     #[command(long_about = "Writes a file of a volume to standard output.\n\n\
-        With --json, the file is described and its contents carried in one \
-        JSON object: as text where they are UTF-8 (`encoding: utf8`), base64 \
-        otherwise (`encoding: base64`), read whole before anything is printed.")]
+        With --json, the command prints one JSON object that describes the \
+        file and contains its contents. The contents are text if they are \
+        UTF-8 (`encoding: utf8`), and base64 if they are not (`encoding: \
+        base64`). The command reads the whole file before it prints.")]
     Cat(PathArgs),
     /// Writes standard input, or local files, to files of a volume
     #[command(
         long_about = "Writes standard input, or local files, to files of a volume.\n\n\
-        Standard input is written to PATH: created where it is missing and \
-        truncated where it is not, as a shell's `>` would. A write cut off \
-        part way leaves the file holding what arrived.\n\n\
-        Local files are put as a list is with --from, below: one given alone \
-        goes to PATH, or into it under its own name where PATH is a \
-        directory, as `cp` would; several go into the directory PATH under \
-        their own names. A local directory is refused, never copied whole, \
-        and so are two files of one name.\n\n\
-        With --from, PATH is a directory and the local files are the ones a \
-        list names, one path per line (NUL-separated with -0), relative to \
-        FILE (default: the current directory), as rsync's --files-from reads \
-        it: `find . -type f | lotusfs put --from - VOLUME DIR`. Each goes to \
-        the same path under PATH, directories along the way made as `mkdir \
-        -p` would. Each file is hashed and offered to the filer, and only \
-        one the filer does not already hold is sent, written beside its \
-        destination and moved over it once whole, so one cut off leaves \
-        what was there; one it holds has its mode and modification time set \
-        where they differ. --jobs files are hashed, and written, at once, \
-        over one connection. A listed directory is made, never copied \
-        whole. Every listed path is checked before the volume is touched; \
-        the first failure stops the rest. Each file written and directory \
-        made is printed as it is; under --json every file is, as a line of \
-        JSON each, with `action` saying what was done: `wrote`, `touched` \
-        or `kept`.\n\n\
-        With --delete, the directory PATH is left holding the list and \
-        nothing else: a file, symlink or directory under it that the list \
-        does not name is removed, a directory with all it holds, before \
-        anything is written. So is what stands where the list needs a \
-        different kind of node. An empty list empties PATH. Each removal is \
-        printed as `removed PATH`; under --json, as a line `{\"removed\": \
-        PATH}`."
+        Without local files, `put` writes standard input to PATH. It creates \
+        the file if the file does not exist, and truncates the file if it \
+        exists, as `>` does in a shell. If the write stops before the end, the \
+        file contains the data that arrived.\n\n\
+        With local files, `put` copies them as it copies a list (see --from). \
+        One file goes to PATH, or into PATH under its own name if PATH is a \
+        directory, as `cp` does. Two or more files go into the directory PATH \
+        under their own names. `put` refuses a local directory, and it refuses \
+        two files that have the same name.\n\n\
+        With --from, PATH is a directory, and the list names the local files: \
+        one path on each line, or NUL-separated paths with -0. The paths are \
+        relative to FILE (default: the current directory), as with \
+        --files-from of rsync. Example: `find . -type f | lotusfs put --from - \
+        VOLUME DIR`. Each file goes to the same path below PATH. `put` makes \
+        the necessary directories, as `mkdir -p` does. If the list names a \
+        directory, `put` makes the directory and does not copy its contents.\n\n\
+        `put` checks every path in the list before it changes the volume. It \
+        hashes each file and offers the file to the filer. It sends only the \
+        files that the filer does not have. The filer writes a file next to \
+        its destination, and moves the file over the destination when the file \
+        is complete. Thus a file that is cut off leaves the old file. If the \
+        filer has the file, `put` sets only the mode and the modification \
+        time, if they are different. `put` hashes and writes --jobs files at \
+        the same time, over one connection. The first failure stops the \
+        remaining work.\n\n\
+        `put` prints each file that it writes and each directory that it \
+        makes. With --json, it prints one line of JSON for every file, with an \
+        `action`: `wrote`, `touched` or `kept`.\n\n\
+        With --delete, `put` first removes from the directory PATH each file, \
+        symlink and directory that the list does not name. It removes a \
+        directory with its contents. It also removes a node that has a \
+        different kind than the list needs at its path. An empty list empties \
+        PATH. `put` prints each removal as `removed PATH`, or with --json as a \
+        line `{\"removed\": PATH}`."
     )]
     Put(PutArgs),
     /// Makes a directory of a volume
     #[command(long_about = "Makes a directory of a volume.\n\n\
-        With --parents, the directories leading to it are made too where \
-        they are missing, and one already there is no failure, as \
-        `mkdir -p` would.")]
+        With --parents, the command also makes the parent directories that do \
+        not exist, and it accepts a directory that exists, as `mkdir -p` does.")]
     Mkdir(MkdirArgs),
     /// Removes a file or symlink of a volume
     #[command(long_about = "Removes a file or symlink of a volume.\n\n\
-        A directory is refused, as `rm` without -r would refuse it; a symlink \
-        is removed itself, never what it points at.")]
+        The command refuses a directory, as `rm` without -r does. It removes a \
+        symlink, never the target of the symlink.")]
     Rm(PathArgs),
     /// Removes an empty directory of a volume
     Rmdir(PathArgs),
     /// Changes the permissions of a file or directory of a volume
     #[command(
         long_about = "Changes the permissions of a file or directory of a volume.\n\n\
-        The mode is octal, as `chmod 644` takes it; ownership does not travel, \
-        so there is no chown."
+        The mode is octal, as in `chmod 644`. There is no chown, because the \
+        protocol does not send ownership."
     )]
     Chmod(ChmodArgs),
 }

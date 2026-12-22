@@ -130,7 +130,8 @@ their namespaces when they start.
 
 `lotusweb` shows the namespaces in a sidebar. You move through a namespace as in a file
 browser. If a namespace has a schema, the page shows the type and the description of each
-field, and gives a form for each value.
+field, and gives a form for each value. The sidebar also links to two pages: the chain of
+messages (as `lotusctl chain`) and the peers of this node (as `lotusctl status`).
 
 ```sh
 lotusweb                          # http://127.0.0.1:8080
@@ -147,6 +148,8 @@ Each node removes old messages every hour. It always keeps:
 - the newest `--keep-envelopes` messages (default 32).
 - each message that is younger than `_lotus_min_keep_minutes` on this node.
 - the roots of invites that are not used yet.
+
+`lotusctl compact` does the same immediately.
 
 A node that is offline for longer than the cluster keeps history cannot sync again. It must
 join again with a new invite.

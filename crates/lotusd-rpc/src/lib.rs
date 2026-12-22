@@ -5,12 +5,19 @@
 //! an ordinary request whose responses arrive late. There is no multiplexing
 //! and no request id.
 //!
-//! Frames are canonical CBOR, as on the ledger wire. All data goes through
-//! [`wire::encode`] and [`wire::decode`].
+//! Frames are length-prefixed canonical CBOR, as on the ledger wire. All
+//! data goes through [`wire::encode`] and [`wire::decode`].
+//!
+//! The types carry iroh ids and addresses as strings. This crate uses `wire`
+//! without its `iroh` feature. Thus a client of the control socket builds
+//! without iroh and its QUIC stack.
 //!
 //! Each method is declared once, as a [`Method`]. A [`Method`] pairs the request
-//! type with the response variant that answers it. Clients use [`call`] or
-//! [`Call`]. The daemon uses [`serve`] and [`Handler`].
+//! type with the response variant that answers it, so a caller never names
+//! the response. A [`Method`] also tells if the request gets one answer
+//! ([`AnsweredOnce`], the only kind that [`call`] accepts) or a stream of
+//! answers (read through [`Call`], which is a `Stream`). The daemon uses
+//! [`serve`] and [`Handler`].
 
 mod error;
 pub use error::Error;

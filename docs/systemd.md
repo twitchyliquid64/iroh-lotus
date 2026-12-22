@@ -33,7 +33,7 @@ existing cluster in that directory. You do these *through* systemd, which has th
 ```sh
 tar -xzf iroh-lotus-v*-linux-amd64.tar.gz
 cd iroh-lotus-v*-linux-amd64
-sudo install lotus{d,ctl,web,fs,fsweb} filerd /usr/local/bin
+sudo install lotusd lotusctl lotusweb /usr/local/bin
 sudo install -m 0644 docs/systemd/lotusd.service docs/systemd/lotusd-bootstrap.service /etc/systemd/system/
 sudo install -m 0644 docs/systemd/lotusd.sysusers.conf /usr/lib/sysusers.d/lotusd.conf
 sudo install -m 0644 docs/systemd/lotusd.default /etc/default/lotusd
@@ -49,12 +49,13 @@ sudo install -m 0644 docs/systemd/lotusweb.default /etc/default/lotusweb
 sudo systemctl daemon-reload
 ```
 
-The default relay is the public network of n0, which lotusd reaches over HTTPS.
-`LOTUS_RELAY` sets the URL of your own relay server instead, or `none` for no relay. Thus
-the host needs the `ca-certificates` package (it is on all normal Debian installs). lotusd
-trusts the CA store of the host, not a compiled-in copy. Thus when the distribution
-distrusts a root, lotusd distrusts it immediately. To use a different bundle, set
-`SSL_CERT_FILE`/`SSL_CERT_DIR` in `/etc/default/lotusd`.
+`/etc/default/lotusd` holds the network settings of the daemon, such as `LOTUS_RELAY` and
+`LOTUS_BIND`. [lotus.md](lotus.md#network-settings) describes their values.
+
+lotusd reaches a relay over HTTPS, so the host needs the `ca-certificates` package (it is on
+all normal Debian installs). lotusd trusts the CA store of the host, not a compiled-in copy.
+Thus when the distribution distrusts a root, lotusd distrusts it immediately. To use a
+different bundle, set `SSL_CERT_FILE`/`SSL_CERT_DIR` in `/etc/default/lotusd`.
 
 ## 2. Initialize the state directory
 
@@ -162,9 +163,10 @@ the proxy must own port 80 or 443. `lotusweb` stops on SIGINT, as the daemon doe
 
 A filer serves directories on this host to clients over iroh. It announces them in the
 ledger through the daemon on the same host. It is optional, and it runs on the nodes that
-have files to serve.
+have files to serve. See [files.md](files.md) for the service and its clients.
 
 ```sh
+sudo install filerd lotusfs /usr/local/bin
 sudo install -m 0644 docs/systemd/filerd.service /etc/systemd/system/
 sudo install -m 0644 docs/systemd/filerd.sysusers.conf /usr/lib/sysusers.d/filerd.conf
 sudo install -m 0644 docs/systemd/filerd.default /etc/default/filerd
@@ -179,9 +181,7 @@ serve anything yet. You must set which directories are volumes.
 
 ### Set the volumes to serve
 
-A volume is a name and a directory. They are part of the configuration of the filer, not
-of the ledger, because a directory is a fact about this host. Put them in
-`/etc/default/filerd`, separated by commas:
+Put the volumes in `/etc/default/filerd` as `NAME=DIRECTORY`, separated by commas:
 
 ```sh
 echo 'LOTUS_FILER_VOLUMES=default=/var/lib/lotus-filer/volumes/default' | sudo tee -a /etc/default/filerd
@@ -224,74 +224,35 @@ available yet.
 
 ### Admit a client
 
-The filer claims each volume in the ledger when it starts. After that, on any node:
+The filer claims each volume in the ledger when it starts. To see the claim, on any node:
 
 ```sh
-lotusctl get filers                 # the volume, and the filer's endpoint under it
+lotusctl get filers
 ```
 
-The filer admits a client by its device id. The id is listed under the volume, with the
-operations that the client can do. Each command of a client connects from a fresh endpoint
-that its device key vouches for, so a mount and a `put` of one client run at the same time. On a node of the cluster, a client lists itself through
-the local lotusd, and then names the volume. The client finds the filer in the ledger on
-every connection, so it follows a filer that moves:
-
-```sh
-lotusfs enroll default --mode rw          # under this host's name; --name to choose one
-lotusfs mount default /mnt/default        # Linux; needs fusermount3 (the fuse3 package)
-lotusfs ls default /                      # anywhere
-lotusfs put default /notes.txt < notes.txt
-lotusfs put default /docs/ report.pdf     # into docs/, as report.pdf
-lotusfs mkdir -p default /docs/2026/q4
-lotusfs rm default /notes.txt
-```
-
-`lotusfs` reads the ledger as the user that runs it, so that user must be able to reach
-the control socket (through the `lotus` group, for the system daemon). `mode` is `ro` (the
-default) or `rw`. The change takes effect immediately. If a client is removed, or reduced
-to `ro`, the filer disconnects it, also during a connection.
-
-A client with no local lotusd gets a ticket instead of the name, and an operator lists its
-id. On a node:
-
-```sh
-lotusfs ticket default                    # the lotusfs1… word; `filerd ticket` prints it too
-lotusctl set filers default.allowed_clients.toms-laptop \
-  '{"device": "<what lotusfs id printed on the client>", "mode": "rw"}'
-```
-
-That command writes one entry, so it does not touch the clients that are already listed. A
-nested write does not make missing parents: if the volume has no `allowed_clients` yet,
-set `default.allowed_clients` to a map that holds the entry.
-
-Then, on the client, use `lotusfs ls lotusfs1… /` and the other commands. A ticket contains
-the address of the filer at the time when the ticket was printed. If the filer moves to
-another address, or another filer takes over the volume, print a new ticket.
-
-You can also browse the same volume from a web page. See
-[Browse files with `lotusfsweb`](#7-browse-files-with-lotusfsweb).
+[files.md](files.md#give-a-client-access) tells how to give a client access and how to use
+a volume. One fact is special to this install: `lotusfs enroll` and a `lotusfs` command that
+names a volume read the ledger as the user that runs them. That user must be able to open
+the control socket, so it must be in the `lotus` group (see step 4).
 
 Important facts about the unit:
 
 - **Its key is its identity.** `/var/lib/lotus-filer/filer-secret` is the endpoint under
   which the ledger lists each volume. If you lose the key, the filer starts again as an
-  unknown endpoint. The ledger still names the old endpoint. The new endpoint does not take
-  over the volume unless you start it one time with `filerd run --takeover`.
-- **It runs without the daemon.** When `lotusd` is down, the filer judges clients with
-  the last state of the ledger that it read, and logs a warning. A filer that has never
-  read the ledger admits nobody. A client that names a volume finds the filer at the last
-  address that it found in the ledger.
+  unknown endpoint, and needs `--takeover` (see [services.md](services.md#claims)).
+- **It runs without the daemon.** When `lotusd` is down, the filer uses the last ledger
+  data that it read (see [services.md](services.md#when-lotusd-stops)).
 - **Clients connect directly when possible.** By default, the endpoint binds an ephemeral
-  UDP port and falls back to the n0 relays. For direct connections, set `LOTUS_FILER_BIND`
+  UDP port and falls back to the relays. For direct connections, set `LOTUS_FILER_BIND`
   to a fixed port and open that port.
 
 ## 7. Browse files with `lotusfsweb`
 
-`lotusfsweb` is `lotusfs` as a web page. It is a filer client with its own device key, and it
-shows every volume that you give it, by name or by ticket. If you give it tickets, it
-connects only to filers over iroh, and to nothing else. Thus it also runs on a host that
-is not a node of the cluster. Install the binary, the unit and its environment file, and
-nothing from the steps above:
+`lotusfsweb` is `lotusfs` as a web page (see
+[files.md](files.md#browse-a-volume-in-a-web-page)). It shows every volume that you give it,
+by name or by ticket. If you give it tickets, it connects only to filers over iroh, and to
+nothing else. Thus it also runs on a host that is not a node of the cluster. Install the
+binary, the unit and its environment file, and nothing from the steps above:
 
 ```sh
 sudo install lotusfsweb /usr/local/bin
@@ -409,8 +370,8 @@ Important facts about the unit:
   drop-in.
 - **Clients connect directly when possible.** For direct connections, set `LOTUS_GITD_BIND` to
   a fixed port and open that port.
-- **It runs without the daemon.** When `lotusd` stops, gitd uses the last ledger data that it
-  read.
+- **It runs without the daemon.** When `lotusd` is down, gitd uses the last ledger data that
+  it read (see [services.md](services.md#when-lotusd-stops)).
 
 ## 9. Run a relay with `relayd`
 
@@ -451,14 +412,15 @@ Important facts about the unit:
 - **The status page and the metrics are on loopback.** `curl 127.0.0.1:3341/status` shows
   each connected endpoint.
 
-To make the nodes and services use the relay, set the relay to `ledger`: `LOTUS_RELAY=ledger`
-in `/etc/default/lotusd`, `LOTUS_FILER_RELAY=ledger` in `/etc/default/filerd`, and
-`LOTUS_GITD_RELAY=ledger` in `/etc/default/gitd`.
+To make the nodes and services use the relay for their own traffic, set the relay to
+`ledger`: `LOTUS_RELAY=ledger` in `/etc/default/lotusd`, `LOTUS_FILER_RELAY=ledger` in
+`/etc/default/filerd`, and `LOTUS_GITD_RELAY=ledger` in `/etc/default/gitd`.
 
 ## Recovery
 
-If a node is offline for longer than the cluster keeps history, the cluster refuses it
-with `NoCommonHistory`, and the node must join again. Its identity is in the state
+If a node is offline for longer than the cluster keeps history (see
+[lotus.md](lotus.md#compaction)), the cluster refuses it with `NoCommonHistory`, and the
+node must join again. Its identity is in the state
 directory, so for the cluster it is a new node. Stop the service, clear the directory, and
 go back to step 2 with a new invite.
 

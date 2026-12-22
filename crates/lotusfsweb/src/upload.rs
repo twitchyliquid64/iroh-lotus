@@ -1,10 +1,13 @@
 //! Writes the files from a browser form into a directory.
 //!
 //! Each file is written under a temporary name in the destination
-//! directory. When all of the file has arrived, it is moved to its
-//! destination name. Thus an upload that stops before it completes (for
-//! example, a closed tab or a lost connection) does not change the file
-//! that was there.
+//! directory, `.<random>.lotusfsweb-part`. When all of the file has arrived,
+//! it is fsynced and then renamed over its destination name. Thus an upload
+//! that stops before it completes (for example, a closed tab or a lost
+//! connection) does not change the file that was there.
+//!
+//! The form is a plain form, outside htmx, because a large file takes longer
+//! than the 60 s that htmx gives a request.
 
 use std::{io, pin::pin, sync::Arc};
 
@@ -51,7 +54,9 @@ pub async fn find(session: &Session, parent: NodeId, name: &Name) -> Result<Opti
 
 /// A file that is not yet complete, under its temporary name. If it is
 /// dropped before it is [`kept`](Self::keep), it is removed. This is true
-/// for all causes of a stopped upload, also an abandoned request.
+/// for all causes of a stopped upload, also an abandoned request: hyper
+/// drops the request future when the browser disconnects, and no code runs
+/// after that. Thus the `Drop` spawns the unlink.
 struct Partial {
     session: Arc<Session>,
     parent: NodeId,

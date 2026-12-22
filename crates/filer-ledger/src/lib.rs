@@ -16,6 +16,10 @@
 //!   replicas:        { <name>: { endpoint: { endpoint_id, addrs } } } # the filers holding a copy
 //! ```
 //!
+//! `filerd` writes `endpoint`, an iroh address in the same format as in
+//! `_lotus_nodes`. Each entry of `replicas` is written by the `filerd` that
+//! runs as that replica.
+//!
 //! The model and the access through the control socket are those of
 //! `service-ledger`, for [`Filers`]. [`Volume`] is how a command names a
 //! volume: by a name, which the ledger resolves, or by a ticket.
@@ -29,7 +33,15 @@ pub use service_ledger::{
 /// The namespace that lists the volumes.
 pub const NAMESPACE: &str = <Filers as service_ledger::Service>::NAMESPACE;
 
-/// The `filers` namespace of a lotusd.
+/// The `filers` namespace of a lotusd, through its control socket. It gives
+/// the current address of the filer of a volume (it is a `Locate`) and a
+/// ticket for the volume. With `enroll`, a client lists its own device id in
+/// `allowed_clients`. Anyone who can reach the socket can do this.
+///
+/// `enroll` adds a client that is not listed under a `ClientName`. A command
+/// uses the short hostname as the default. A nested write does not create
+/// the parents along its path, so `enroll` writes a missing `allowed_clients`
+/// as a whole map.
 pub type Ledger = service_ledger::Ledger<Filers>;
 
 /// The key of the namespace that lists the volumes.

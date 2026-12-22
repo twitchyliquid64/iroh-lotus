@@ -1,4 +1,4 @@
-//! Tests of a daemon that follows the `cluster-nodes` namespace. The daemon:
+//! Tests of a daemon that follows the `_lotus_nodes` namespace. The daemon:
 //!  - dials the nodes that the ledger lists,
 //!  - drops the nodes that the ledger stops listing,
 //!  - continues to work when the ledger changes them,
@@ -88,13 +88,13 @@ fn set_ns(prev: EnvelopeDigest, k: &str, v: &str) -> Envelope {
     }))
 }
 
-/// A node id that is not the key of a node. The ledger keys `cluster-nodes`
+/// A node id that is not the key of a node. The ledger keys `_lotus_nodes`
 /// by node id, and all copied state dirs share one real node id.
 fn node_id(n: u8) -> KeyId {
     KeyId::from_bytes([n; 32])
 }
 
-/// The `cluster-nodes` value that lists `entries`.
+/// The `_lotus_nodes` value that lists `entries`.
 fn cluster_nodes(entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) -> Value {
     Value::Map(
         entries
@@ -158,7 +158,7 @@ impl Node {
         EndpointAddr::new(self.endpoint.id())
     }
 
-    /// Replaces the `cluster-nodes` of this node with `entries`.
+    /// Replaces the `_lotus_nodes` of this node with `entries`.
     async fn list(&self, entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) {
         let prev = self.handle.head().await.unwrap();
         let envelope = self

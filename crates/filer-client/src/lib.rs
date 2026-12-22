@@ -1,12 +1,16 @@
 //! The client side of a filer: the side that mounts a volume.
 //!
-//! A client does not need a ledger. It needs these three things:
-//!  - A device key ([`DeviceKey`]), which the ledger lists. Each connection
-//!    carries a delegation from it to the endpoint of the process, so many
-//!    processes of one device connect at once.
+//! A client does not need a ledger, and this crate does not use `lotus-sdk`.
+//! A client needs these three things:
+//!  - A device key ([`DeviceKey`]), which the ledger lists. The key is in a
+//!    file (mode 0600, made on first use). Each process binds a fresh
+//!    endpoint key, and each connection carries a delegation from the device
+//!    to that endpoint. Thus many processes of one device connect at once.
 //!  - A locator ([`Locate`]) that gives the address of the filer of a volume.
-//!    This is the address in a [`Ticket`], or a ledger read by a program that
-//!    has a ledger.
+//!    A fixed `EndpointAddr` (the address in a [`Ticket`]) is one locator.
+//!    The `Ledger` of `filer-ledger` is another, for a program that has a
+//!    ledger. That program wraps it in a [`Cached`], so that the client
+//!    finds the last known address while lotusd is down.
 //!  - A [`Session`], which keeps a connection to that filer and sends
 //!    operations over it.
 //!
@@ -41,7 +45,9 @@ impl<L: service_ledger::Locate<Filers>> Locate for L {}
 
 pub use service_ledger::{Cached, LocateError, Located};
 
-/// A volume and the address of its filer.
+/// A volume and the address of its filer, as one word that starts with
+/// [`TICKET_PREFIX`]. A ticket contains no secret. The filer admits a client
+/// by its device, never because the client has a ticket.
 pub type Ticket = service_ledger::Ticket<Filers>;
 pub use service_ledger::TicketError;
 

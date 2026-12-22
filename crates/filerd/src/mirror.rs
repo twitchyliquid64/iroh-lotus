@@ -1,7 +1,7 @@
 //! The mirror. It copies each volume that this filer serves to the replicas
 //! that the ledger lists for the volume.
 //!
-//! A copy is a [push](filer_client::push) of the directory of the volume,
+//! A copy is a [push] of the directory of the volume,
 //! with a sweep of the root of the replica. Thus the replica gets what the
 //! directory has, and loses what the directory does not have. The mirror
 //! copies by state and keeps no log: a copy that fails changes nothing that
@@ -13,7 +13,10 @@
 //!
 //! The mirror copies at start, then one time in each interval, and when
 //! the replicas of the ledger change. A replica is not a snapshot: the
-//! mirror copies the files one at a time, while clients write.
+//! mirror copies the files one at a time, while clients write. The mirror
+//! also copies an empty directory. Thus if the directory of the volume is
+//! empty on the filer (for example, its disk is not mounted), the copy
+//! empties the replica.
 
 use std::{collections::BTreeMap, num::NonZeroUsize, pin::pin, sync::Arc, time::Duration};
 

@@ -1,5 +1,12 @@
 //! The `lotusfsweb` command: its arguments, and the actions of each
 //! subcommand.
+//!  - `id` prints the device id of the server. An operator lists this id
+//!    under the `allowed_clients` of a volume.
+//!  - `enroll` lists the id itself, through the local lotusd. The default
+//!    name is the hostname followed by `-web`.
+//!  - `serve VOLUME…` serves the pages for the volumes, each given by name
+//!    or by ticket. It keeps one `Session` per volume. At start, it refuses
+//!    a volume that is given two times.
 //!
 //! This code is in the library and not in the binary, so a test can make
 //! the same endpoint as the command. [`execute`] does all that `main` does,
@@ -62,22 +69,23 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Prints this server's device id, creating its key if need be
+    /// Prints the device id of this server. Creates its key if necessary
     #[command(
-        long_about = "Prints this server's device id, creating its key if need be.\n\n\
-        The id is all a filer knows the server by: an operator lists it under \
-        each volume's `allowed_clients` in the ledger, with the mode it may \
-        have. Everyone who reaches the pages acts as this one client."
+        long_about = "Prints the device id of this server. Creates its key if necessary.\n\n\
+        A filer knows the server only by this id. An operator lists the id \
+        under the `allowed_clients` of each volume in the ledger, with a mode. \
+        Everyone who reaches the pages acts as this one client."
     )]
     Id,
-    /// Allows this server on a volume, in the ledger of the lotusd beside it
+    /// Gives this server access to a volume, in the ledger of the local lotusd
     #[command(
-        long_about = "Allows this server on a volume, in the ledger of the lotusd beside it.\n\n\
-        Lists this server's device id under the volume's `allowed_clients`, \
-        as an operator would, under --name. A server listed already keeps its \
-        names and is given --mode under each. Everyone who reaches the pages \
-        acts with what this grants. The filer sees the change once the ledger \
-        reaches its node, which may take a moment."
+        long_about = "Gives this server access to a volume, in the ledger of the local \
+        lotusd.\n\n\
+        Lists the device id of this server under the `allowed_clients` of the \
+        volume, with the name --name. If the server is already listed, it \
+        keeps its names, and each name gets the mode --mode. Everyone who \
+        reaches the pages has this access. The filer applies the change when \
+        the ledger reaches its node. This can take a moment."
     )]
     Enroll(EnrollArgs),
     /// Serves the pages, in the foreground

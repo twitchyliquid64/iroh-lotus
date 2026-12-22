@@ -35,9 +35,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Generate shell completion script
-    #[command(
-        long_about = "Generate a shell tab-completion script for the iroh-lotus daemon.\nSupported shells include bash, zsh, elvish and fish.\n\n   source <(minimald completions bash)"
-    )]
+    #[command(long_about = "Generates a shell completion script for lotusd.\n\
+        The shells are bash, zsh, elvish and fish.\n\n   \
+           source <(lotusd completions bash)")]
     Completions(CompletionsArgs),
     /// Runs the daemon in the foreground
     Run(RunArgs),
@@ -46,11 +46,11 @@ enum Command {
     /// Joins an existing cluster with an invite from `lotusctl invite`
     #[command(
         long_about = "Joins an existing cluster with an invite from `lotusctl invite`.\n\n\
-        Generates this node's keys, dials the node that issued the invite, \
-        pulls the whole chain, and waits to be admitted — its key trusted and \
-        its endpoint listed by the inviting node. Then it exits: run `lotusd \
-        run` to serve. A join that fails leaves nothing behind but the keys, \
-        and the next attempt replaces those."
+        The command makes the keys of this node, dials the node that made the \
+        invite, and pulls the whole chain. Then it waits until the inviting \
+        node admits it: that node trusts the key of this node and lists its \
+        endpoint. Then the command exits. Run `lotusd run` to serve. If a join \
+        fails, only the keys stay on disk, and the next join replaces them."
     )]
     Bootstrap(BootstrapArgs),
     /// Inspects what this node has on disk

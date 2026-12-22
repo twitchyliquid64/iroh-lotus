@@ -1,6 +1,14 @@
 //! The `lotus-git` command: its arguments, and the action of each
 //! subcommand. [`execute`] does all that `main` does, except to read the
 //! arguments and set up logging.
+//!
+//!  - `id` prints the device id of the client.
+//!  - `enroll` lists that id under a repository, through the local lotusd.
+//!  - `ticket` prints the ticket of a repository.
+//!  - `create NAME --on GITD` lists a new repository for a gitd to make.
+//!    `GITD` is the endpoint id that `gitd id` prints.
+//!  - `ls` lists the repositories, each with its gitd and the mode of this
+//!    device on it.
 
 use std::io::{self, Write};
 
@@ -23,25 +31,27 @@ pub struct Cli {
 enum Command {
     /// Prints the device id of this client. Creates its key if necessary
     #[command(
-        long_about = "Prints this client's device id, creating its key if need be.\n\n\
-        The id is all gitd knows a client by: an operator lists it under the \
-        repository's `allowed_clients` in the ledger, with the mode it may \
-        have. Each git command connects from a fresh endpoint that the device \
-        key vouches for, so any number run at once."
+        long_about = "Prints the device id of this client. Creates its key if necessary.\n\n\
+        gitd knows a client only by this id. An operator lists the id under \
+        the `allowed_clients` of a repository in the ledger, with a mode. Each \
+        git command connects from a new endpoint that the device key vouches \
+        for. Thus many git commands of one device can run at the same time."
     )]
     Id,
     /// Gives this client access to a repository, in the ledger of the local lotusd
     Enroll(EnrollArgs),
     /// Prints a ticket for a repository, for a client that has no local lotusd
     #[command(long_about = "Prints a ticket for a repository.\n\n\
-        A client with no lotusd beside it clones `lotus::<ticket>`; one with a \
-        lotusd clones `lotus://<name>` and follows gitd when it moves.")]
+        A client that has no local lotusd clones `lotus::<ticket>`. A client \
+        that has a local lotusd clones `lotus://<name>`, and follows gitd when \
+        gitd moves.")]
     Ticket(RepoArgs),
     /// Lists a new repository in the ledger, for a gitd to make
     #[command(
         long_about = "Lists a new repository in the ledger, for a gitd to make.\n\n\
-        The gitd whose endpoint id is --on (`gitd id`) sees the entry, makes \
-        the bare repository below its root, and fills in its address."
+        --on gives the endpoint id of the gitd (`gitd id` prints it). That \
+        gitd sees the entry, makes the bare repository below its root, and \
+        writes its address to the entry."
     )]
     Create(CreateArgs),
     /// Lists the repositories in the ledger

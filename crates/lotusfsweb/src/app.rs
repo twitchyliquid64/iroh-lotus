@@ -2,13 +2,27 @@
 //!
 //! Each place on a volume has one URL, `/v/<volume>[/<path>]`. The HTTP
 //! method sets the action at that place:
-//!  - `GET` shows the place.
+//!  - `GET` shows the place: the listing of a directory, the attributes of a
+//!    file with a preview if the file is text of at most 64 KiB, or the
+//!    target of a symlink.
 //!  - `POST` adds an entry to the directory at the place: the files of a
 //!    multipart form, or the directory that an ordinary form names.
-//!  - `PATCH` gives the place a different name.
-//!  - `DELETE` removes the place.
+//!  - `PATCH` gives the place a different name in the same directory. It
+//!    refuses a name that is in use, although the rename of the protocol
+//!    replaces the target. From a page, a typing error could thus delete a
+//!    file.
+//!  - `DELETE` unlinks a file or a symlink, or removes an empty directory.
 //!
 //! `/raw/<volume>/<path>` gives the contents of a file.
+//!
+//! The routes of a place have no body limit, because an upload has the size
+//! of its file. The handlers read the small forms on the same routes
+//! themselves, up to 16 KiB.
+//!
+//! The server refuses a write whose `Sec-Fetch-Site` header shows that it
+//! came from another origin (`same_site`). A multipart post needs no
+//! preflight. Thus, without this check, any page in the browser can write to
+//! a volume as this client.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -78,7 +92,9 @@ struct App {
 }
 
 /// The full server: one volume for each session, all speaking for the
-/// device `id`. The server dials a volume only when a user first browses it.
+/// device `id`. The sessions are keyed by the name of their volume. Two
+/// sessions for the same volume are an error. The server dials a volume only
+/// when a user first browses it.
 pub fn router(
     id: DeviceId,
     sessions: impl IntoIterator<Item = Session>,
@@ -129,7 +145,8 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
 /// A form on any page can post files here without permission, and the
 /// filer accepts them as writes from this server. A browser tells the
 /// origin of a request to an address that it trusts: HTTPS, or the local
-/// machine.
+/// machine. A request without the header passes. A request from the same
+/// site but a different origin (`same-site`) is refused.
 async fn same_site(request: Request, next: Next) -> Response {
     let reads = [Method::GET, Method::HEAD, Method::OPTIONS].contains(request.method());
     let from = request.headers().get(SEC_FETCH_SITE);

@@ -114,6 +114,9 @@ pub fn fragment(page: Page<'_>) -> Markup {
     }
 }
 
+/// The sidebar: the namespaces, then the links to the chain page and the peers
+/// page. These links are at the bottom, separate from the namespaces, because
+/// those pages are not namespaces.
 fn sidebar(sidebar: &Sidebar, active: Active<'_>, swap_oob: Option<&str>) -> Markup {
     html! {
         nav #sidebar hx-swap-oob=[swap_oob] aria-label="Namespaces" {

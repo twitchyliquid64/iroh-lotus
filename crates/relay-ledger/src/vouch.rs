@@ -4,6 +4,10 @@
 //! presents a token only from its own relay map, and only when it opens the
 //! connection to that relay. Thus a client puts each relay of the server in
 //! its map, with a token, before it dials.
+//!
+//! The `Session` of `filer-client` and the client of `git-proto` do this
+//! before each dial. Thus a client reaches a server behind a relayd with
+//! any `--relay` setting.
 
 use std::{sync::Arc, time::SystemTime};
 

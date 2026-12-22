@@ -1,4 +1,9 @@
 //! The namespace of a service, through the control socket of a lotusd.
+//!
+//! Each write sets one key, and never a whole map from an earlier read,
+//! because other writers change the namespace at the same time. A nested
+//! write does not create the parents on its path. Thus if the parent of the
+//! key is missing, the write sets the parent whole, with the key in it.
 
 use core::{fmt, marker::PhantomData};
 use std::path::PathBuf;

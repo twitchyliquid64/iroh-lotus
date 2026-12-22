@@ -1,13 +1,15 @@
 //! The filer daemon. It serves volumes of files to clients directly over
-//! iroh. It writes the data that the cluster needs about the volumes to the
-//! ledger of the local lotusd.
+//! iroh, on its own endpoint: the endpoint has its own key, in the state
+//! directory of the filer. It writes the data that the cluster needs about
+//! the volumes to the ledger of the local lotusd.
 //!
 //! The filer configuration ([`Backing`]) sets which volumes the filer serves
 //! and their directories on disk. The filer announces the volumes in the
 //! ledger. The entry of each volume in the `filers` namespace gives the
-//! endpoint of the filer and its addresses. An operator writes to the ledger
-//! which clients can connect ([`ledger`]). The filer gets to the ledger only
-//! through the control socket of the local daemon. A client reads the ledger
+//! endpoint of the filer and its addresses. An operator, or a client that
+//! enrolls itself, writes to the ledger which devices can connect
+//! ([`ledger`]). The filer gets to the ledger only through the control
+//! socket of the local daemon, with `lotus-sdk`. A client reads the ledger
 //! only to find the filer, and only if a lotusd runs next to the client.
 //!
 //! A filer serves a volume, or holds a copy of a volume that a different
@@ -17,8 +19,11 @@
 //! known good state of the namespace:
 //!
 //!  - The view follows the `filers` namespace ([`View`]).
-//!  - The publisher claims the volumes of the filer and keeps their listed
-//!    addresses current.
+//!  - The publisher (the `Publisher` of `service-runtime`) claims the
+//!    volumes of the filer and keeps their listed addresses current. It
+//!    never overwrites the claim of a different filer, except one time at
+//!    start with a takeover. At start, it also makes the schema of the
+//!    namespace in `_lotus_schema` the schema of this build.
 //!  - The gate accepts clients and limits each client to the permission
 //!    that the ledger gives its device. It does the operations of the
 //!    clients on the directory of the volume.

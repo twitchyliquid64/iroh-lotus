@@ -23,6 +23,11 @@
 //! entry of the server in the `replicas` of the item, under the name of the
 //! replica, by the same rules. It does not list an item that no server
 //! listed: a replica is a copy of an item that exists.
+//!
+//! On its first reconcile, the publisher makes the schema of the namespace
+//! in `_lotus_schema` the schema of this server. It replaces a different
+//! schema, such as that of an older server, one time. Thus two server
+//! versions do not replace the schema again and again.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -208,7 +213,8 @@ pub type Standings<S> = BTreeMap<<S as Service>::Name, Standing>;
 pub struct Publisher<S: Service, W> {
     pub client: Client,
     /// The items of the server. The publisher reconciles when they change.
-    /// A server whose items never change can drop the sender.
+    /// They are a watch, so a server can find items while it runs. A server
+    /// whose items never change can drop the sender.
     pub roles: watch::Receiver<Roles<S>>,
     pub addr: W,
     pub view: watch::Receiver<View<S>>,

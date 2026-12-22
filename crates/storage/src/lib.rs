@@ -13,12 +13,13 @@
 //!
 //! The store also keeps the envelope log. The log contains the envelopes,
 //! stored by digest and indexed by parent through
-//! [`children`](Storage::children). Fork resolution walks the log, and a
-//! node gossips from the log. Versions are only the result of applying the
-//! log, and the store can derive a pruned version from the log again.
-//! Versions contain only namespaces. The config of the ledger is also
-//! ordinary namespace data under a reserved key. The store does not keep
-//! it separately.
+//! [`children`](Storage::children). The log stamps each envelope with a
+//! [`StoredAt`]: the time when *this* node first saw the envelope. Fork
+//! resolution walks the log, and a node gossips from the log. Versions are
+//! only the result of applying the log, and the store can derive a pruned
+//! version from the log again. Versions contain only namespaces. The config
+//! of the ledger is also ordinary namespace data under a reserved key. The
+//! store does not keep it separately.
 //!
 //! The interface is namespace-granular and path-granular on purpose. A
 //! backend can keep state on disk and load only the data that an envelope
@@ -30,6 +31,11 @@
 //! them. Thus backends apply them mechanically. Every backend must pass the
 //! [`conformance`] suite, so two backends cannot disagree about the result
 //! of a commit.
+//!
+//! The crate has two backends. [`MemStorage`] keeps all state in memory.
+//! `SqliteStorage` keeps it in an SQLite file, and is behind the default
+//! feature `sqlite`. A crate that needs only the pure helpers in [`value`]
+//! turns the default features off, and builds no SQLite.
 
 use wire::{
     Envelope, EnvelopeDigest,
@@ -285,7 +291,8 @@ pub trait Storage {
     /// records when this node first saw the envelope, not when the record
     /// was last written. If the status is upgraded an hour later, the
     /// envelope must not look an hour younger. The value is only local
-    /// bookkeeping. See [`StoredAt`] for why no decision may use it.
+    /// bookkeeping. See [`StoredAt`] for why no consensus decision may use
+    /// it.
     fn put_envelope(
         &mut self,
         digest: EnvelopeDigest,

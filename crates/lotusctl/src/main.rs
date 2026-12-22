@@ -1,3 +1,32 @@
+//! `lotusctl`, the command-line client of a running `lotusd`.
+//!
+//! The binary talks to the daemon only through its control socket, with
+//! `lotus-sdk`. It reads no ledger data from disk, binds no iroh endpoint,
+//! and holds no key: the daemon signs each write. A request uses one
+//! connection, and `watch` reads the stream of answers until it is
+//! interrupted.
+//!
+//! The socket is `local.sock` in the state directory of the daemon. The
+//! directory is `--state-dir` (or `LOTUS_STATE_DIR`). If neither is set, it
+//! is the first that exists of the directory of the user and
+//! `/var/lib/lotus`, the directory of a machine-wide daemon
+//! (`lotus_sdk::find_state_dir`).
+//!
+//! `--format` sets the output:
+//!  - `text` (the default) prints labelled lines for a person. `chain` and
+//!    `show` print one stanza for each envelope, from the `render` crate.
+//!    `--color` controls the colour.
+//!  - `json` prints one pretty-printed JSON document, never coloured.
+//!    `watch` prints one JSON object on each line, because its output is a
+//!    stream.
+//!
+//! Values are plain JSON literals, for input and for output. Plain JSON has
+//! no form for a trusted key. `--tagged` selects the tagged JSON form of the
+//! ledger, which has a form for each value type, and `set-key` writes a key
+//! directly.
+//!
+//! A failure prints the error on standard error, and the exit code is 1.
+
 use std::{collections::BTreeMap, fmt, path::PathBuf, process::ExitCode, time::Duration};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -34,49 +63,47 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Generate shell completion script
-    #[command(
-        long_about = "Generate a shell tab-completion script for lotusctl.\nSupported shells include bash, zsh, elvish and fish.\n\n   source <(lotusctl completions bash)"
-    )]
+    #[command(long_about = "Generates a shell completion script for lotusctl.\n\
+        The shells are bash, zsh, elvish and fish.\n\n   \
+           source <(lotusctl completions bash)")]
     Completions(CompletionsArgs),
-    /// Prints the canonical chain the daemon holds, oldest envelope first
+    /// Prints the canonical chain that the daemon holds, oldest envelope first
     Chain(ChainCommand),
     /// Prints the named envelopes, from any position in the daemon's log
     Show(ShowCommand),
-    /// Prints a value from a namespace, and the head it was read at
+    /// Prints a value from a namespace, and the head at which it was read
     #[command(alias = "read")]
     Get(GetCommand),
     /// Lists each namespace in the ledger and the shape of its value
     #[command(
         alias = "ls",
-        long_about = "Lists every namespace the ledger holds and the shape of its value.\n\n\
-        Read at the head the daemon stands at, which is printed alongside. \
-        Each namespace is named with what its value is at the root — a `map` \
-        or an `array`, which a path can be walked into, or a `leaf`: a \
-        string, a whole number, a boolean or a trusted key, with nothing \
-        inside it a path addresses. What a namespace actually holds is \
-        `get`."
+        long_about = "Lists each namespace in the ledger and the shape of its value.\n\n\
+        The command reads at the current head of the daemon, and prints that \
+        head. For each namespace, it prints the shape of the root value: \
+        `map`, `array` or `leaf`. A path can go into a map or an array. A leaf \
+        is a string, an integer, a boolean or a trusted key, and a path cannot \
+        go into it. Use `get` to see the value of a namespace."
     )]
     List,
     /// Reports the number of entries in a map or array, without fetching it
     #[command(
         alias = "count",
-        long_about = "Reports how many entries a map or array holds, without fetching it.\n\n\
-        Read at the head the daemon stands at, which is printed alongside. \
-        Only the count crosses the socket, so counting a map of ten thousand \
-        entries costs what counting one of three does — where `get` would \
-        carry the whole value back.\n\n\
-        A leaf — a string, a whole number, a boolean or a trusted key — holds \
-        no entries, and is reported as a leaf rather than as zero. So is a \
-        path that addresses nothing, which is reported as not set."
+        long_about = "Reports the number of entries in a map or array, without fetching it.\n\n\
+        The command reads at the current head of the daemon, and prints that \
+        head. Only the count goes over the socket. Thus the cost does not \
+        depend on the size of the value, and `get` is not necessary.\n\n\
+        A leaf (a string, an integer, a boolean or a trusted key) has no \
+        entries. The command reports it as a leaf, not as zero. It reports a \
+        path that addresses nothing as not set."
     )]
     Len(LenCommand),
     /// Lists the keys of a map, without fetching their values
     #[command(
-        long_about = "Lists the keys of a map, without fetching what they hold.\n\n\
-        Read at the head the daemon stands at, which is printed alongside. \
-        Only the keys cross the socket, never the values under them. An array \
-        is listed as its indices, 0 up to one less than its length; a leaf has \
-        no keys to list, and neither does a path that addresses nothing."
+        long_about = "Lists the keys of a map, without fetching their values.\n\n\
+        The command reads at the current head of the daemon, and prints that \
+        head. Only the keys go over the socket, never the values. For an \
+        array, the command lists the indices, from 0. A leaf has no keys, and \
+        a path that addresses nothing has no keys."
     )]
     Keys(KeysCommand),
     /// Writes a value into a namespace
@@ -84,17 +111,18 @@ enum Command {
         alias = "weak-set",
         override_usage = "lotusctl set <NAMESPACE> [PATH] <VALUE>",
         long_about = "Writes a value into a namespace.\n\n\
-        The write is chained onto whatever head the daemon stands at, with no \
-        precondition on what was there before, and carries this one node's \
-        signature. Given a PATH, the value replaces what the path addresses; \
-        every parent of it must already exist. Without one, the whole namespace \
-        is set, and created if the ledger does not hold it.\n\n\
-        The value is always the last argument, so `set cfg 7` writes the whole \
-        namespace and `set cfg port 443` one key inside it.\n\n\
-        The value is always a JSON literal: a string, a whole number, true or \
-        false, an array or an object. A string is quoted even when it is one \
-        word, so `set cfg '\"hello\"'` writes the string hello and `set cfg 7` \
-        the number 7. A public key, which JSON has no shape for, is `set-key`."
+        The daemon chains the write onto its current head, with no condition \
+        on the old value, and signs it with the key of this node only. With a \
+        PATH, the value replaces the value at the path, and every parent of \
+        the path must exist. Without a PATH, the value replaces the whole \
+        namespace, and the command makes the namespace if it does not exist.\n\n\
+        The value is always the last argument. Thus `set cfg 7` writes the \
+        whole namespace, and `set cfg port 443` writes one key in it.\n\n\
+        The value is always a JSON literal: a string, an integer, true or \
+        false, an array or an object. A string needs quotes, also when it is \
+        one word. Thus `set cfg '\"hello\"'` writes the string hello, and `set \
+        cfg 7` writes the number 7. JSON has no form for a public key. Use \
+        `set-key` to write one."
     )]
     Set(SetCommand),
     /// Writes a public key into a namespace
@@ -102,9 +130,9 @@ enum Command {
         override_usage = "lotusctl set-key <NAMESPACE> [PATH] <PUBLIC_KEY> --weight <WEIGHT> \
         [--meta <KEY=VALUE>]...",
         long_about = "Writes a public key into a namespace.\n\n\
-        As `set` does, but the value is a key, written as it is printed: \
-        `ed25519:` and its 64 hex digits. It is stored as a key, which `set` \
-        can write only in the --tagged form."
+        The command works as `set` does, but the value is a key. Write the key \
+        as the commands print it: `ed25519:` and 64 hex digits. The ledger \
+        stores it as a key. `set` can write a key only in the --tagged form."
     )]
     SetKey(SetKeyCommand),
     /// Appends a value to an array in a namespace
@@ -112,12 +140,13 @@ enum Command {
         alias = "weak-push",
         override_usage = "lotusctl append <NAMESPACE> [PATH] <VALUE>",
         long_about = "Appends a value to an array in a namespace.\n\n\
-        Chained onto whatever head the daemon stands at, as `set` is. Given a \
-        PATH, the value is appended to the array the path addresses; a path \
-        addressing nothing under an existing map starts a one-entry array. \
-        Without one, the namespace's whole value must be one array.\n\n\
-        The value is always the last argument, and always a JSON literal with \
-        strings quoted."
+        The daemon chains the write onto its current head, as for `set`. With \
+        a PATH, the command appends the value to the array at the path. If the \
+        path addresses nothing and its parent map exists, the command makes an \
+        array with one entry. Without a PATH, the whole value of the namespace \
+        must be one array.\n\n\
+        The value is always the last argument, and always a JSON literal. A \
+        string needs quotes."
     )]
     Append(AppendCommand),
     /// Adds to an integer in a namespace
@@ -125,60 +154,62 @@ enum Command {
         aliases = ["weak-increment", "incr"],
         override_usage = "lotusctl increment <NAMESPACE> [PATH] <DELTA>",
         long_about = "Adds to an integer in a namespace.\n\n\
-        Chained onto whatever head the daemon stands at, as `set` is. Given a \
-        PATH, the delta is added to the integer the path addresses; without \
-        one, the namespace's whole value must be one integer. Either way it \
-        must already exist. A negative delta decrements. The sum is clamped up \
-        to --min and down to --max where they are given.\n\n\
-        The delta is always the last argument, so `increment cfg 5` adds to the \
-        whole namespace and `increment cfg n 5` to one key inside it."
+        The daemon chains the write onto its current head, as for `set`. With \
+        a PATH, the command adds the delta to the integer at the path. Without \
+        a PATH, the whole value of the namespace must be one integer. In both \
+        cases, the integer must exist. A negative delta subtracts. If --min or \
+        --max is given, the result is not less than --min and not more than \
+        --max.\n\n\
+        The delta is always the last argument. Thus `increment cfg 5` adds to \
+        the whole namespace, and `increment cfg n 5` adds to one key in it."
     )]
     Increment(IncrementCommand),
     /// Removes one value from a namespace, or deletes the namespace
     #[command(
         alias = "weak-delete",
         long_about = "Removes one value from a namespace, or deletes the namespace.\n\n\
-        Chained onto whatever head the daemon stands at, as `set` is. Given a \
-        PATH, what the path addresses is removed — a key from its map, an \
-        element from its array — and must already be there. Without one, the \
-        whole namespace is deleted.\n\n\
-        Removing whichever entries meet a condition, rather than one value \
-        named outright, is `delete`."
+        The daemon chains the write onto its current head, as for `set`. With \
+        a PATH, the command removes the value at the path: a key from its map, \
+        or an element from its array. The value must exist. Without a PATH, \
+        the command deletes the whole namespace.\n\n\
+        To remove each entry that meets a condition, use `delete`."
     )]
     Unset(UnsetCommand),
     /// Removes the entries of a map or array that meet every condition
     #[command(
         long_about = "Removes the entries of a map or array that meet every condition.\n\n\
-        Chained onto whatever head the daemon stands at, as `set` is. What the \
-        PATH addresses — or the namespace's whole value, given no path — must \
-        be a map or an array, and every entry meeting all the --where \
-        conditions is removed: `--where id=\"web-1\"` matches an entry whose \
-        `id` field is the string web-1, and `--where =7` an entry that is \
-        itself the number 7. Matching nothing is fine — the write still \
-        lands.\n\n\
-        Removing one value named outright is `unset`."
+        The daemon chains the write onto its current head, as for `set`. The \
+        value at the PATH (or the whole value of the namespace, without a \
+        PATH) must be a map or an array. The command removes each entry that \
+        meets all the --where conditions. `--where id=\"web-1\"` matches an \
+        entry whose `id` field is the string web-1. `--where =7` matches an \
+        entry that is the number 7. If no entry matches, the write is still \
+        made.\n\n\
+        To remove one value by its path, use `unset`."
     )]
     Delete(DeleteCommand),
     /// Invites a new node into the cluster and prints its join word
     #[command(
-        long_about = "Invites a new node into the cluster, printing the word it joins with.\n\n\
-        Run `lotusd bootstrap <word>` on a blank node: it dials this daemon, \
-        pulls the chain, and is then admitted — its key trusted at --weight and \
-        its endpoint listed — by this daemon's signature alone. The word carries \
-        a one-time secret the daemon keeps in memory until it is used or --ttl \
-        passes, so treat it as a credential and hand it over privately."
+        long_about = "Invites a new node into the cluster and prints its join word.\n\n\
+        Run `lotusd bootstrap <word>` on a blank node. The node dials this \
+        daemon and pulls the chain. Then this daemon admits the node with its \
+        signature only: it trusts the key of the node at --weight, and lists \
+        the endpoint of the node. The word contains a one-time secret. The \
+        daemon keeps the secret in memory until a node uses it or --ttl \
+        passes. The word is a credential: keep it secret."
     )]
     Invite(InviteCommand),
     /// Prunes envelopes outside the daemon's retention policy and reports
     /// the change of the oldest envelope
     #[command(
-        long_about = "Prunes envelopes past the daemon's retention policy, reporting how the \
-        oldest envelope moved.\n\n\
-        Eager where the daemon's own periodic pass waits for enough to be worth \
-        a sweep: however little is eligible goes now. What the policy keeps is \
-        untouched either way — the newest envelopes (the daemon's \
-        --keep-envelopes), everything held for less than the ledger's \
-        _lotus_min_keep_minutes floor, and the roots pinned by pending invites."
+        long_about = "Prunes envelopes outside the retention policy of the daemon, and \
+        reports the change of the oldest envelope.\n\n\
+        The periodic pass of the daemon waits until there are enough envelopes \
+        to prune. This command prunes immediately, also if only a few \
+        envelopes can go. In both cases, the policy keeps the newest envelopes \
+        (--keep-envelopes of the daemon), all envelopes held for less than the \
+        `_lotus_min_keep_minutes` floor of the ledger, and the roots that \
+        pending invites pinned."
     )]
     Compact,
     /// Reports the daemon's identity, the part of the chain it holds, and
@@ -189,12 +220,12 @@ enum Command {
     /// Reports changes to the chain when they occur, until interrupted
     #[command(
         override_usage = "lotusctl watch <NAMESPACE> [PATH] | --head | --envelope <DIGEST>",
-        long_about = "Reports movements of the chain as they happen, until interrupted.\n\n\
-        One thing is watched per invocation — a connection carries one request \
-        — named either as a namespace with an optional path inside it, or with \
-        --head for every movement of the canonical head whatever it changed, or \
-        with --envelope for one envelope leaving the canonical chain as a reorg \
-        rewrites past it."
+        long_about = "Reports changes to the chain when they occur, until interrupted.\n\n\
+        Each invocation watches one thing, because a connection carries one \
+        request. Give a namespace, with an optional path in it. Or give \
+        --head, to report every move of the canonical head. Or give \
+        --envelope, to report when a reorg removes one envelope from the \
+        canonical chain."
     )]
     Watch(WatchCommand),
 }
@@ -268,9 +299,9 @@ struct Target {
     #[arg(value_parser = parse_namespace_key, value_name = "NAMESPACE")]
     key: NamespaceKey,
 
-    /// A path within it, written as `servers[0].host` (put a key that
-    /// contains `.` or `[` in brackets and quotes, `['my.key']`); if not
-    /// given, the whole namespace
+    /// A path in the namespace, written as `servers[0].host`. Put a key
+    /// that contains `.` or `[` in brackets and quotes: `['my.key']`.
+    /// Without a path, the whole namespace
     path: Option<SubkeyPath>,
 }
 
@@ -286,7 +317,7 @@ struct TargetValue {
     #[arg(value_parser = parse_namespace_key, value_name = "NAMESPACE")]
     key: NamespaceKey,
 
-    /// The path to write at, then the value to write there; one argument
+    /// The path to write at, then the value to write there. One argument
     /// alone writes the whole namespace
     #[arg(
         num_args = 1..=2,
@@ -311,8 +342,8 @@ struct TargetKey {
     #[arg(value_parser = parse_namespace_key, value_name = "NAMESPACE")]
     key: NamespaceKey,
 
-    /// The path to write at, then the key to write there as `ed25519:` and
-    /// its 64 hex digits; the key alone writes the whole namespace
+    /// The path to write at, then the key to write there, as `ed25519:` and
+    /// 64 hex digits. The key alone writes the whole namespace
     #[arg(num_args = 1..=2, required = true, value_name = "[PATH] PUBLIC_KEY")]
     rest: Vec<String>,
 }
@@ -343,9 +374,9 @@ fn split_path_value(rest: &[String]) -> Result<(Option<SubkeyPath>, &str), MainE
 /// The format of values, for input and for output.
 #[derive(Debug, Args)]
 struct ValueArgs {
-    /// Read and write values in the ledger's tagged JSON form,
+    /// Read and write values in the tagged JSON form of the ledger,
     /// `{"type": "int", "value": 7}`, which supports every value type and
-    /// trusted keys; plain JSON otherwise
+    /// trusted keys. Without this flag, values are plain JSON
     #[arg(long)]
     tagged: bool,
 }
@@ -444,8 +475,8 @@ struct DeleteCommand {
     target: Target,
 
     /// Remove the entries whose value at PATH is VALUE, written
-    /// `id="web-1"`; an empty PATH matches the entry itself, `=7`.
-    /// Repeatable: an entry must meet every condition
+    /// `id="web-1"`. An empty PATH matches the entry itself: `=7`.
+    /// Repeat for more conditions. An entry must meet every condition
     #[arg(long, value_name = "[PATH]=VALUE", required = true)]
     r#where: Vec<String>,
 
@@ -797,8 +828,8 @@ struct InviteCommand {
     #[arg(long, default_value_t = 1)]
     weight: u32,
 
-    /// How long the invite stays valid, written like `90s`, `15m` or `2h`;
-    /// the daemon sets a maximum
+    /// How long the invite stays valid, written like `90s`, `15m` or `2h`.
+    /// The daemon sets a maximum
     #[arg(long, value_parser = parse_window, default_value = "10m")]
     ttl: Duration,
 }

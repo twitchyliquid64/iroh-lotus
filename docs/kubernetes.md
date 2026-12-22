@@ -1,31 +1,25 @@
 # Running lotusd in Kubernetes
 
-Images are published to `ghcr.io/twitchyliquid64/iroh-lotus` for `linux/amd64` and
-`linux/arm64`. Each release is tagged with its version (`0.0.4`) and `latest`. Every push to
-`main` is published as `main` and as an immutable `sha-<commit>`. Use a version tag or a
-`sha-` tag instead of `main` or `latest` for a deployment that must not change when a pod is
-rescheduled. The binaries are static, so the image is `distroless/static` and has no shell
-or package manager.
-`lotusd`, `lotusctl` and `lotusweb` are all on `PATH`. `LOTUS_STATE_DIR` is preset to
-`/var/lib/lotus`, so `kubectl exec … lotusctl status` finds the control socket without a
-setting for its location.
+This page runs one `lotusd` node as a pod. The [README](../README.md#containers) describes
+the image and its tags. For a deployment that must not change when a pod is rescheduled, use
+a version tag or a `sha-<commit>` tag, not `main` or `latest`.
 
-```sh
-docker run --rm -v lotus:/var/lib/lotus ghcr.io/twitchyliquid64/iroh-lotus:latest
-```
+The image has no shell. `LOTUS_STATE_DIR` is `/var/lib/lotus` in the image, so
+`kubectl exec … lotusctl status` finds the control socket.
 
 ## Deployment requirements
 
 The identity of a node is in the state directory. The identity is the signing key, the
-endpoint id, and the `cluster-nodes` entry that the ledger holds for the node. This has
+endpoint id, and the entry that the `_lotus_nodes` namespace of the ledger holds for the
+node. This has
 three consequences for the steps below:
 
 - **Use one replica per state directory, and never clone the volume.** Two daemons on
-  copies of one state dir are two nodes that claim one endpoint id. `addr_publish`
-  intentionally does not capture an entry that is listed under another endpoint. Thus the
-  copy does not take over the entry. It stays unlisted.
+  copies of one state directory are two nodes that claim one endpoint id. A daemon never
+  takes over an entry that is listed under a different endpoint. Thus the copy does not
+  take over the entry of the original.
 - **The volume is the node.** If you lose the volume, the node is gone from the cluster.
-  Its `cluster-nodes` entry stays in the ledger, and the node must join again with a new
+  Its `_lotus_nodes` entry stays in the ledger, and the node must join again with a new
   invite. Back up the volume, or accept a new join as the recovery procedure.
 - **The node joins one time, out of band.** `lotusd bootstrap` refuses a state directory
   that already contains a cluster (`AlreadyInitialized`). Thus it cannot be an init
@@ -77,9 +71,8 @@ spec:
       containers:
         - name: bootstrap
           image: ghcr.io/twitchyliquid64/iroh-lotus:latest
-          # The invite is an argument, so it would otherwise be visible in the pod
-          # spec to anyone who can read it; $(…) is Kubernetes' own env substitution,
-          # not a shell — the image has no shell to expand it.
+          # The invite comes from a Secret, so the pod spec does not show it.
+          # Kubernetes expands $(…) itself. The image has no shell.
           args: ["lotusd", "bootstrap", "$(LOTUS_INVITE)"]
           env:
             - name: LOTUS_INVITE
@@ -134,8 +127,8 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-          # `lotusctl status` answers over the control socket, so it succeeds only
-          # once the daemon is actually serving — not merely running.
+          # `lotusctl status` uses the control socket, so it succeeds only when
+          # the daemon serves requests.
           readinessProbe:
             exec:
               command: ["lotusctl", "status"]
@@ -149,11 +142,11 @@ spec:
             - name: state
               mountPath: /var/lib/lotus
 
-        # Optional. lotusweb binds 127.0.0.1:8080 by default, which nothing outside
-        # the pod can reach, so it is told to bind the pod's own address. It shares
-        # the daemon's state dir because that is where the control socket is, and it
-        # can write to the ledger — put an authenticating proxy in front of it, or
-        # leave it out and use `kubectl exec … lotusctl`.
+        # Optional. By default, lotusweb listens on 127.0.0.1:8080, which nothing
+        # outside the pod can reach. Thus `--listen` gives it the pod address.
+        # It mounts the state directory of the daemon for the control socket.
+        # It can write to the ledger. Put a proxy that authenticates in front
+        # of it, or remove it and use `kubectl exec … lotusctl`.
         - name: lotusweb
           image: ghcr.io/twitchyliquid64/iroh-lotus:latest
           args: ["lotusweb", "--listen", "0.0.0.0:8080"]
@@ -201,15 +194,15 @@ kubectl -n lotus exec statefulset/lotusd -c lotusd -- lotusctl status
 
 The daemon dials out. Nothing needs to reach it on a fixed port, so you do not need a
 `hostPort` or an inbound rule. The daemon selects an ephemeral UDP port and connects to
-peers through iroh hole-punching. If hole-punching fails, it uses the n0 relays.
-`--relay https://relay.example.com` uses your own relay server instead. `--relay none`
-turns relays off and allows only direct connections. On pod networking, this usually
-means that the node communicates only with peers that it can route to directly.
+peers through iroh hole-punching. If hole-punching fails, it uses a relay: by default the
+public n0 relays. `--relay` (or `LOTUS_RELAY`) selects other relays, or `none` for direct
+connections only (see [lotus.md](lotus.md#network-settings)). On pod networking, `none`
+usually means that the node communicates only with peers that it can route to directly.
 
 Pod addresses cause one problem: the IP address of a pod is not reachable from outside the
-cluster, and it changes on every reschedule. `addr_publish` publishes the address of the
-node again each time it moves, so the ledger stays current automatically. During this
-time, the relay carries the traffic. If peers are on the same LAN as the node and you want
+cluster, and it changes on every reschedule. The daemon writes its address to the ledger
+again each time the address moves, so the ledger stays current. During this time, the
+relay carries the traffic. If peers are on the same LAN as the node and you want
 them to connect directly, set `hostNetwork: true`. This puts the daemon on the addresses of
 the Kubernetes node itself. The disadvantage is that the pod can see the whole network
 namespace of the host.
@@ -220,8 +213,8 @@ On a dual-stack pod, the daemon also uses IPv4. It binds an IPv4 socket next to 
 socket, probes and reaches the relays over IPv4, and lists its IPv4 pod and NAT addresses
 in the ledger. `--bind '[::]:0'` (or `LOTUS_BIND='[::]:0'`) stops all IPv4 use: no IPv4
 socket, no IPv4 probes, relays reached only at their AAAA addresses, no port mapping, and
-no IPv4 address published or dialled. Set it on the `bootstrap` init container and on the
-daemon, because both run an endpoint. `lotusctl status` shows the active family as
+no IPv4 address published or dialled. Set it on the bootstrap Job and on the daemon,
+because both run an endpoint. `lotusctl status` shows the active family as
 `ip-family`.
 
 ```yaml

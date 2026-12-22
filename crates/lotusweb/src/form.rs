@@ -1,11 +1,18 @@
 //! Forms made from a schema. A form has one input per value, with the type
-//! that the schema sets. The same schema reads the submission back.
+//! that the schema sets. The schema also reads the submission back.
 //!
 //!  - A string, an integer and a bool each get the applicable input.
 //!  - An array of strings or integers gets one line per item.
 //!  - A struct gets one input per field. Nested structs are nested.
 //!  - Other types (maps, arrays of containers, `any`) are typed as JSON inside
 //!    the form, and have no typed form of their own.
+//!
+//! The inputs of a typed form have the names `f` (the value) and `f.<field>`
+//! (a field of a struct). The server reads them back with the schema as it is
+//! at submission, not as it was when the form was made.
+//!
+//! The form controls only the shape of the input. The ledger decides if a
+//! value conforms.
 //!
 //! An optional field that is blank is omitted, so a blank cannot mean the
 //! empty string there. A required field that is blank becomes the empty value

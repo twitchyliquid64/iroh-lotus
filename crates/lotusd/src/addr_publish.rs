@@ -1,4 +1,4 @@
-//! The address-publishing actor. It keeps the `cluster-nodes` listing of
+//! The address-publishing actor. It keeps the `_lotus_nodes` listing of
 //! this node the same as the address where its endpoint is reachable.
 //!
 //! [`peer_egress`](crate::peer_egress) reads the listings. This actor is
@@ -14,6 +14,15 @@
 //! the endpoint to the mainloop. [`Core::advertise`](crate::Core::advertise)
 //! compares it with the ledger and writes only if they are different. A
 //! wake that finds no change costs one read.
+//!
+//! The actor maintains the transports only for the endpoint that the
+//! ledger already names. A delisted node stays delisted, and a node that is
+//! listed under another endpoint id does not change: see
+//! [`Core::advertise`](crate::Core::advertise). [`PublishState`] is the
+//! state of the listing, which `lotusctl status` reports.
+//!
+//! The address comes from `Endpoint::watch_addr`. The addresses of
+//! `--advertise` are added to it before the actor sees it.
 //!
 //! The address of an endpoint changes frequently: each interface or relay
 //! event changes it. Each publish is a signed envelope on a permanent chain.

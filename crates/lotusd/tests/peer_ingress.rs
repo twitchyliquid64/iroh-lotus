@@ -52,7 +52,7 @@ fn run_of(keys: &NodeKeys, prev: EnvelopeDigest, label: &str, n: usize) -> Vec<E
         .collect()
 }
 
-/// The `cluster-nodes` value that lists `entries`.
+/// The `_lotus_nodes` value that lists `entries`.
 fn cluster_nodes(entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) -> Value {
     Value::Map(
         entries
@@ -133,7 +133,7 @@ impl Node {
         }
     }
 
-    /// Replaces the `cluster-nodes` of this node with `entries`.
+    /// Replaces the `_lotus_nodes` of this node with `entries`.
     async fn list(
         &self,
         keys: &NodeKeys,

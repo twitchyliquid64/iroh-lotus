@@ -2,7 +2,8 @@
 //!
 //! Each path that the filer opens for a client resolves below the root of
 //! the volume. The root is a [`Dir`], and a path cannot go out of a [`Dir`]:
-//! not with `..`, and not through a symlink that a client made. A client
+//! not with `..`, and not through a symlink that a client made. The filer
+//! never follows a symlink that is the last component of a path. A client
 //! names files by [`NodeId`] and [`Name`], never by path.
 //!
 //! The id of a node is its inode number on the backing filesystem. Thus the

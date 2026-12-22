@@ -1,6 +1,10 @@
 //! The relay daemon. It runs an iroh relay server that admits only the
 //! endpoints that the ledger of the local lotusd names, and lists itself in
-//! the `relays` namespace.
+//! `relays.servers` at start.
+//!
+//! The relay is an `iroh-relay` server in the relayd process. Its TLS
+//! certificate comes from ACME or from PEM files ([`Certificate`]), or the
+//! relay serves plain HTTP with no TLS.
 //!
 //! The access rules are in [`relay_ledger::Admitted`]. relayd keeps the last
 //! known good set in memory and judges with it while the ledger cannot be

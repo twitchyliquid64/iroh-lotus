@@ -11,12 +11,22 @@
 //!     the contents, it sets only the mode and modification time, and only
 //!     if they are different.
 //!
+//! [`Options::with_sweep`] is the `--delete` of `lotusfs put`. A plan can
+//! also contain symlinks and directory modes. No `lotusfs` command makes a
+//! plan with these. `filerd` does, for the copy to a replica.
+//!
 //! The push reads the local files through a [`Source`]. The default source
-//! opens each path as it is given.
+//! opens each path as it is given. `filerd` gives the directory of its
+//! volume as the source, so that the push reads below the root of the
+//! volume.
 //!
 //! The steps are a stream. The work goes on only while the stream is
 //! polled. To stop the work, drop the stream. A put that is stopped leaves
 //! the old file as it was.
+//!
+//! The futures of the push are boxed, and they borrow nothing across a put.
+//! Thus the push is `Send`, and a caller can spawn it. For the same reason,
+//! [`Session::put`] takes a plain closure, not an `AsyncFn`.
 
 use std::{
     collections::BTreeMap,
@@ -205,6 +215,9 @@ impl Options {
     /// put there, and each node of a different kind than the plan needs at
     /// its path, before the push writes anything. A directory is emptied
     /// before it is removed.
+    ///
+    /// The sweep is a walk by the client with the operations `ReadDir`,
+    /// `Unlink` and `Rmdir`. Thus it does not need a protocol revision.
     pub fn with_sweep(mut self, dir: Segments) -> Self {
         self.sweep = Some(dir);
         self

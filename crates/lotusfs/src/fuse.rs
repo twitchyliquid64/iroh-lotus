@@ -9,7 +9,7 @@
 //!
 //! Thus the module records each node that the kernel knows about, with its
 //! full id and the directory and name where it was found. If the filer replies
-//! [`Errno::Stale`] to an operation, the module looks the node up again from
+//! `Errno::Stale` to an operation, the module looks the node up again from
 //! its parent, and then tries the operation one more time. If the parent is
 //! also stale, the module looks up the parent from its own parent, and so on
 //! up to the root.
@@ -17,8 +17,17 @@
 //! The kernel callbacks are synchronous and the session is not. Thus each
 //! callback gives its reply to a task on the runtime and returns.
 //!
+//! There are no open handles on files, because the protocol has none. The
+//! module does not implement `open`, so the kernel gets the default reply.
+//! A directory has a handle only to keep its listing: the first `readdir`
+//! reads all of the directory, so the offsets do not change.
+//!
 //! The owner of the mountpoint is shown as the owner of all files, because
-//! the protocol does not send ownership.
+//! the protocol does not send ownership. A change of owner is accepted and
+//! changes nothing.
+//!
+//! The kernel keeps the attributes of a node for one second. Thus a change
+//! by another client can show up to one second late.
 
 use std::{
     collections::HashMap,

@@ -33,7 +33,7 @@ pub struct Config {
     pub name: Option<ClientName>,
     /// The state directory of the local lotusd.
     pub lotus_state_dir: Option<PathBuf>,
-    /// The relay setting: `none`, `n0`, or a relay URL.
+    /// The relay setting: `none`, `n0`, `ledger`, or a relay URL.
     pub relay: Option<String>,
 }
 

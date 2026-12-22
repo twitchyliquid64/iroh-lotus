@@ -133,13 +133,13 @@ impl Node {
         self.endpoint.as_ref().expect("started with an endpoint")
     }
 
-    /// Lists `entries` as this node's `cluster-nodes`.
+    /// Lists `entries` as this node's `_lotus_nodes`.
     async fn list(&self, entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) {
         self.list_named(entries.into_iter().map(|(node, addr)| (node, addr, None)))
             .await;
     }
 
-    /// Lists `entries` as this node's `cluster-nodes`, each under its given
+    /// Lists `entries` as this node's `_lotus_nodes`, each under its given
     /// name, if it has one.
     async fn list_named(
         &self,

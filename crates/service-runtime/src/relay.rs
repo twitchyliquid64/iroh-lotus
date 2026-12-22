@@ -1,5 +1,7 @@
 //! The relays that an endpoint binds with, as given on a command line or in
-//! the environment.
+//! the environment: the `--relay` setting of the service binaries.
+//!
+//! `lotusd` does not use this type. It keeps its own copy of `Relay`.
 
 use std::{fmt, str::FromStr};
 

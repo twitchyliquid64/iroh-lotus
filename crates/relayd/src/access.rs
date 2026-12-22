@@ -2,9 +2,10 @@
 //!
 //! The gate judges each connection once, when it connects, against the last
 //! known good [`Admitted`]: a read-only lookup. The follower reads the
-//! namespaces that decide who is admitted, builds a new set on each change,
-//! and disconnects every connection whose admission the new set no longer
-//! holds.
+//! namespaces that decide who is admitted (`_lotus_nodes`, `relays`,
+//! `filers` and `repos`), builds a new set on each change, and disconnects
+//! every connection whose admission the new set no longer holds
+//! (`Clients::disconnect`).
 
 use std::{
     collections::{BTreeMap, HashMap},

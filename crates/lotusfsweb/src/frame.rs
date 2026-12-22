@@ -1,4 +1,7 @@
 //! How much of a page a request gets.
+//!
+//! `Frame` is a copy of the extractor of `lotusweb`, because the two crates
+//! share no code.
 
 use std::convert::Infallible;
 

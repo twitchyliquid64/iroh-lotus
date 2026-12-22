@@ -6,9 +6,15 @@
 //!   runs it when the peer announces a head that is not the head of this node.
 //! - A uni-stream contains one [`Announce`] frame and nothing else.
 //!
+//! The ingress and the egress share this logic. The egress sends the
+//! announces, and the ingress receives them.
+//!
 //! Each session runs on its own task, so a long pull does not delay the
-//! next announce. The [`Link`] tracks the sessions. From the result of
+//! next announce. The `Link` tracks the sessions. From the result of
 //! each session, it decides whether to close the connection.
+//!
+//! Only one pull runs at a time. All announces that arrive during a pull
+//! cause one more pull after it, not a queue of pulls.
 
 use std::{io, ops::ControlFlow, time::Duration};
 

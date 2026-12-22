@@ -1,5 +1,24 @@
 //! The iroh-lotus daemon.
 //!
+//! [`Core`] is the on-disk cluster: the store, the chain and the keys of
+//! this node. [`Server`] owns the `Core` on one mainloop task. Other code
+//! reaches the `Server` only by actor messages through a [`ServerHandle`].
+//!
+//! The mainloop has three child actors on the iroh endpoint:
+//!  - [`peer_ingress`] accepts the connections of peers.
+//!  - [`peer_egress`] keeps a dialled connection to each listed node.
+//!  - [`addr_publish`] keeps the `_lotus_nodes` listing of this node
+//!    current.
+//!
+//! The ingress and the egress share the per-connection logic in
+//! [`peer_link`]. [`sync_driver`] drives the sans-io machines of the `sync`
+//! crate for them. With `--relay ledger`, the `relay_follow` task keeps the
+//! relays of the endpoint the same as `relays.servers`.
+//!
+//! [`invite`] and [`bootstrap`] join a blank node to a cluster.
+//! [`ip_family`] binds the endpoint and sets the CA roots that it trusts.
+//! Compaction runs on the mainloop: see [`Core::compact`].
+//!
 //! Note: `core` in this crate is a module of this crate. To use the standard
 //! library `core` crate inside this crate, write `::core`.
 

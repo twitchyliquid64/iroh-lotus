@@ -58,6 +58,10 @@ fn lost(closed: ConnectionError) -> Error {
 
 /// Opens a connection from `endpoint` to gitd at `addr` for `service` on
 /// `repo`, speaking for `device`.
+///
+/// Before the dial, it puts each relay that `addr` names in the relay map
+/// of `endpoint`, with a fresh token from `device` (`relay_ledger::vouch`).
+/// Thus the client reaches a gitd behind a relayd with any relay setting.
 pub async fn open(
     endpoint: &Endpoint,
     device: &DeviceKey,

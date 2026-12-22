@@ -4,6 +4,10 @@
 //! integer or as large as a whole checkpoint. The part that fits is written
 //! in a JSON shape, and the remainder is elided. A reader who needs the full
 //! value must ask for JSON.
+//!
+//! The limits are fixed: a width for each line and a budget of lines for
+//! each stanza. Thus a small write shows in full, and a checkpoint does not
+//! fill the screen.
 
 use core::fmt::Write as _;
 

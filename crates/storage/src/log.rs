@@ -9,9 +9,13 @@ use wire::Envelope;
 /// The time when the log of a node first stored an envelope. The node reads
 /// this time from its own clock.
 ///
-/// This value is local bookkeeping for a person who inspects a log. It has
-/// no other use. It is not in the envelope or in a digest, and nodes do not
-/// gossip it. Nothing that is relevant to consensus may use this value.
+/// This value is local bookkeeping. It has two uses:
+///  - A person who inspects a log reads it.
+///  - It is the clock for the retention floor of compaction: how long
+///    *this* node has kept the envelope.
+///
+/// It is not in the envelope or in a digest, and nodes do not gossip it.
+/// Nothing that is relevant to consensus may use this value.
 ///
 /// The value is naive UTC to the millisecond. It has no time zone. Code
 /// compares it only with another reading of the clock of the same node. The

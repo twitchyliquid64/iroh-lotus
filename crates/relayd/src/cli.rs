@@ -1,4 +1,6 @@
 //! The `relayd` command: its arguments, and the action of each subcommand.
+//! `relayd run` runs the relay. `relayd allow NAME DEVICE` writes
+//! `relays.allowed_clients.NAME`.
 //! [`execute`] does all that `main` does, except to read the arguments, set
 //! up logging and listen for signals.
 
@@ -41,9 +43,9 @@ enum Command {
     Run(Box<RunArgs>),
     /// Lets a device use the relays of the cluster, as `relays.allowed_clients.NAME`
     #[command(long_about = "Lets a device use the relays of the cluster.\n\n\
-        The relays also admit every device in the allowed_clients of a filer \
-        volume or a repository, and every server in the ledger; this is for \
-        the other clients.")]
+        The relays already admit every server in the ledger, and every device \
+        in the `allowed_clients` of a volume or a repository. This command is \
+        for all other clients.")]
     Allow(AllowArgs),
 }
 

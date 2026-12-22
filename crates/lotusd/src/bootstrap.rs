@@ -8,16 +8,20 @@
 //!    key of the joiner. The sponsor redeems the token. A token can be
 //!    redeemed one time only, and only before it expires. The sponsor
 //!    replies with [`Welcome`] that contains the root envelope, or with
-//!    [`Refused`].
+//!    [`Refused`]. If the root of the sponsor is a compaction cut, the
+//!    `Welcome` also contains the checkpoint of the state at the root. The
+//!    digest in the invite pins only the envelope. The joiner trusts the
+//!    checkpoint because the sponsor vouches for it.
 //! 2. The joiner checks that the root is the root that the invite pinned.
 //!    It opens its chain on that root, and pulls the remaining envelopes
 //!    over a second bi-stream. This is an ordinary [`sync`] session, and
 //!    the sponsor serves it.
 //! 3. After that, the sponsor admits the joiner: it trusts the key of the
-//!    joiner and lists the endpoint of the joiner, with only the signature
-//!    of the sponsor. Then the sponsor sends [`Admitted`] with the digest of
-//!    the envelope that admitted the joiner. If the join fails before this
-//!    step, the ledger does not change.
+//!    joiner and then lists the endpoint of the joiner, with only the
+//!    signature of the sponsor ([`Core::admit`](crate::Core::admit)). Then
+//!    the sponsor sends [`Admitted`] with the digest of the envelope that
+//!    admitted the joiner. If the join fails before this step, the ledger
+//!    does not change.
 //! 4. The joiner pulls one more time, over a third bi-stream. It checks
 //!    that the admission is on its current chain.
 //!

@@ -28,7 +28,20 @@
 //!
 //! This crate contains only the language: parsing, checking, and walking a
 //! schema. Thus a client can read a schema without the ledger that enforces
-//! it.
+//! it, and without the iroh and storage backends that the ledger needs. The
+//! crate uses `storage` with no default features, only for its pure value
+//! helpers.
+//!
+//! [`Schema::check`] judges a whole value. [`Schema::check_set`] and
+//! [`Schema::check_amend`] judge a nested write from its path, over a
+//! [`Standing`] view of the value before the write. [`Schema::kind`],
+//! [`Schema::description`] and [`Schema::at`] walk a parsed schema, for
+//! code that shows the schema.
+//!
+//! This crate is consensus-critical. An extension to the language changes
+//! the envelopes that nodes accept. This is also true for a keyword that
+//! judges nothing: the parser refuses an unknown keyword, so a node that is
+//! older than the keyword refuses a schema that uses it.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};

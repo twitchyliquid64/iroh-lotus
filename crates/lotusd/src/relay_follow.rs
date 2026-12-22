@@ -1,7 +1,7 @@
 //! The relays of `--relay ledger`: keeps the relay map of the endpoint the
 //! same as `relays.servers` in the ledger.
 //!
-//! The relays admit this node by its endpoint id, which `cluster-nodes`
+//! The relays admit this node by its endpoint id, which `_lotus_nodes`
 //! lists, so it presents no token. The mainloop never awaits this task: it
 //! aborts it on shutdown. Thus the task may await the mainloop.
 

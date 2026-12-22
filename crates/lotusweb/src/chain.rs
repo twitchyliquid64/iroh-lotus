@@ -8,7 +8,11 @@
 //!  - a maximum number of envelopes, or
 //!  - only the envelopes that the node stored within a time window.
 //!
-//! Both limits are in the query string, so a limited view has a normal URL.
+//! Both limits are in the query string (`?limit=`, `?since=`), so a limited
+//! view has a normal URL.
+//!
+//! The summary of an envelope links each namespace and path that the message
+//! targets to the page that shows it.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -108,8 +112,9 @@ fn window(duration: Duration) -> String {
         )
 }
 
-/// The chain page: `frames`, as the daemon sent them for `walk`, head first.
-/// `range` names the ends of the chain.
+/// The chain page. `frames` are the envelopes as the daemon sent them for
+/// `walk`, oldest first. The page shows them head first. `range` names the
+/// ends of the chain.
 pub fn pane(walk: &Walk, range: &ChainRange, frames: &[EnvelopeFrame]) -> Markup {
     let shown: HashSet<_> = frames.iter().map(|frame| frame.digest).collect();
     let count = frames.len();

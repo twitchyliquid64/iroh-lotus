@@ -138,7 +138,7 @@ impl Node {
         self.endpoint.as_ref().expect("started with an endpoint")
     }
 
-    /// Lists `entries` as this node's `cluster-nodes`.
+    /// Lists `entries` as this node's `_lotus_nodes`.
     async fn list(&self, entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) {
         let prev = self.handle.head().await.unwrap();
         let value = Value::Map(

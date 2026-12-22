@@ -88,6 +88,15 @@ pub const CLUSTER_NODES_KEY: &str = "_lotus_nodes";
 /// namespace is absent, or has no entry for a namespace, that namespace has
 /// no requirements.
 ///
+/// Because of this invariant, [`Ledger::apply`] judges a nested write
+/// (`SetNamespaceKey`, `AmendNamespaceKey`) from the path that the write
+/// changes: `Schema::check_set` and `Schema::check_amend`, over a
+/// `Standing` view of the store. It does not materialize the namespace,
+/// which can be hundreds of MB. A write to this namespace reads whole
+/// namespaces, but only the namespaces whose entries it adds or changes.
+/// The other whole reads are a write of a whole namespace, which carries
+/// its value, and a nested write that its path cannot judge.
+///
 /// The schema that applies is the schema at the *parent* of an envelope.
 /// An absent namespace conforms to all schemas. The reserved `_lotus_`
 /// namespaces keep their built-in rules: an entry that names one of them is
@@ -3184,7 +3193,7 @@ mod tests {
                 key: k,
                 reason: ValueError::ClusterNodes(reason),
             } if *k == key(CLUSTER_NODES_KEY) => reason,
-            other => panic!("expected a cluster-nodes refusal, got {other:?}"),
+            other => panic!("expected a _lotus_nodes refusal, got {other:?}"),
         }
     }
 

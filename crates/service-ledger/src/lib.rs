@@ -21,8 +21,8 @@
 //! - [`Locate`] finds the server of an item. A fixed address is one locator,
 //!   [`Cached`] is another, and with the `sdk` feature `Ledger` is a third.
 //! - With the `sdk` feature, `Ledger` is the namespace through the control
-//!   socket of a lotusd: the server of an item, its ticket, and the
-//!   enrollment of a client.
+//!   socket of a lotusd: the server of an item, its ticket, the assignment
+//!   of a new item to a server, and the enrollment of a client.
 
 use core::{fmt, str::FromStr};
 

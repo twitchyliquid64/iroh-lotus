@@ -7,6 +7,22 @@
 //! direct addresses of peers. The endpoint dials relays over TCP outside
 //! those sockets, so the resolver is also narrowed: it returns no results
 //! for lookups of the other family.
+//!
+//! [`bind`] binds the endpoint to the addresses that `--bind` gives. For
+//! IPv6 only, it also turns port mapping off, because UPnP, PCP and NAT-PMP
+//! map IPv4 ports only. Before the egress dials, [`reachable`] drops the
+//! peer addresses of a family that has no socket on the endpoint.
+//!
+//! [`bind`] also sets the CA roots for the TLS that iroh uses with relays,
+//! pkarr servers and DNS-over-HTTPS resolvers. `lotusd` gives it the store
+//! of the host (`CaTlsConfig::system()`, the `platform-verifier` feature of
+//! iroh), never a compiled-in snapshot. Thus when the OS distrusts a root,
+//! lotusd distrusts it too, without a rebuild.
+//!
+//! The two functions are in one module because a custom resolver replaces
+//! the resolver that iroh builds from those roots. The narrowed resolver
+//! must get the same config. If it does not, its DNS-over-HTTPS falls back
+//! to webpki-roots with no error.
 
 use std::{
     future::Future,

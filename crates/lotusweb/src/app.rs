@@ -284,6 +284,7 @@ impl App {
     /// The schema that the value of `key` must conform to in the ledger, if
     /// there is one. A schema that this build cannot parse counts as no
     /// schema: the pages use JSON, and the ledger still checks every write.
+    /// Each request reads the schema again. The server does not keep it.
     async fn schema(&self, key: &NamespaceKey) -> Option<Schema> {
         if key.as_ref().starts_with(RESERVED_PREFIX) {
             return None;
@@ -309,7 +310,9 @@ impl App {
     }
 
     /// The value that a form at `location` submitted. It is the JSON as typed,
-    /// or typed fields read with the schema that the form was drawn from.
+    /// or typed fields. The typed fields are read with the schema as it is at
+    /// submission. If that schema no longer describes the target, the request
+    /// fails.
     async fn submitted(
         &self,
         fields: &Fields,

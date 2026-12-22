@@ -1,5 +1,23 @@
 //! The server actor: one mainloop task that owns the [`Core`]. Other code
 //! reaches it only through the messages that a [`ServerHandle`] sends.
+//!
+//! Each connection on the local control socket gets its own task and its
+//! own handle, so a slow client does not block the mainloop.
+//!
+//! The mainloop spawns the child actors on the iroh endpoint:
+//! [`peer_ingress`](crate::peer_ingress), [`peer_egress`](crate::peer_egress)
+//! and [`addr_publish`](crate::addr_publish). They hold a weak handle,
+//! because the mainloop exits when all strong handles are gone.
+//!
+//! The invite tokens are only in the memory of the mainloop. They expire,
+//! and each token can be redeemed one time. The mainloop refuses to issue
+//! an invite if this node cannot sign an admission alone.
+//!
+//! Compaction runs on the mainloop. An hourly pass moves the oldest
+//! envelope forward with [`Core::compact`], but only if enough envelopes
+//! are prunable. [`ServerHandle::compact`] (`lotusctl compact`) does the
+//! same immediately, however few envelopes are prunable. See
+//! [`Core::compact`] for the envelopes that compaction always keeps.
 
 use core::fmt;
 use std::{
@@ -58,7 +76,7 @@ const COMPACT_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const COMPACT_MIN_PRUNE: u64 = 40;
 
 /// A newly issued invite, and the time for which the sponsor accepts it.
-/// `ttl` is the granted time, capped at [`MAX_INVITE_TTL`], not a clock
+/// `ttl` is the granted time, capped at `MAX_INVITE_TTL`, not a clock
 /// value. The invite records enforce this value, so report this value.
 #[derive(Debug, Clone)]
 pub struct Issued {
@@ -1278,7 +1296,7 @@ impl ServerHandle {
     }
 
     /// Issues an invite that admits one node at `weight`, valid for `ttl`
-    /// (capped at [`MAX_INVITE_TTL`]). The token is only in the memory of
+    /// (capped at `MAX_INVITE_TTL`). The token is only in the memory of
     /// the mainloop.
     pub async fn create_invite(&self, weight: u32, ttl: Duration) -> Result<Issued, InviteError> {
         let (send, recv) = Responder::channel();

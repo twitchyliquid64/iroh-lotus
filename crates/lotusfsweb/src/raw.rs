@@ -1,6 +1,20 @@
 //! The contents of a file as an HTTP response: the full file or one byte
-//! range of it. The server reads the contents from the filer one request at
-//! a time, only as fast as the browser receives them.
+//! range of it.
+//!
+//! A request can ask for one range (`Range`). `If-Range` is compared with
+//! the ETag of the file, which is made from its node id, mtime and size. The
+//! response to a request for several ranges is the full file.
+//!
+//! A task reads the contents from the filer, one request of at most
+//! `MAX_IO_LEN` at a time, into a channel with one slot. Thus the server
+//! reads only as fast as the browser receives. If the file becomes shorter
+//! during a download, the body ends with an error. It does not end cleanly
+//! with fewer bytes than its `Content-Length`.
+//!
+//! An uploaded HTML or SVG file must never run with the access of the page.
+//! Thus all contents are sent with `nosniff` and a `sandbox` CSP. The
+//! browser shows them inline only for a fixed list of types that run no code
+//! (text, images, audio, video). All other types are a download.
 
 use std::ops::Range;
 

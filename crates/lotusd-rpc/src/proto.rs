@@ -433,7 +433,10 @@ pub struct GetChainRange {}
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct GetStatus {}
 
-/// Answers [`GetStatus`].
+/// Answers [`GetStatus`]. It contains all the data that `lotusctl status`
+/// prints: the identity, the endpoint, the chain range, the kept peers (each
+/// with its route), the inbound count, and the name that `_lotus_nodes` gives
+/// to this node and to each peer, if a name is set.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct NodeStatus {
     #[cbor(key = 1)]
@@ -463,7 +466,7 @@ pub struct NodeStatus {
     pub name: Option<String>,
 }
 
-/// The state of the `cluster-nodes` entry for the daemon, compared with the
+/// The state of the `_lotus_nodes` entry for the daemon, compared with the
 /// address that its endpoint reports.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -562,7 +565,7 @@ impl fmt::Display for IpFamily {
 /// One peer to which the daemon keeps a connection.
 #[derive(Debug, Clone, Cbor, PartialEq, Eq)]
 pub struct PeerInfo {
-    /// The node id of the peer, as `cluster-nodes` lists it.
+    /// The node id of the peer, as `_lotus_nodes` lists it.
     #[cbor(key = 1)]
     pub node: KeyId,
     /// The endpoint id of the peer in the ledger, in z-base-32.

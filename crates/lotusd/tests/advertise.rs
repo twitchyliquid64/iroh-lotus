@@ -1,4 +1,4 @@
-//! Tests of a node that keeps its own `cluster-nodes` entry the same as the
+//! Tests of a node that keeps its own `_lotus_nodes` entry the same as the
 //! addresses at which its endpoint is reachable. The tests cover the writes
 //! and refusals of `Core::advertise`, and the daemon that does these updates
 //! automatically over a real endpoint.
@@ -116,7 +116,7 @@ fn listed(core: &Core) -> Option<EndpointAddr> {
     core.peer_addresses().unwrap().get(&core.key_id()).cloned()
 }
 
-/// Returns the whole `cluster-nodes` entry of this node.
+/// Returns the whole `_lotus_nodes` entry of this node.
 fn own_entry(core: &Core) -> Option<Value> {
     let path = SubkeyPath::try_new(vec![Subkey::Key(
         core.key_id().to_hex().as_ref().to_owned(),
@@ -360,7 +360,7 @@ impl Node {
         .unwrap_or_else(|_| panic!("timed out waiting for the publisher to be {state}"));
     }
 
-    /// Replaces the `cluster-nodes` of this node with `entries`.
+    /// Replaces the `_lotus_nodes` of this node with `entries`.
     async fn list(&self, entries: impl IntoIterator<Item = (wire::KeyId, EndpointAddr)>) {
         let prev = self.handle.head().await.unwrap();
         let envelope = Envelope::new(Msg::SetNamespace(SetNamespace {

@@ -22,13 +22,14 @@
 //!
 //! The ledger still checks every write.
 //!
-//! The pages are plain HTML over [htmx](https://htmx.org) 4. Each link and
-//! form fetches only the main pane and swaps it in. The sidebar is sent out of
-//! band with it, so the namespace list and the head are always current. For a
-//! plain navigation, the same URLs return a whole document. htmx also requests
-//! the whole document when it restores history. Thus each link is a real link
-//! that the user can copy or open in a new tab. The forms need htmx, because
-//! HTML alone has no `PUT` or `DELETE`.
+//! The pages are plain HTML over [htmx](https://htmx.org) 4. The htmx build is
+//! vendored in `static/`, and the server embeds it. Each link and form fetches
+//! only the main pane and swaps it in. The sidebar is sent out of band with
+//! it, so the namespace list and the head are always current. For a plain
+//! navigation, the same URLs return a whole document. htmx also requests the
+//! whole document when it restores history. Thus each link is a real link that
+//! the user can copy or open in a new tab. The forms need htmx, because HTML
+//! alone has no `PUT` or `DELETE`.
 //!
 //! The URL spells a ledger location as `lotusctl` spells it on the command
 //! line: `/ns/<namespace>/<path>`, with the path written `servers[0].host`.
@@ -36,13 +37,16 @@
 //!
 //! `/chain` shows the chain that the values fold down from. It shows the
 //! canonical chain as `lotusctl chain` prints it: one stanza per envelope,
-//! newest first. The query string limits it as the flags of that command do.
-//! `/peers` shows the state of the node in the cluster, as `lotusctl status`
-//! prints it. It shows a dot per peer, green when connected. The page polls
-//! itself, so the dots stay current.
+//! newest first. The targets of each envelope link to their pages in the
+//! browser. The query string (`?limit=`, `?since=`) limits the page as the
+//! flags of that command do. `/peers` shows the state of the node in the
+//! cluster, as `lotusctl status` prints it. It shows a dot per peer, green
+//! when connected. The page polls itself, so the dots stay current. The links
+//! to the two pages are at the bottom of the sidebar, separate from the
+//! namespaces.
 //!
 //! Every read and write goes through [`lotus_sdk`]. [`router`] is the whole
-//! server, over a [`Client`](lotus_sdk::Client).
+//! server, an axum `Router` over a [`Client`](lotus_sdk::Client).
 
 mod app;
 pub use app::router;

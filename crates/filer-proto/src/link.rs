@@ -11,7 +11,9 @@
 //!
 //! If you drop an [`Outbound`] that has not ended, it is reset. Thus the
 //! other side sees a broken stream, not a stream that ends early and looks
-//! complete.
+//! complete. The send stream of iroh (noq) does the opposite: a drop
+//! finishes the stream. If the framing still keeps written bytes at that
+//! time, the other side gets a stream that ends cleanly but is truncated.
 
 use std::{
     fmt, io,
