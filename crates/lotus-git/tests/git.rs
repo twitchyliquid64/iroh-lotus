@@ -304,6 +304,7 @@ impl Spy {
              \x20 echo $$ > {at}/pid.part && mv {at}/pid.part {at}/pid\n\
              \x20 env > {at}/env.part && mv {at}/env.part {at}/env\n\
              \x20 if [ -e {at}/fail ]; then echo failing >&2; exit 3; fi\n\
+             \x20 if [ -e {at}/flood ]; then exec yes; fi\n\
              fi\n\
              exec git \"$@\"\n"
         );
@@ -320,6 +321,12 @@ impl Spy {
     /// Makes each `upload-pack` from now on exit 3 before it starts.
     fn fail(&self) {
         std::fs::write(self.dir.path().join("fail"), "").unwrap();
+    }
+
+    /// Makes each `upload-pack` from now on write without end, and read
+    /// nothing.
+    fn flood(&self) {
+        std::fs::write(self.dir.path().join("flood"), "").unwrap();
     }
 
     /// Waits for an `upload-pack` to start. Returns its process id.
@@ -758,6 +765,44 @@ async fn revoking_a_client_kills_its_git() {
     let (code, stderr) = holder.finish().await;
     assert_ne!(code, Some(0));
     assert!(stderr.contains("permission revoked"), "{stderr}");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_goes_while_git_writes_does_not_keep_its_git() {
+    let spy = Spy::new();
+    spy.flood();
+    let program = spy.program();
+    let (_daemon, server, user) = served_by("ro", |gitd| gitd.with_git(program)).await;
+
+    // The client reads nothing, so git blocks on its output. Then the
+    // client closes the connection.
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .secret_key(lotus_auth::endpoint_key())
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let opened = git_proto::client::open(
+        &endpoint,
+        &user.device(),
+        server.endpoint.addr(),
+        name("org/tool"),
+        git_proto::GitService::UploadPack,
+        None,
+    )
+    .await
+    .unwrap();
+    let pid = spy.started().await;
+    assert!(alive(pid).await);
+    opened.conn.close(0u32.into(), b"gone");
+    endpoint.close().await;
+
+    eventually("gitd kills a git whose client went", || async {
+        !alive(pid).await
+    })
+    .await;
 
     server.stop().await;
 }

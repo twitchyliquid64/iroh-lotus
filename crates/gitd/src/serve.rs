@@ -1,12 +1,18 @@
-//! The gate. It accepts connections, judges the device of each against the
-//! ledger, and runs one git service per connection.
+//! The gate. It accepts connections, checks the delegation of each, judges
+//! its device against the grants in the ledger, and runs one git service per
+//! connection.
 //!
-//! git runs with a fixed argv and a cleared environment, which holds only
-//! `GIT_PROTOCOL` (validated), `HOME`, `PATH`, `GIT_CONFIG_NOSYSTEM=1`, and
-//! the device and ledger name of the client for hooks
-//! (`LOTUS_CLIENT_DEVICE`, `LOTUS_CLIENT_NAME`). It is killed when the
-//! connection goes. A device with a read-only grant is refused a push
-//! before git starts.
+//! The service is `git upload-pack --strict --timeout`, `git receive-pack`
+//! or `git upload-archive`. git runs with a fixed argv and a cleared
+//! environment, which holds only `GIT_PROTOCOL` (validated), `HOME`, `PATH`,
+//! `GIT_CONFIG_NOSYSTEM=1`, and the device and ledger name of the client
+//! for hooks (`LOTUS_CLIENT_DEVICE`, `LOTUS_CLIENT_NAME`). The gate kills
+//! git when the connection goes, or when the client stops reading. A device
+//! with a read-only grant is refused a push before git starts
+//! (`Close::ReadOnly`).
+//!
+//! A semaphore limits the git processes that run at the same time. The gate
+//! refuses a client over the limit (`Close::Busy`).
 
 use std::{
     path::{Path, PathBuf},
@@ -164,7 +170,7 @@ async fn serve(conn: &Connection, shared: Shared) -> Option<Close> {
     let (peer, held) = (admitted.peer, admitted.mode);
     let mut view = shared.view.clone();
 
-    let ran = run(admitted, &shared);
+    let ran = run(conn, admitted, &shared);
     tokio::pin!(ran);
     let exited = loop {
         tokio::select! {
@@ -243,7 +249,10 @@ async fn admit(conn: &Connection, shared: &Shared) -> Result<Admitted, Option<Cl
 
 /// Runs git for `admitted` and pipes it through the stream. Returns true if
 /// git exited 0.
-async fn run(admitted: Admitted, shared: &Shared) -> Result<bool, Close> {
+///
+/// If `conn` closes, or the client refuses the output of git, it kills git.
+/// A git that writes to a pipe that nobody reads does not exit by itself.
+async fn run(conn: &Connection, admitted: Admitted, shared: &Shared) -> Result<bool, Close> {
     let Admitted {
         hello,
         peer,
@@ -295,8 +304,9 @@ async fn run(admitted: Admitted, shared: &Shared) -> Result<bool, Close> {
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
 
-    // The copies borrow the streams; they end with this block.
-    let drained = {
+    // The copies borrow the streams; they end with this block. `None` if
+    // the connection closed first.
+    let piped = {
         let feeding = async {
             let fed = tokio::io::copy(&mut recv, &mut stdin).await;
             drop(stdin);
@@ -308,9 +318,12 @@ async fn run(admitted: Admitted, shared: &Shared) -> Result<bool, Close> {
                 while let Ok(Some(line)) = lines.next_line().await {
                     tracing::debug!(%line, "git");
                 }
+                Ok(())
             };
-            let (drained, ()) = tokio::join!(tokio::io::copy(&mut stdout, &mut send), logging);
-            drained
+            // Ends at the first failed write to the client, although git
+            // still holds its stderr open.
+            tokio::try_join!(tokio::io::copy(&mut stdout, &mut send), logging)
+                .map(|(drained, ())| drained)
         };
         tokio::pin!(feeding, draining);
         let mut fed = false;
@@ -322,10 +335,24 @@ async fn run(admitted: Admitted, shared: &Shared) -> Result<bool, Close> {
                         tracing::debug!(%error, "feeding git");
                     }
                 }
-                drained = &mut draining => break drained,
+                drained = &mut draining => break Some(drained),
+                _ = conn.closed() => break None,
             }
         }
     };
+    let Some(drained) = piped else {
+        tracing::debug!(repo = %hello.repo, "the client went; killing git");
+        if let Err(error) = child.kill().await {
+            tracing::warn!(%error, "killing git");
+        }
+        return Ok(false);
+    };
+    if let Err(error) = &drained {
+        tracing::debug!(repo = %hello.repo, %error, "the client refused the output of git; killing git");
+        if let Err(error) = child.start_kill() {
+            tracing::warn!(%error, "killing git");
+        }
+    }
     let status = child.wait().await;
     let success = matches!(&status, Ok(status) if status.success()) && drained.is_ok();
     let ended = match success {
