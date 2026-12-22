@@ -4,9 +4,12 @@
 //! method sets the action at that place:
 //!  - `GET` shows the place: the listing of a directory, the attributes of a
 //!    file with a preview if the file is text of at most 64 KiB, or the
-//!    target of a symlink.
+//!    target of a symlink. `GET` with the query `?edit` shows the text of a
+//!    file in the editor (see `edit`).
 //!  - `POST` adds an entry to the directory at the place: the files of a
-//!    multipart form, or the directory that an ordinary form names.
+//!    multipart form, or the directory or empty file that an ordinary form
+//!    names. After a new file, the browser goes to its editor.
+//!  - `PUT` replaces the contents of a file with the text of the editor.
 //!  - `PATCH` gives the place a different name in the same directory. It
 //!    refuses a name that is in use, although the rename of the protocol
 //!    replaces the target. From a page, a typing error could thus delete a
@@ -17,7 +20,8 @@
 //!
 //! The routes of a place have no body limit, because an upload has the size
 //! of its file. The handlers read the small forms on the same routes
-//! themselves, up to 16 KiB.
+//! themselves, up to 16 KiB, or up to about four times [`EDIT_MAX`] for the
+//! editor.
 //!
 //! The server refuses a write whose `Sec-Fetch-Site` header shows that it
 //! came from another origin (`same_site`). A multipart post needs no
@@ -29,8 +33,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::{DefaultBodyLimit, Form, FromRequest, Multipart, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    extract::{DefaultBodyLimit, Form, FromRequest, FromRequestParts, Multipart, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -40,16 +44,17 @@ use filer_client::{
     proto::{
         Mode, VolumeName,
         fs::{
-            Attr, Errno, GetAttr, Kind, Mkdir, Name, NodeId, Read, ReadLink, Rename, Request as Op,
-            Rmdir, Unlink,
+            Attr, Create, Errno, GetAttr, Kind, Mkdir, Name, NodeId, Read, ReadLink, Rename,
+            Request as Op, Rmdir, Unlink,
         },
     },
 };
 use lotus_auth::DeviceId;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
     Error, Place,
+    edit::{self, Draft, EDIT_MAX},
     frame::Frame,
     raw, upload,
     view::{self, Held, Page},
@@ -71,6 +76,10 @@ const HOME_URL: &str = "/";
 /// The maximum size of a form that is not an upload. A name is at most 255
 /// bytes.
 const FORM_MAX: usize = 16 * 1024;
+
+/// The maximum size of a save from the editor. Percent-encoding makes a
+/// byte at most three bytes, and a line end in a form is two bytes.
+const EDIT_FORM_MAX: usize = 4 * EDIT_MAX as usize + FORM_MAX;
 
 /// The maximum size of a file for which a page shows the contents.
 const PREVIEW_MAX: u64 = 64 * 1024;
@@ -113,6 +122,7 @@ pub fn router(
     // An upload has the size of the file. The volume sets the limit.
     let place = get(browse)
         .post(add)
+        .put(save)
         .patch(rename)
         .delete(remove)
         .layer(DefaultBodyLimit::disable());
@@ -157,17 +167,74 @@ async fn same_site(request: Request, next: Next) -> Response {
     }
 }
 
-/// The data that the new-directory and rename forms submit.
+/// The data that the rename form submits.
 #[derive(Debug, Deserialize)]
 struct NameForm {
     name: String,
 }
 
-impl NameForm {
-    /// The typed name, as a valid file name.
-    fn name(&self) -> Result<Name, Error> {
-        Name::try_new(self.name.as_str())
-            .map_err(|_| Error::Invalid(format!("`{}` is not a name a file can have", self.name)))
+/// The data that the new-directory and new-file forms submit.
+#[derive(Debug, Deserialize)]
+struct NewForm {
+    name: String,
+    kind: New,
+}
+
+/// What a new-entry form makes.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum New {
+    Dir,
+    /// An empty file.
+    File,
+}
+
+impl New {
+    /// The value of the form field.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            New::Dir => "dir",
+            New::File => "file",
+        }
+    }
+}
+
+/// `typed` as a valid file name.
+fn name_of(typed: &str) -> Result<Name, Error> {
+    Name::try_new(typed)
+        .map_err(|_| Error::Invalid(format!("`{typed}` is not a name a file can have")))
+}
+
+/// How a page shows a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// The usual page.
+    Show,
+    /// The text of a file, in the editor.
+    Edit,
+}
+
+impl Look {
+    /// The URL of `place` in this look.
+    fn url(self, place: &Place) -> String {
+        match self {
+            Look::Show => place.url(),
+            Look::Edit => place.edit_url(),
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Look {
+    type Rejection = std::convert::Infallible;
+
+    /// `Edit` if the query has the key `edit`.
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let edit = parts.uri.query().is_some_and(|query| {
+            query
+                .split('&')
+                .any(|pair| pair.split('=').next() == Some(crate::place::EDIT_QUERY))
+        });
+        Ok(if edit { Look::Edit } else { Look::Show })
     }
 }
 
@@ -178,8 +245,8 @@ async fn home(State(app): State<App>, frame: Frame) -> Response {
     )
 }
 
-async fn browse(State(app): State<App>, frame: Frame, place: Place) -> Response {
-    app.show(&frame, &place, None).await
+async fn browse(State(app): State<App>, frame: Frame, place: Place, look: Look) -> Response {
+    app.show(&frame, &place, look, None).await
 }
 
 async fn contents(State(app): State<App>, place: Place, headers: HeaderMap) -> Response {
@@ -215,23 +282,44 @@ async fn add(State(app): State<App>, frame: Frame, place: Place, request: Reques
                 .map_err(|e| Error::BadRequest(e.body_text()))?;
             let dir = walk(session, place.names()).await?;
             let stored = upload::receive(session, dir.node, form).await?;
-            Ok(format!("Uploaded {} to {place}", upload::listed(&stored)))
+            let notice = format!("Uploaded {} to {place}", upload::listed(&stored));
+            Ok((notice, place.clone(), Look::Show))
         } else {
-            let name = small_form(request).await?.name()?;
+            let form: NewForm = small_form(request, FORM_MAX).await?;
+            let name = name_of(&form.name)?;
             let dir = walk(session, place.names()).await?;
-            session
-                .attr(Op::Mkdir(Mkdir {
-                    parent: dir.node,
-                    name: name.clone(),
-                    mode: DIR_MODE,
-                }))
-                .await?;
-            Ok(format!("Made {}", place.child(name)))
+            let made = place.child(name.clone());
+            let notice = format!("Made {made}");
+            match form.kind {
+                New::Dir => {
+                    session
+                        .attr(Op::Mkdir(Mkdir {
+                            parent: dir.node,
+                            name,
+                            mode: DIR_MODE,
+                        }))
+                        .await?;
+                    Ok((notice, place.clone(), Look::Show))
+                }
+                New::File => {
+                    session
+                        .attr(Op::Create(Create {
+                            parent: dir.node,
+                            name,
+                            mode: upload::FILE_MODE,
+                            exclusive: true,
+                        }))
+                        .await?;
+                    Ok((notice, made, Look::Edit))
+                }
+            }
         }
     }
     .await;
     match added {
-        Ok(notice) => app.landed(frame, &place, &place, &notice).await,
+        Ok((notice, destination, look)) => {
+            app.landed(frame, &place, &destination, look, &notice).await
+        }
         Err(error) => app.fail(&frame, Some(&place), &error),
     }
 }
@@ -239,7 +327,7 @@ async fn add(State(app): State<App>, frame: Frame, place: Place, request: Reques
 async fn rename(State(app): State<App>, frame: Frame, place: Place, request: Request) -> Response {
     let renamed = async {
         let session = app.session(&place)?;
-        let to = small_form(request).await?.name()?;
+        let to = name_of(&small_form::<NameForm>(request, FORM_MAX).await?.name)?;
         let (parent, from) = place
             .split()
             .ok_or_else(|| Error::Invalid("a volume's root has no name to change".into()))?;
@@ -265,7 +353,7 @@ async fn rename(State(app): State<App>, frame: Frame, place: Place, request: Req
     }
     .await;
     match renamed {
-        Ok((notice, moved)) => app.landed(frame, &place, &moved, &notice).await,
+        Ok((notice, moved)) => app.landed(frame, &place, &moved, Look::Show, &notice).await,
         Err(error) => app.fail(&frame, Some(&place), &error),
     }
 }
@@ -295,21 +383,67 @@ async fn remove(State(app): State<App>, frame: Frame, place: Place) -> Response 
     match removed {
         Ok(parent) => {
             let notice = format!("Deleted {place}");
-            app.landed(frame, &place, &parent, &notice).await
+            app.landed(frame, &place, &parent, Look::Show, &notice)
+                .await
         }
         Err(error) => app.fail(&frame, Some(&place), &error),
     }
 }
 
-/// Reads the form of a new-directory or rename request. This function reads
-/// the body itself, with its own size limit, because the route accepts
-/// uploads and thus has no limit.
-async fn small_form(request: Request) -> Result<NameForm, Error> {
+/// Replaces the file at `place` with the text of the editor. If the save
+/// fails, the editor shows the text again with the failure, so that the
+/// text is not lost.
+async fn save(State(app): State<App>, frame: Frame, place: Place, request: Request) -> Response {
+    let mut draft: Draft = match small_form(request, EDIT_FORM_MAX).await {
+        Ok(draft) => draft,
+        Err(error) => return app.fail(&frame, Some(&place), &error),
+    };
+    let saved = async {
+        let session = app.session(&place)?;
+        let (parent, name) = place
+            .split()
+            .ok_or_else(|| Error::Invalid("a volume's root is a directory".into()))?;
+        let dir = walk(session, parent.names()).await?;
+        let now = upload::find(session, dir.node, name).await?;
+        if let Some(attr) = &now
+            && attr.kind != Kind::File
+        {
+            return Err(Error::Invalid(format!("{place} is not a file")));
+        }
+        let now = edit::version(now.as_ref());
+        if now != draft.was {
+            // A second save replaces the file that is there now.
+            draft.was = now;
+            return Err(Error::Changed(place.to_string()));
+        }
+        let text = draft.endings.apply(&draft.contents);
+        if text.len() as u64 > EDIT_MAX {
+            return Err(Error::Invalid(format!(
+                "the text is larger than {}, the most that the editor saves",
+                view::size(EDIT_MAX)
+            )));
+        }
+        upload::replace(session, dir.node, name, text.as_bytes()).await
+    }
+    .await;
+    match saved {
+        Ok(()) => {
+            let notice = format!("Saved {place}");
+            app.landed(frame, &place, &place, Look::Edit, &notice).await
+        }
+        Err(error) => app.refused_draft(&frame, &place, &draft, &error).await,
+    }
+}
+
+/// Reads a form that is not an upload. This function reads the body itself,
+/// with the size limit `max`, because the route accepts uploads and thus has
+/// no limit.
+async fn small_form<T: DeserializeOwned>(request: Request, max: usize) -> Result<T, Error> {
     let (parts, body) = request.into_parts();
-    let body = to_bytes(body, FORM_MAX)
+    let body = to_bytes(body, max)
         .await
         .map_err(|_| Error::BadRequest("the form is too large, or was cut off".into()))?;
-    Form::<NameForm>::from_request(Request::from_parts(parts, Body::from(body)), &())
+    Form::<T>::from_request(Request::from_parts(parts, Body::from(body)), &())
         .await
         .map(|Form(form)| form)
         .map_err(|e| Error::BadRequest(e.body_text()))
@@ -362,9 +496,15 @@ impl App {
         let attr = walk(session, place.names()).await?;
         let held = match attr.kind {
             Kind::Dir => Held::Dir(session.list(attr.node).await?),
-            Kind::File => Held::File {
-                preview: preview(session, &attr).await?,
-            },
+            Kind::File => {
+                let preview = preview(session, &attr).await?;
+                // A file above the preview size is not read here. The
+                // editor finds out whether it is text.
+                let editable = attr.size == 0
+                    || preview.is_some()
+                    || (PREVIEW_MAX < attr.size && attr.size <= EDIT_MAX);
+                Held::File { preview, editable }
+            }
             Kind::Symlink => Held::Symlink {
                 target: session
                     .link_target(Op::ReadLink(ReadLink { node: attr.node }))
@@ -376,8 +516,35 @@ impl App {
         Ok((attr, held, mode))
     }
 
-    /// The current contents of `place`, with `notice` above them.
-    async fn show(&self, frame: &Frame, place: &Place, notice: Option<&str>) -> Response {
+    /// The text of the file at `place`, and the mode that the filer gives
+    /// this client.
+    async fn read_text(&self, place: &Place) -> Result<(Draft, Mode), Error> {
+        let session = self.session(place)?;
+        let attr = walk(session, place.names()).await?;
+        if attr.kind != Kind::File {
+            return Err(Error::Invalid(format!(
+                "{place} is not a file, so the editor cannot open it"
+            )));
+        }
+        let text = edit::read(session, place, &attr).await?;
+        let mode = session.connect().await?;
+        Ok((Draft::opened(&attr, text), mode))
+    }
+
+    /// The current contents of `place` in `look`, with `notice` above them.
+    async fn show(
+        &self,
+        frame: &Frame,
+        place: &Place,
+        look: Look,
+        notice: Option<&str>,
+    ) -> Response {
+        if look == Look::Edit {
+            return match self.read_text(place).await {
+                Ok((draft, mode)) => self.editor(frame, place, &draft, mode, notice, None),
+                Err(error) => self.fail(frame, Some(place), &error),
+            };
+        }
         match self.read(place).await {
             Ok((attr, held, mode)) => frame.render(
                 StatusCode::OK,
@@ -399,17 +566,18 @@ impl App {
         frame: Frame,
         from: &Place,
         destination: &Place,
+        look: Look,
         notice: &str,
     ) -> Response {
         tracing::info!(notice, "written");
-        let url = destination.url();
+        let url = look.url(destination);
         match frame {
             Frame::Document => Redirect::to(&url).into_response(),
             Frame::Pane { .. } => {
                 // A push of the URL that the browser already shows makes a
                 // duplicate history entry.
                 let already_there = frame.shows(&url) || destination == from;
-                let response = self.show(&frame, destination, Some(notice)).await;
+                let response = self.show(&frame, destination, look, Some(notice)).await;
                 if already_there {
                     response
                 } else {
@@ -417,6 +585,47 @@ impl App {
                 }
             }
         }
+    }
+
+    /// `draft` in the editor of `place`, with `notice` or `error` above it.
+    fn editor(
+        &self,
+        frame: &Frame,
+        place: &Place,
+        draft: &Draft,
+        mode: Mode,
+        notice: Option<&str>,
+        error: Option<&Error>,
+    ) -> Response {
+        let status = error.map_or(StatusCode::OK, Error::status);
+        let error = error.map(Error::describe);
+        frame.render(
+            status,
+            self.page(
+                Some(place.volume()),
+                format!("{place} · lotusfsweb"),
+                view::editor_pane(place, draft, mode, notice, error.as_deref()),
+            ),
+        )
+    }
+
+    /// The editor of `place` with `draft`, after a save that failed with
+    /// `error`.
+    async fn refused_draft(
+        &self,
+        frame: &Frame,
+        place: &Place,
+        draft: &Draft,
+        error: &Error,
+    ) -> Response {
+        tracing::warn!(%place, error = %error.describe(), "save refused");
+        // The save was refused, so the mode is known only if the filer is
+        // there. A client that may write sent the save.
+        let mode = match self.session(place) {
+            Ok(session) => session.connect().await.unwrap_or(Mode::ReadWrite),
+            Err(_) => Mode::ReadWrite,
+        };
+        self.editor(frame, place, draft, mode, None, Some(error))
     }
 
     /// Shows `error` in the pane, at `place` if the request had a place.

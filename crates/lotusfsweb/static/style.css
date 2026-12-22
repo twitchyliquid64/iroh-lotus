@@ -285,3 +285,16 @@ input[type="file"] { padding: .35rem; }
   .side { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
   #main { padding: 1rem; }
 }
+
+/* Editor */
+
+form.editor { align-items: stretch; }
+form.editor textarea {
+  min-height: 24rem;
+  line-height: 1.45;
+  tab-size: 4;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+}
+.editor-actions { display: flex; gap: 1rem; align-items: center; }

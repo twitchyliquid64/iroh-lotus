@@ -30,11 +30,14 @@
 //!   as the browser receives the data.
 //! - `upload` writes the files of a form into a directory. It moves each file
 //!   into its final location only when the file is complete.
+//! - `edit` is the text editor: it opens a short text file as a form, and
+//!   saves the form as the file, as an upload does.
 //! - `view` contains the pages, as HTML. `frame` decides how much of a page
 //!   a request gets.
 //! - [`cli`] is the `lotusfsweb` command.
 
 mod app;
+mod edit;
 pub use app::{DuplicateVolume, router};
 
 pub mod cli;

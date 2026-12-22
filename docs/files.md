@@ -111,6 +111,11 @@ Each person who can open the page uses the volumes as this one client. Keep the 
 loopback, or put it behind a proxy that authenticates. If the grant is `ro`, the page shows no
 forms.
 
+With `rw`, the page can upload files, make directories and empty text files, rename and delete.
+It can also edit a text file of at most 512 KiB in the browser. If the file changed after the
+editor opened it, the page refuses the save and keeps the text; a second save replaces the
+file.
+
 To run `lotusfsweb` as a system service, see
 [systemd.md](systemd.md#7-browse-files-with-lotusfsweb).
 

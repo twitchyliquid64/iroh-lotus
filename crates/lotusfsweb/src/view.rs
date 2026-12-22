@@ -8,6 +8,9 @@
 //!  - The contents of a file, because they are not a page.
 //!  - An upload, because it can take longer than the time that htmx gives
 //!    a request.
+//!
+//! The editor is a page of its own, at `?edit`, so that the page of a file
+//! does not change the file when a person only looks at it.
 
 use axum::http::StatusCode;
 use chrono::DateTime;
@@ -17,15 +20,22 @@ use filer_client::proto::{
 };
 use maud::{DOCTYPE, Markup, html};
 
-use crate::{Place, raw, upload};
+use crate::{
+    Place,
+    app::New,
+    edit::{self, Draft},
+    raw, upload,
+};
 
 /// The URL of the embedded htmx build.
 pub const HTMX_URL: &str = "/static/htmx.min.js";
 /// The URL of the stylesheet.
 pub const STYLE_URL: &str = "/static/style.css";
 
-/// The form field for the name of a new directory, or for a new name.
+/// The form field for the name of a new entry, or for a new name.
 pub const NAME: &str = "name";
+/// The form field for the kind of a new entry.
+pub const KIND: &str = "kind";
 
 /// One page: the contents of each part of the document.
 #[derive(Debug)]
@@ -45,6 +55,8 @@ pub enum Held {
     File {
         /// The contents, if they are short and are text.
         preview: Option<String>,
+        /// Whether the editor can possibly open the file.
+        editable: bool,
     },
     Symlink {
         target: String,
@@ -170,12 +182,16 @@ pub fn place_pane(
                 (listing(place, entries, writable))
                 @if writable {
                     (upload_form(place))
-                    (new_directory(place))
+                    (new_entry(place, New::File))
+                    (new_entry(place, New::Dir))
                 }
             }
-            Held::File { preview } => {
+            Held::File { preview, editable } => {
                 (facts(attr))
                 p.fetch {
+                    @if writable && *editable {
+                        a href=(place.edit_url()) hx-get=(place.edit_url()) hx-push-url="true" { "Edit" }
+                    }
                     // These do not use htmx, because the response is the file,
                     // not a pane.
                     a href=(place.raw_url()) download=(place.name()) { "Download" }
@@ -273,14 +289,61 @@ fn upload_form(place: &Place) -> Markup {
     }
 }
 
-fn new_directory(place: &Place) -> Markup {
+/// Makes an empty file or a directory in the directory at `place`. The
+/// browser goes to the editor of a new file.
+fn new_entry(place: &Place, kind: New) -> Markup {
+    let (summary, placeholder) = match kind {
+        New::File => ("New text file", "notes.txt"),
+        New::Dir => ("New directory", ""),
+    };
     html! {
         details.mkdir {
-            summary { "New directory" }
+            summary { (summary) }
             form hx-post=(place.url()) {
-                label { "Name" input name=(NAME) required; }
+                input type="hidden" name=(KIND) value=(kind.as_str());
+                label { "Name" input name=(NAME) placeholder=[(!placeholder.is_empty()).then_some(placeholder)] required; }
                 button { "Create" }
             }
+        }
+    }
+}
+
+/// The text of the file at `place` in a form that saves it. If the filer
+/// gives this client only `ro`, the text cannot be saved.
+pub fn editor_pane(
+    place: &Place,
+    draft: &Draft,
+    mode: Mode,
+    notice: Option<&str>,
+    error: Option<&str>,
+) -> Markup {
+    let writable = mode == Mode::ReadWrite;
+    html! {
+        (crumbs(place))
+        header.pane-head {
+            h1 { (place.name()) }
+            span.badge { "editing · " (size(draft.contents.len() as u64)) }
+            span.head { (mode) }
+        }
+        @if let Some(notice) = notice { p.notice { (notice) } }
+        @if let Some(error) = error { p.error { (error) } }
+        form.editor hx-put=(place.url()) {
+            input type="hidden" name=(edit::WAS) value=(draft.was);
+            input type="hidden" name=(edit::ENDINGS) value=(draft.endings.as_str());
+            // The HTML parser drops one line end directly after the start
+            // tag. This one goes, so that a first empty line of the text
+            // stays.
+            textarea name=(edit::CONTENTS) rows="24" spellcheck="false"
+                aria-label=(format!("Text of {place}")) readonly[!writable] {
+                "\n" (draft.contents)
+            }
+            div.editor-actions {
+                @if writable { button { "Save" } }
+                (link(place, "Close"))
+            }
+        }
+        @if !writable {
+            p.note { "This client may only read the volume." }
         }
     }
 }

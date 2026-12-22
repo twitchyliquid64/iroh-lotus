@@ -4,7 +4,8 @@
 //! directory, `.<random>.lotusfsweb-part`. When all of the file has arrived,
 //! it is fsynced and then renamed over its destination name. Thus an upload
 //! that stops before it completes (for example, a closed tab or a lost
-//! connection) does not change the file that was there.
+//! connection) does not change the file that was there. The editor saves
+//! a file in the same way ([`replace`]).
 //!
 //! The form is a plain form, outside htmx, because a large file takes longer
 //! than the 60 s that htmx gives a request.
@@ -16,7 +17,7 @@ use filer_client::{
     CopyError, Session,
     proto::fs::{Attr, Create, Errno, Fsync, Kind, Lookup, Name, NodeId, Rename, Request, Unlink},
 };
-use tokio::runtime::Handle;
+use tokio::{io::AsyncRead, runtime::Handle};
 use tokio_stream::StreamExt;
 use tokio_util::io::StreamReader;
 
@@ -30,7 +31,7 @@ pub const PARTIAL_SUFFIX: &str = ".lotusfsweb-part";
 
 /// The permissions of a new file. These are the permissions that the `>` of
 /// a shell gives with the usual umask.
-const FILE_MODE: u32 = 0o644;
+pub const FILE_MODE: u32 = 0o644;
 
 /// Finds `name` in the directory `parent`.
 pub async fn lookup(session: &Session, parent: NodeId, name: &Name) -> Result<Attr, Error> {
@@ -178,14 +179,24 @@ pub fn listed(names: &[Name]) -> String {
         .join(", ")
 }
 
-/// Writes the data of `field` to `name` in `dir`, and replaces a file or
-/// symlink that is there. The new file gets the permissions of a replaced
-/// file.
+/// Writes the data of `field` to `name` in `dir`.
 async fn store(
     session: &Arc<Session>,
     dir: NodeId,
     name: &Name,
     field: Field<'_>,
+) -> Result<(), Error> {
+    let body = StreamReader::new(field.map(|chunk| chunk.map_err(io::Error::other)));
+    replace(session, dir, name, pin!(body)).await
+}
+
+/// Writes all of `body` to `name` in `dir`, and replaces a file or symlink
+/// that is there. The new file gets the permissions of a replaced file.
+pub async fn replace(
+    session: &Arc<Session>,
+    dir: NodeId,
+    name: &Name,
+    body: impl AsyncRead + Unpin,
 ) -> Result<(), Error> {
     let mode = match find(session, dir, name).await? {
         Some(attr) if attr.kind == Kind::Dir => {
@@ -195,9 +206,6 @@ async fn store(
         Some(_) | None => FILE_MODE,
     };
     let partial = Partial::create(session.clone(), dir, mode).await?;
-    let body = pin!(StreamReader::new(
-        field.map(|chunk| chunk.map_err(io::Error::other))
-    ));
     session
         .write_all(partial.node, body)
         .await

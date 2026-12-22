@@ -119,9 +119,16 @@ async fn connection(conn: Connection, shared: Shared) {
     let span = tracing::info_span!("client", remote = %conn.remote_id().fmt_short());
     async {
         let cancel = shared.cancel.clone();
+        // Dropping an unfinished `SendStream` finishes it, so a client
+        // could see a clean end before the close. Close first, then drop.
+        let serving = serve(&conn, shared);
+        tokio::pin!(serving);
         let reason = tokio::select! {
-            reason = serve(&conn, shared) => reason,
-            () = cancel.cancelled() => Some(Close::ShuttingDown),
+            reason = &mut serving => reason,
+            () = cancel.cancelled() => {
+                close(&conn, Close::ShuttingDown);
+                Some(Close::ShuttingDown)
+            }
         };
         match reason {
             Some(reason) => {
@@ -176,13 +183,16 @@ async fn serve(conn: &Connection, shared: Shared) -> Option<Close> {
         tokio::select! {
             exited = &mut ran => break exited,
             changed = view.changed() => {
+                // Close before `ran` drops: see `connection`.
                 if changed.is_err() {
+                    close(conn, Close::ShuttingDown);
                     return Some(Close::ShuttingDown);
                 }
                 let reason = revoked::<Repos>(&role, &view.borrow_and_update(), shared.me, &repo, peer, held);
-                if let Some(reason) = reason {
+                if let Some(reason) = reason.map(closing) {
                     tracing::info!(%repo, reason = ?reason, "client no longer permitted");
-                    return Some(closing(reason));
+                    close(conn, reason);
+                    return Some(reason);
                 }
             }
         }

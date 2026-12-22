@@ -23,6 +23,9 @@ const PAGE_PREFIX: &str = "/v";
 /// The start of the URL of the contents of each file.
 pub const RAW_PREFIX: &str = "/raw";
 
+/// The query key that opens the page of a file in the editor.
+pub const EDIT_QUERY: &str = "edit";
+
 /// The characters to escape in a URL segment: the characters that a path
 /// cannot contain without encoding.
 pub const SEGMENT: &AsciiSet = &CONTROLS
@@ -82,6 +85,11 @@ impl Place {
     /// The URL of the page about this place.
     pub fn url(&self) -> String {
         self.under(PAGE_PREFIX)
+    }
+
+    /// The URL of the editor of the file at this place.
+    pub fn edit_url(&self) -> String {
+        format!("{}?{EDIT_QUERY}", self.url())
     }
 
     /// The URL from which the browser gets the contents of the file at this
@@ -198,6 +206,7 @@ mod tests {
             "/v/scratch/50%25%20off%3F/a%20b%23c"
         );
         assert_eq!(at("scratch", &["a.bin"]).raw_url(), "/raw/scratch/a.bin");
+        assert_eq!(at("scratch", &["a b"]).edit_url(), "/v/scratch/a%20b?edit");
     }
 
     #[test]

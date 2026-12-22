@@ -120,9 +120,17 @@ async fn connection(
 
     let span = tracing::info_span!("client", remote = %conn.remote_id().fmt_short());
     async {
+        // A dropped operation finishes its unfinished `SendStream`, so a
+        // client could see a clean end before the close. Close first, then
+        // drop.
+        let serving = serve(&link, filer, &volumes, view);
+        tokio::pin!(serving);
         let reason = tokio::select! {
-            reason = serve(&link, filer, &volumes, view) => reason,
-            () = cancel.cancelled() => Some(Close::ShuttingDown),
+            reason = &mut serving => reason,
+            () = cancel.cancelled() => {
+                close(&conn, Close::ShuttingDown);
+                Some(Close::ShuttingDown)
+            }
         };
         match reason {
             Some(reason) => {
@@ -175,13 +183,16 @@ async fn serve(
             },
             changed = view.changed() => {
                 // The task of the view ended, so the filer is stopping.
+                // Close before `operations` drops: see `connection`.
                 if changed.is_err() {
+                    close(link.connection(), Close::ShuttingDown);
                     return Some(Close::ShuttingDown);
                 }
                 let reason = revoked::<Filers>(role, &view.borrow_and_update(), filer, &volume, peer, held);
-                if let Some(reason) = reason {
+                if let Some(reason) = reason.map(closing) {
                     tracing::info!(%volume, reason = ?reason, "client no longer permitted");
-                    return Some(closing(reason));
+                    close(link.connection(), reason);
+                    return Some(reason);
                 }
             }
         }

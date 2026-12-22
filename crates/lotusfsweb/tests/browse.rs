@@ -308,21 +308,56 @@ fn get_with(uri: &str, headers: &[(header::HeaderName, &str)]) -> Request<Body> 
         .unwrap()
 }
 
-/// A form submission with `method` to `uri`, with one field, `name`.
-fn name_form(method: &str, uri: &str, name: &str) -> Request<Body> {
-    let name: String = name
+/// `value` percent-encoded for a form.
+fn encoded(value: &str) -> String {
+    value
         .bytes()
         .map(|b| match b {
             b if b.is_ascii_alphanumeric() => (b as char).to_string(),
             b => format!("%{b:02X}"),
         })
-        .collect();
+        .collect()
+}
+
+/// A form submission with `method` to `uri`, with `fields`.
+fn form(method: &str, uri: &str, fields: &[(&str, &str)]) -> Request<Body> {
+    let body = fields
+        .iter()
+        .map(|(key, value)| format!("{key}={}", encoded(value)))
+        .collect::<Vec<_>>()
+        .join("&");
     Request::builder()
         .method(method)
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(Body::from(format!("name={name}")))
+        .body(Body::from(body))
         .unwrap()
+}
+
+/// A form submission with `method` to `uri`, with one field, `name`.
+fn name_form(method: &str, uri: &str, name: &str) -> Request<Body> {
+    form(method, uri, &[("name", name)])
+}
+
+/// The form that makes a new entry of `kind` (`dir` or `file`) in the
+/// directory at `uri`.
+fn new_form(uri: &str, kind: &str, name: &str) -> Request<Body> {
+    form("POST", uri, &[("kind", kind), ("name", name)])
+}
+
+/// The value of the hidden field `name` in `page`, as a browser sends it.
+fn hidden(page: &str, name: &str) -> String {
+    let field = format!(r#"name="{name}" value=""#);
+    let start = page
+        .find(&field)
+        .unwrap_or_else(|| panic!("no {name} in {page}"))
+        + field.len();
+    // A browser decodes the attribute. The ETag contains quotes.
+    page[start..]
+        .split('"')
+        .next()
+        .unwrap()
+        .replace("&quot;", "\"")
 }
 
 /// The body of an upload form that contains `files`. Each file is a name
@@ -840,7 +875,7 @@ async fn the_forms_make_rename_and_delete_what_a_volume_holds() {
     // A new directory shows in the listing from which it was made. The
     // browser stays at the same URL.
     let (status, headers, body) = world
-        .page(htmx(name_form("POST", "/v/scratch/docs", "new dir")))
+        .page(htmx(new_form("/v/scratch/docs", "dir", "new dir")))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(world.at("docs/new dir").is_dir());
@@ -853,11 +888,11 @@ async fn the_forms_make_rename_and_delete_what_a_volume_holds() {
     // A second request for the same name fails because the name exists. A
     // path is not a valid name.
     let (status, _, _) = world
-        .page(htmx(name_form("POST", "/v/scratch/docs", "new dir")))
+        .page(htmx(new_form("/v/scratch/docs", "dir", "new dir")))
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
     let (status, _, _) = world
-        .page(htmx(name_form("POST", "/v/scratch/docs", "a/b")))
+        .page(htmx(new_form("/v/scratch/docs", "dir", "a/b")))
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
@@ -917,6 +952,113 @@ async fn the_forms_make_rename_and_delete_what_a_volume_holds() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_new_text_file_opens_in_the_editor_and_saves() {
+    let world = World::permitted("rw", |root| {
+        std::fs::write(root.join("dos.txt"), b"one\r\ntwo\r\n").unwrap();
+        std::fs::write(root.join("blob.bin"), b"\0\x01").unwrap();
+    })
+    .await;
+    let pushed = |headers: &HeaderMap| {
+        headers
+            .get("hx-push-url")
+            .map(|url| url.to_str().unwrap().to_owned())
+    };
+    let save = |uri: &str, was: &str, endings: &str, contents: &str| {
+        htmx(form(
+            "PUT",
+            uri,
+            &[("was", was), ("endings", endings), ("contents", contents)],
+        ))
+    };
+
+    // A new file is empty, and the browser goes to its editor.
+    let (status, headers, body) = world
+        .page(htmx(new_form("/v/scratch", "file", "notes.txt")))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(world.on_volume("notes.txt"), b"");
+    assert_eq!(
+        pushed(&headers).as_deref(),
+        Some("/v/scratch/notes.txt?edit")
+    );
+    assert!(body.contains("Made scratch:/notes.txt"), "{body}");
+    assert!(body.contains(r#"hx-put="/v/scratch/notes.txt""#), "{body}");
+    // A second file under the same name is refused, and the file stays.
+    let (status, _, _) = world
+        .page(htmx(new_form("/v/scratch", "file", "notes.txt")))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // A save writes the text, and the editor stays open with the new version.
+    let was = hidden(&body, "was");
+    let (status, headers, body) = world
+        .page(save(
+            "/v/scratch/notes.txt",
+            &was,
+            "lf",
+            "hello\r\n<b>world</b>\r\n",
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(world.on_volume("notes.txt"), b"hello\n<b>world</b>\n");
+    assert_eq!(pushed(&headers), None);
+    assert!(body.contains("Saved scratch:/notes.txt"), "{body}");
+    assert!(body.contains("&lt;b&gt;world&lt;/b&gt;"), "{body}");
+    let now = hidden(&body, "was");
+    assert_ne!(now, was);
+
+    // A save over a version that is not current is refused, and the editor
+    // shows the text again. A second save replaces the file.
+    std::fs::write(world.at("notes.txt"), b"changed elsewhere").unwrap();
+    let (status, _, body) = world
+        .page(save("/v/scratch/notes.txt", &now, "lf", "mine"))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.contains("changed after the editor opened it"),
+        "{body}"
+    );
+    assert!(body.contains("mine"), "{body}");
+    assert_eq!(world.on_volume("notes.txt"), b"changed elsewhere");
+    let (status, _, _) = world
+        .page(save(
+            "/v/scratch/notes.txt",
+            &hidden(&body, "was"),
+            "lf",
+            "mine",
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(world.on_volume("notes.txt"), b"mine");
+
+    // The editor keeps the CRLF line ends of a file.
+    let (status, _, body) = world.page(get("/v/scratch/dos.txt?edit")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(hidden(&body, "endings"), "crlf");
+    let (status, _, _) = world
+        .page(save(
+            "/v/scratch/dos.txt",
+            &hidden(&body, "was"),
+            "crlf",
+            "one\ntwo\nthree\n",
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(world.on_volume("dos.txt"), b"one\r\ntwo\r\nthree\r\n");
+
+    // The page of a text file links to its editor. A file that is not text
+    // has no link, and the editor refuses it.
+    let (_, _, body) = world.page(get("/v/scratch/dos.txt")).await;
+    assert!(body.contains(r#"href="/v/scratch/dos.txt?edit""#), "{body}");
+    let (_, _, body) = world.page(get("/v/scratch/blob.bin")).await;
+    assert!(!body.contains("?edit"), "{body}");
+    let (status, _, _) = world.page(get("/v/scratch/blob.bin?edit")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_server_permitted_to_read_only_writes_nothing() {
     let world = World::permitted("ro", |root| {
         std::fs::write(root.join("kept.txt"), b"kept").unwrap();
@@ -928,7 +1070,7 @@ async fn a_server_permitted_to_read_only_writes_nothing() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("may only read"), "{body}");
-    let (status, _, _) = world.page(name_form("POST", "/v/scratch", "never")).await;
+    let (status, _, _) = world.page(new_form("/v/scratch", "dir", "never")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, _) = world
         .page(name_form("PATCH", "/v/scratch/kept.txt", "moved.txt"))
@@ -938,6 +1080,21 @@ async fn a_server_permitted_to_read_only_writes_nothing() {
         .body(Body::empty())
         .unwrap();
     let (status, _, _) = world.page(delete).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = world.page(get("/v/scratch/kept.txt?edit")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Save"), "{body}");
+    let was = hidden(&body, "was");
+    let save = form(
+        "PUT",
+        "/v/scratch/kept.txt",
+        &[
+            ("was", &was),
+            ("endings", "lf"),
+            ("contents", "overwritten"),
+        ],
+    );
+    let (status, _, _) = world.page(save).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     assert_eq!(world.on_volume("kept.txt"), b"kept");
@@ -964,7 +1121,7 @@ async fn a_write_sent_from_another_sites_page_is_refused() {
         let forged = from(site, upload("/v/scratch", &[("planted.txt", b"planted")]));
         let (status, _, body) = world.page(forged).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{site}: {body}");
-        let forged = from(site, name_form("POST", "/v/scratch", "planted"));
+        let forged = from(site, new_form("/v/scratch", "dir", "planted"));
         let (status, _, _) = world.page(forged).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{site}");
     }

@@ -120,7 +120,7 @@ pub fn is_image(name: &str) -> bool {
 
 /// A validator for the file that `attr` describes. A different file under
 /// the same name, or the same file after a write, has a different validator.
-fn etag(attr: &Attr) -> String {
+pub fn etag(attr: &Attr) -> String {
     format!(
         "\"{:x}-{:x}-{:x}.{:x}-{:x}\"",
         attr.node.ino(),

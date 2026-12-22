@@ -22,6 +22,9 @@ pub enum Error {
     /// A write that the browser sent from a page of another site.
     #[error("a write from another site's page is refused")]
     CrossSite,
+    /// The file changed after the editor opened it.
+    #[error("{0} changed after the editor opened it; save again to replace it with this text")]
+    Changed(String),
     #[error("no volume named `{0}` is served here")]
     NoSuchVolume(VolumeName),
     /// The filer refused the operation, or the server could not connect to
@@ -49,6 +52,7 @@ impl Error {
             Error::BadRequest(_) | Error::Upload(_) => StatusCode::BAD_REQUEST,
             Error::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Error::CrossSite => StatusCode::FORBIDDEN,
+            Error::Changed(_) => StatusCode::CONFLICT,
             Error::NoSuchVolume(_) => StatusCode::NOT_FOUND,
             Error::Filer(filer_client::Error::Op(errno)) => match errno {
                 Errno::NotFound | Errno::Stale => StatusCode::NOT_FOUND,
