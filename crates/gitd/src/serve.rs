@@ -28,11 +28,11 @@ use iroh::{
     Endpoint, EndpointId,
     endpoint::{Connection, RecvStream, SendStream, VarInt},
 };
-use service_runtime::{Denial, Peer, Roles, authenticate, judge, revoked};
+use service_runtime::{Denial, Peer, Role, Roles, authenticate, judge, revoked};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
-    sync::{Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -150,6 +150,9 @@ async fn connection(conn: Connection, shared: Shared) {
 /// A client that gitd admitted.
 struct Admitted {
     hello: Hello,
+    role: Role,
+    /// The slot of the git process.
+    permit: OwnedSemaphorePermit,
     peer: Peer,
     mode: Mode,
     name: Option<String>,
@@ -165,16 +168,11 @@ async fn serve(conn: &Connection, shared: Shared) -> Option<Close> {
         Ok(Err(reason)) => return reason,
         Err(_) => return Some(Close::Breach),
     };
-    let Ok(permit) = Arc::clone(&shared.processes).try_acquire_owned() else {
-        return Some(Close::Busy);
-    };
     let repo = admitted.hello.repo.clone();
     let service = admitted.hello.service;
-    let Some(role) = shared.roles.borrow().get(&repo).cloned() else {
-        return Some(Close::Unavailable);
-    };
     tracing::info!(%repo, %service, device = %admitted.peer.device.fmt_short(), mode = %admitted.mode, "client admitted");
     let (peer, held) = (admitted.peer, admitted.mode);
+    let role = admitted.role.clone();
     let mut view = shared.view.clone();
 
     let ran = run(conn, admitted, &shared);
@@ -197,7 +195,6 @@ async fn serve(conn: &Connection, shared: Shared) -> Option<Close> {
             }
         }
     };
-    drop(permit);
     match exited {
         Ok(true) if service == GitService::ReceivePack => {
             // The mirror task ended only if gitd is stopping.
@@ -209,8 +206,12 @@ async fn serve(conn: &Connection, shared: Shared) -> Option<Close> {
     }
 }
 
-/// Reads the [`Hello`] of the client, checks its delegation and grant, and
-/// replies. The reason is `None` if the connection is already closed.
+/// Reads the [`Hello`] of the client, checks its delegation and grant, takes
+/// a slot for git, and replies. The reason is `None` if the connection is
+/// already closed.
+///
+/// Every refusal comes before the [`Welcome`]: a client that has its welcome
+/// reads a clean end of the stream as success, and the close can come late.
 async fn admit(conn: &Connection, shared: &Shared) -> Result<Admitted, Option<Close>> {
     let (mut send, mut recv) = conn.accept_bi().await.map_err(|_| None)?;
     let hello: Hello = read_frame(&mut recv).await.map_err(|error| {
@@ -223,10 +224,11 @@ async fn admit(conn: &Connection, shared: &Shared) -> Result<Admitted, Option<Cl
     })?;
     let role = shared.roles.borrow().get(&hello.repo).cloned();
     let view = shared.view.borrow().clone();
-    let judged = match &role {
-        Some(role) => judge::<Repos>(role, &view, shared.me, &hello.repo, peer),
-        None => Err(Denial::NotPermitted),
+    let Some(role) = role else {
+        tracing::debug!(repo = %hello.repo, "refusing client: no role for the repository");
+        return Err(Some(Close::NotPermitted));
     };
+    let judged = judge::<Repos>(&role, &view, shared.me, &hello.repo, peer);
     let mode = judged.map_err(|reason| {
         tracing::debug!(repo = %hello.repo, device = %peer.device.fmt_short(), reason = ?reason, "refusing client");
         Some(closing(reason))
@@ -244,11 +246,16 @@ async fn admit(conn: &Connection, shared: &Shared) -> Result<Admitted, Option<Cl
         .and_then(|entries| entries.get(&hello.repo))
         .and_then(|entry| entry.allowed.grant(peer.device))
         .map(|grant| grant.name.clone());
+    let Ok(permit) = Arc::clone(&shared.processes).try_acquire_owned() else {
+        return Err(Some(Close::Busy));
+    };
     write_frame(&mut send, &Welcome { mode })
         .await
         .map_err(|_| None)?;
     Ok(Admitted {
         hello,
+        role,
+        permit,
         peer,
         mode,
         name,
@@ -269,6 +276,8 @@ async fn run(conn: &Connection, admitted: Admitted, shared: &Shared) -> Result<b
         name,
         mut send,
         mut recv,
+        // Held until git ends.
+        permit: _permit,
         ..
     } = admitted;
     let git = &shared.git;
