@@ -400,7 +400,11 @@ fn the_admitted_namespaces_are_those_of_the_services() {
     use service_ledger::Service;
     assert_eq!(
         relay_ledger::SERVICES,
-        [filer_ledger::Filers::NAMESPACE, git_proto::Repos::NAMESPACE]
+        [
+            filer_ledger::Filers::NAMESPACE,
+            git_proto::Repos::NAMESPACE,
+            "libraries"
+        ]
     );
 }
 

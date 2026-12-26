@@ -77,11 +77,19 @@ Rules:
 | `gitd` | The git daemon. It serves the bare repositories below a root over its own iroh endpoint, and pushes them to replicas. |
 | `lotus-git` | The git client: the `lotus-git` command and the remote helper `git-remote-lotus`. |
 
+### Library
+
+| Crate | Role |
+|-------|------|
+| `libraryd` | The library daemon. It serves the LAN catalog and API, shares snapshots through Lotus, and transfers immutable blobs over iroh. |
+| `library-client` | The library API types and standalone HTTP client. |
+| `lotuslib` | The library CLI and stdio MCP adapter. |
+
 ### Relay
 
 | Crate | Role |
 |-------|------|
-| `relay-ledger` | The relays in the ledger (`relays`), and `Admitted`: who a relay admits, from `_lotus_nodes`, `relays`, `filers` and `repos`. |
+| `relay-ledger` | The relays in the ledger (`relays`), and `Admitted`: who a relay admits, from `_lotus_nodes`, `relays` and the namespaces in `relay-ledger::SERVICES`. |
 | `relayd` | The relay daemon: an `iroh-relay` server that admits only what the ledger lists. |
 
 ## Rules that cross crates

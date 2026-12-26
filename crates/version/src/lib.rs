@@ -1,6 +1,6 @@
 //! The shared version identity for the iroh-lotus binaries: `lotusd`,
 //! `lotusctl`, `lotusweb`, `filerd`, `lotusfs`, `lotusfsweb`, `gitd`,
-//! `lotus-git` and `relayd`. The build derives it from `git describe` against
+//! `lotus-git`, `relayd`, `libraryd` and `lotuslib`. The build derives it from `git describe` against
 //! `v*` tags, so all binaries of one build report the same version. See
 //! `build.rs` for the exact scheme.
 //!

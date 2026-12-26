@@ -3,7 +3,7 @@
 use crate::{
     ChainRange, Compact, Compacted, CreateInvite, EnvelopeFrame, Error, GetChainRange,
     GetEnvelopes, GetStatus, GetVersion, InviteCode, ListNamespaces, NamespaceList, NodeStatus,
-    Queried, Query, Read, Request, Response, ValueAt, Watch, WatchEvent, WeakDelete,
+    Queried, Query, Read, Request, Response, SetAtHead, ValueAt, Watch, WatchEvent, WeakDelete,
     WeakDeleteMatching, WeakIncrement, WeakPush, WeakSet, Written,
 };
 
@@ -88,6 +88,7 @@ methods! {
     "list namespaces": ListNamespaces => once Namespaces(NamespaceList),
     "query": Query => once Queried(Queried),
     "weak set": WeakSet => once Written(Written),
+    "set at head": SetAtHead => once Written(Written),
     "weak push": WeakPush => once Written(Written),
     "weak delete": WeakDelete => once Written(Written),
     "weak increment": WeakIncrement => once Written(Written),

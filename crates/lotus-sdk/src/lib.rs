@@ -7,6 +7,8 @@
 //! of the machine, `/var/lib/lotus`. Only clients use this fallback: `lotusd`
 //! never does.
 //!
+//! [`Client::set_at_head`] guards a write with the head from a prior read.
+//!
 //! The client opens one connection for each request, as the protocol
 //! requires. Thus there is no connection to keep open, share, or reconnect.
 //! Each method of the protocol has a typed method on the client. For other

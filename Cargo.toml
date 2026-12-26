@@ -6,6 +6,8 @@ members = [
     "crates/filerd",
     "crates/git-proto",
     "crates/gitd",
+    "crates/library-client",
+    "crates/libraryd",
     "crates/lotus-auth",
     "crates/lotus-git",
     "crates/lotus-sdk",
@@ -13,6 +15,7 @@ members = [
     "crates/lotusd",
     "crates/lotusfs",
     "crates/lotusfsweb",
+    "crates/lotuslib",
     "crates/lotusd-rpc",
     "crates/lotusweb",
     "crates/relay-ledger",
@@ -42,9 +45,11 @@ lto = true
 codegen-units = 1
 
 [workspace.dependencies]
+anyhow = "1.0"
 # Password hashes lotusweb writes under a namespace's `auth` map.
 argon2 = "0.6"
 axum = "0.8"
+bao-tree = "0.17"
 blake3 = { version = "1.8", features = ["serde"] }
 # Buffers of the filer wire's lz4 framing.
 bytes = "1.12"
@@ -56,6 +61,7 @@ cbor2 = { version = "1.2", features = ["std", "alloc", "derive", "futures", "tok
 chrono = {version = "0.4", features = ["serde", "std"]}
 clap = { version = "4.6", features = ["derive", "env", "string"] }
 clap_complete = { version = "4.6" }
+color-eyre = { version = "0.6", default-features = false }
 # Invite strings: base32, no padding.
 data-encoding = "2.11"
 dirs = "7.0"
@@ -63,12 +69,14 @@ dirs = "7.0"
 futures = "0.3"
 # ZIP 215 verification: see "Signature verification" in AGENTS.md.
 ed25519-zebra = "5.0"
+ipnet = "2.12"
 # `platform-verifier`: relay, pkarr and DNS-over-HTTPS TLS trust the host's CA
 # store, not a compiled-in snapshot. See `ip_family::bind`.
 # The FUSE mount in lotusfs. Linux only, without libfuse: the kernel protocol
 # is spoken directly and `fusermount3` does the mounting.
 fuser = { version = "0.19", default-features = false }
 iroh = { version = "1.7", features = ["platform-verifier"] }
+iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
 # The key types alone, for crates that name endpoints but run none.
 iroh-relay = { version = "1.7", default-features = false }
 iroh-base = { version = "1.7", default-features = false, features = ["key"] }
@@ -83,15 +91,17 @@ maud = { version = "0.27", features = ["axum"] }
 percent-encoding = "2.3"
 nutype = { version = "0.8", features = ["serde"] }
 rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "multipart", "query"] }
 # `bundled` pins the SQLite version instead of trusting whatever the host ships.
-# The hostname an enrolling client names itself by.
-rustix = "1.1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 # File contents as CBOR byte strings rather than arrays of integers.
 serde_bytes = "0.11"
 serde_json = "1.0"
+serde_urlencoded = "0.7"
 rustls = { version = "0.23", default-features = false }
+# The hostname an enrolling client names itself by.
+rustix = "1.1"
 tempfile = "3.27"
 thiserror = "2.0"
 thunderdome = "0.6"
@@ -101,9 +111,12 @@ tokio = { version = "1.54", features = ["full"] }
 tokio-stream = "0.1"
 # `ServiceExt::oneshot`, to drive a router in tests without a socket.
 tower = "0.5"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+zstd = "0.13"
 
 # Our crates
 filer-client = { path = "crates/filer-client" }
@@ -112,6 +125,7 @@ filer-proto = { path = "crates/filer-proto" }
 filerd = { path = "crates/filerd" }
 git-proto = { path = "crates/git-proto" }
 gitd = { path = "crates/gitd" }
+library-client = { path = "crates/library-client" }
 lotus-auth = { path = "crates/lotus-auth" }
 lotus-sdk = { path = "crates/lotus-sdk" }
 lotusd = { path = "crates/lotusd" }

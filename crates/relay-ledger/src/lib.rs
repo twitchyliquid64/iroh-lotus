@@ -9,7 +9,7 @@
 //!
 //! A relay admits two kinds of endpoint ([`Admitted`]):
 //!  - a server, by endpoint id: a node in `_lotus_nodes`, and each server
-//!    and replica of `filers` and `repos`. Their keys are long-lived.
+//!    and replica of the namespaces in [`SERVICES`]. Their keys are long-lived.
 //!  - a client, by a delegation that it presents as the relay token
 //!    ([`token`]). The delegation must be for the endpoint that connects,
 //!    and its device must be in `relays.allowed_clients` or in the
@@ -62,7 +62,7 @@ pub const NODES: &str = "_lotus_nodes";
 const NODE_ADDR: &str = "iroh";
 
 /// The service namespaces whose servers and clients a relay admits.
-pub const SERVICES: [&str; 2] = ["filers", "repos"];
+pub const SERVICES: [&str; 3] = ["filers", "repos", "libraries"];
 
 /// The key of the namespace of the relays.
 pub fn namespace() -> NamespaceKey {
