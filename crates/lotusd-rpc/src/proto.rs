@@ -53,6 +53,8 @@ pub enum Request {
     CreateInvite(CreateInvite),
     /// See [`Compact`].
     Compact(Compact),
+    /// See [`SetAtHead`].
+    SetAtHead(SetAtHead),
 }
 
 /// Asks the daemon for an invite. An invite is one word that a blank node
@@ -277,6 +279,16 @@ pub struct WeakSet {
     pub path: Option<SubkeyPath>,
     #[cbor(key = 3)]
     pub value: Value,
+}
+
+/// Applies a set only if the canonical head still equals `head`.
+/// Returns [`FailureKind::Rejected`] if the head moved before the write.
+#[derive(Debug, Clone, Cbor, PartialEq, Eq)]
+pub struct SetAtHead {
+    #[cbor(key = 1)]
+    pub head: EnvelopeDigest,
+    #[cbor(key = 2)]
+    pub set: WeakSet,
 }
 
 /// Asks the daemon to append `value` to the array at `path` in `key`. If there

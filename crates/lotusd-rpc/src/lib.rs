@@ -12,6 +12,8 @@
 //! without its `iroh` feature. Thus a client of the control socket builds
 //! without iroh and its QUIC stack.
 //!
+//! A guarded set checks the expected head on the daemon before the write.
+//!
 //! Each method is declared once, as a [`Method`]. A [`Method`] pairs the request
 //! type with the response variant that answers it, so a caller never names
 //! the response. A [`Method`] also tells if the request gets one answer
@@ -32,7 +34,7 @@ pub use proto::{
     GetEnvelopes, GetStatus, GetVersion, InviteCode, IpFamily, Len, ListNamespaces, MapMeta,
     NamespaceChange, NamespaceEntry, NamespaceList, NodeStatus, OtherEndpoint, PeerInfo, PeerState,
     Published, Queried, Query, QueryKind, Read, Reason, Relay, Reorged, Request, Response, Route,
-    Shape, Unchecked, ValueAt, ValueMeta, Verification, Watch, WatchEvent, WatchPath,
+    SetAtHead, Shape, Unchecked, ValueAt, ValueMeta, Verification, Watch, WatchEvent, WatchPath,
     WatchSelector, WeakDelete, WeakDeleteMatching, WeakIncrement, WeakPush, WeakSet, WriteOutcome,
     Written,
 };

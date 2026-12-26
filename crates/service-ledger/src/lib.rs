@@ -14,6 +14,7 @@
 //! A [`Service`] names the namespace, the type of the names, and the prefix
 //! of its tickets. The rest is the same for each service:
 //!
+//! - A service can add optional fields to its entry schema.
 //! - The model ([`Entry`], [`schema`], ...) is pure: it takes values and
 //!   returns their meaning.
 //! - A [`Ticket`] names an item and the address of its server, for a client
@@ -71,6 +72,11 @@ pub trait Service:
     /// The start of the text of a ticket: the service, and the version of
     /// the body.
     const TICKET_PREFIX: &'static str;
+
+    /// Optional fields in the schema of an entry.
+    fn extra_fields() -> Vec<(&'static str, wire::msg::Value)> {
+        Vec::new()
+    }
 
     /// What serves an item, for messages: `filer`.
     const SERVER: &'static str;

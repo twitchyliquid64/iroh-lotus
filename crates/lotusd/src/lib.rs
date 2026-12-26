@@ -3,6 +3,7 @@
 //! [`Core`] is the on-disk cluster: the store, the chain and the keys of
 //! this node. [`Server`] owns the `Core` on one mainloop task. Other code
 //! reaches the `Server` only by actor messages through a [`ServerHandle`].
+//! The mainloop checks the head and applies a guarded set in one turn.
 //!
 //! The mainloop has three child actors on the iroh endpoint:
 //!  - [`peer_ingress`] accepts the connections of peers.

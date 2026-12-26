@@ -445,7 +445,9 @@ pub fn schema<S: Service>() -> Value {
                     [("values", client)],
                 ),
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(S::extra_fields()),
         &[],
     );
     with(

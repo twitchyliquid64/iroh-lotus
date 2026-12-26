@@ -109,7 +109,11 @@ enum ServerMsg {
     Read(rpc::Read, Responder<rpc::ValueAt, ChainError>),
     Query(rpc::Query, Responder<rpc::Queried, ChainError>),
     Namespaces(Responder<rpc::NamespaceList, ChainError>),
-    WeakWrite(WeakWrite, Responder<rpc::Written, ChainError>),
+    WeakWrite(
+        WeakWrite,
+        Option<EnvelopeDigest>,
+        Responder<Option<rpc::Written>, ChainError>,
+    ),
     Compact(Responder<Compacted, CompactError>),
     CreateInvite(u32, Duration, Responder<Issued, InviteError>),
     RedeemInvite(Token, Responder<Welcomed, InviteError>),
@@ -519,12 +523,15 @@ impl Server {
             ),
             // On the mainloop for the same reason as `Insert`: the write is
             // signed onto the current head of the core.
-            ServerMsg::WeakWrite(write, r) => r.respond(
+            ServerMsg::WeakWrite(_, Some(head), r) if head != core.head() => r.respond(Ok(None)),
+            ServerMsg::WeakWrite(write, _, r) => r.respond(
                 core.sign_write(|prev| write.message(prev))
-                    .map(|(digest, insert)| rpc::Written {
-                        digest,
-                        head: core.head(),
-                        outcome: outcome(insert),
+                    .map(|(digest, insert)| {
+                        Some(rpc::Written {
+                            digest,
+                            head: core.head(),
+                            outcome: outcome(insert),
+                        })
                     }),
             ),
             ServerMsg::Compact(r) => {
@@ -637,6 +644,16 @@ impl Server {
         if let Err(e) = rpc::serve(&mut stream, &mut Rpc(handle)).await {
             tracing::warn!(error = %e, "serving local connection");
         }
+    }
+}
+
+/// Converts a mainloop write error into a control socket failure.
+fn write_failure(error: RequestError) -> rpc::Failure {
+    match error {
+        RequestError::Chain(ChainError::Apply(reason)) => {
+            rpc::Failure::rejected(reason.to_string())
+        }
+        other => rpc::Failure::internal(other.to_string()),
     }
 }
 
@@ -798,6 +815,17 @@ impl rpc::Handler for Rpc {
                 responses.send(rpc::Response::Namespaces(list)).await
             }
             rpc::Request::WeakSet(set) => self.write(set, responses).await,
+            rpc::Request::SetAtHead(set) => {
+                let written = self
+                    .0
+                    .write_if_head(set.set.into(), Some(set.head))
+                    .await
+                    .map_err(write_failure)?
+                    .ok_or_else(|| {
+                        rpc::Failure::rejected("the canonical head moved before the write")
+                    })?;
+                responses.send(rpc::Response::Written(written)).await
+            }
             rpc::Request::WeakPush(push) => self.write(push, responses).await,
             rpc::Request::WeakDelete(delete) => self.write(delete, responses).await,
             rpc::Request::WeakIncrement(increment) => self.write(increment, responses).await,
@@ -931,14 +959,7 @@ impl Rpc {
         write: impl Into<WeakWrite>,
         responses: &mut rpc::Responses<'_>,
     ) -> Result<(), rpc::Error> {
-        let written = self.0.weak_write(write).await.map_err(|err| match err {
-            // The chain refused the write: the client must fix it.
-            // All other errors are faults of the daemon.
-            RequestError::Chain(ChainError::Apply(reason)) => {
-                rpc::Failure::rejected(reason.to_string())
-            }
-            other => rpc::Failure::internal(other.to_string()),
-        })?;
+        let written = self.0.weak_write(write).await.map_err(write_failure)?;
         responses.send(rpc::Response::Written(written)).await
     }
 
@@ -1278,8 +1299,19 @@ impl ServerHandle {
         &self,
         write: impl Into<WeakWrite>,
     ) -> Result<rpc::Written, RequestError> {
+        Ok(self
+            .write_if_head(write.into(), None)
+            .await?
+            .expect("a write without a precondition has a result"))
+    }
+
+    async fn write_if_head(
+        &self,
+        write: WeakWrite,
+        head: Option<EnvelopeDigest>,
+    ) -> Result<Option<rpc::Written>, RequestError> {
         let (send, recv) = Responder::channel();
-        let _ = self.0.send(ServerMsg::WeakWrite(write.into(), send)).await;
+        let _ = self.0.send(ServerMsg::WeakWrite(write, head, send)).await;
         Self::answer(recv.await)
     }
 

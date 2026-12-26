@@ -8,8 +8,8 @@ use std::{
 use lotusd_rpc::{
     AnsweredOnce, Call, ChainRange, Compact, Compacted, CreateInvite, GetChainRange, GetEnvelopes,
     GetStatus, GetVersion, InviteCode, ListNamespaces, Method, NamespaceList, NodeStatus, Queried,
-    Query, QueryKind, Read, ValueAt, Watch, WatchSelector, WeakDelete, WeakDeleteMatching,
-    WeakIncrement, WeakPush, WeakSet, Written,
+    Query, QueryKind, Read, SetAtHead, ValueAt, Watch, WatchSelector, WeakDelete,
+    WeakDeleteMatching, WeakIncrement, WeakPush, WeakSet, Written,
 };
 use tokio::net::UnixStream;
 use wire::{
@@ -156,6 +156,25 @@ impl Client {
             key,
             path: path.into(),
             value: value.into(),
+        })
+        .await
+    }
+
+    /// Sets the value if the canonical head still equals `head`.
+    pub async fn set_at_head(
+        &self,
+        head: wire::EnvelopeDigest,
+        key: NamespaceKey,
+        path: impl Into<Option<SubkeyPath>>,
+        value: impl Into<Value>,
+    ) -> Result<Written, Error> {
+        self.call(SetAtHead {
+            head,
+            set: WeakSet {
+                key,
+                path: path.into(),
+                value: value.into(),
+            },
         })
         .await
     }

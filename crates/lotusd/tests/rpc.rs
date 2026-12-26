@@ -9,7 +9,7 @@ use std::{
 use lotusd::{Core, IfInitialized, NodeKeys, Server, ServerHandle, VERSION};
 use lotusd_rpc::{
     Call, ChainWalk, EnvelopeFrame, Error, FailureKind, GetChainRange, GetEnvelopes, GetVersion,
-    Len, MapMeta, Query, QueryKind, Read, ValueMeta, Verification, Watch, WatchSelector,
+    Len, MapMeta, Query, QueryKind, Read, SetAtHead, ValueMeta, Verification, Watch, WatchSelector,
     WeakDelete, WeakDeleteMatching, WeakIncrement, WeakPush, WeakSet, WriteOutcome, Written, call,
 };
 use std::collections::BTreeMap;
@@ -483,6 +483,52 @@ where
 {
     let stream = UnixStream::connect(socket).await.unwrap();
     call(stream, request).await
+}
+
+#[tokio::test]
+async fn a_guarded_write_requires_the_head_it_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (genesis, _, socket, handle, task) = serve(&dir).await;
+    let key = NamespaceKey::try_new("catalog").unwrap();
+    let moved = weak_set(&socket, key.clone(), None, Value::from("owner"))
+        .await
+        .unwrap();
+    let set = WeakSet {
+        key: key.clone(),
+        path: None,
+        value: Value::from("update"),
+    };
+
+    let rejected = write(
+        &socket,
+        SetAtHead {
+            head: genesis,
+            set: set.clone(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rejected, Error::Failed(failure) if failure.kind == FailureKind::Rejected));
+    assert_eq!(
+        read(&socket, key.clone(), None).await.value,
+        Some(Value::from("owner"))
+    );
+
+    write(
+        &socket,
+        SetAtHead {
+            head: moved.head,
+            set,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read(&socket, key, None).await.value,
+        Some(Value::from("update"))
+    );
+    drop(handle);
+    task.await.unwrap();
 }
 
 /// Returns the value of `key` at `path`.

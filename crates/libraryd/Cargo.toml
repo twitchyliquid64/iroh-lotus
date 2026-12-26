@@ -1,0 +1,47 @@
+[package]
+name = "libraryd"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bao-tree.workspace = true
+blake3.workspace = true
+clap.workspace = true
+futures.workspace = true
+ipnet.workspace = true
+iroh.workspace = true
+iroh-blobs.workspace = true
+library-client.workspace = true
+lotus-auth.workspace = true
+lotus-sdk.workspace = true
+maud.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+relay-ledger.workspace = true
+rusqlite.workspace = true
+rustix.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded.workspace = true
+service-ledger.workspace = true
+service-runtime.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+version.workspace = true
+wire.workspace = true
+zstd.workspace = true
+axum = { workspace = true, features = ["multipart"] }
+
+[dev-dependencies]
+lotusd.workspace = true
+reqwest.workspace = true

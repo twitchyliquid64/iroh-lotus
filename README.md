@@ -1,12 +1,11 @@
 # iroh-lotus
 
 iroh-lotus is a set of self-hosted services for personal and small-group use: a file server, a
-git server and a relay. They connect over [iroh](https://iroh.computer), so they work across
-NAT and between networks without port forwarding or a VPN.
+git server, a distributed library and a relay. They connect over [iroh](https://iroh.computer),
+so they work across NAT and between networks without port forwarding or a VPN.
 
 All the services share one configuration store: **lotus**, a small distributed ledger. Lotus
-holds where each service is, who can use it, and with which access. You change access in one
-place, and every service applies the change immediately.
+holds where each service is and the access rules that it shares with the cluster.
 
 > [!WARNING]
 > This project is in early development. The wire format is not stable. Versions are not
@@ -19,6 +18,7 @@ place, and every service applies the change immediately.
 | [Lotus, the ledger](docs/lotus.md) | `lotusd`, `lotusctl`, `lotusweb` | Stores configuration as signed, replicated JSON. Every machine in your cluster runs `lotusd`. |
 | [Files](docs/files.md) | `filerd`, `lotusfs`, `lotusfsweb` | Serves directories as volumes. Clients mount a volume, copy files with `lotusfs`, or use a web page. |
 | [Git](docs/git.md) | `gitd`, `lotus-git`, `git-remote-lotus` | Serves bare git repositories. You clone `lotus://org/tool` with normal git. |
+| [Library](docs/library.md) | `libraryd`, `lotuslib` | Shares a searchable catalog of PDF and EPUB documents. Libraries copy files on first read. |
 | [Relay](docs/relay.md) | `relayd` | Runs your own iroh relay. It admits only the servers and devices that the ledger lists. |
 
 Each service is optional. Run only the services that you need, on the machines that you
@@ -26,19 +26,19 @@ choose.
 
 ## How the parts work together
 
-- **The ledger is the control plane.** A server writes its address into the ledger. A client
-  reads the address from the ledger. If a server moves, clients follow it.
+- **The ledger is the control plane.** A server writes its address into the ledger.
+  Its peers read the address and follow changes.
 - **Each service reaches the ledger through the local `lotusd`.** It uses the control socket
   on the same machine. A service does not need its own ledger credentials.
-- **Clients are devices.** Each client has a long-lived device key. An operator lists the
+- **File and Git clients are devices.** Each client has a long-lived device key. An operator lists the
   device id under the item (a volume or a repository) with a mode: `ro` or `rw`. A client on
   a cluster machine can list itself with `enroll`.
 - **Access changes apply immediately.** When you remove a device or change it to `ro`, the
   server disconnects that device.
 - **Services continue when `lotusd` stops.** A server uses the last ledger data that it read.
   A client uses the last address that it found.
-- **A client outside the cluster uses a ticket.** A ticket is one word that contains the
-  address of a server. It is not a secret: the server admits a client by its device id only.
+- **A file or Git client outside the cluster uses a ticket.** A ticket contains the server
+  address. The server admits a client by its device ID.
 
 [docs/services.md](docs/services.md) gives the full model: devices, tickets, claims,
 replicas and relays.
@@ -94,8 +94,8 @@ lotusd bootstrap lotus1...
 lotusd run
 ```
 
-**5. Add services.** Go to [Files](docs/files.md), [Git](docs/git.md) or
-[Relay](docs/relay.md).
+**5. Add services.** Go to [Files](docs/files.md), [Git](docs/git.md),
+[Library](docs/library.md) or [Relay](docs/relay.md).
 
 ## Deployment
 

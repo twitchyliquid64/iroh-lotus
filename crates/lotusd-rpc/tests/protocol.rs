@@ -269,7 +269,7 @@ impl Handler for Fake {
             Request::ListNamespaces(_) => {
                 responses.send(Response::Namespaces(namespace_list())).await
             }
-            Request::WeakSet(set) => {
+            Request::WeakSet(set) | Request::SetAtHead(lotusd_rpc::SetAtHead { set, .. }) => {
                 self.set = Some(set);
                 responses.send(Response::Written(written())).await
             }
