@@ -5,6 +5,7 @@
 use std::{fmt, path::Path, str::FromStr, time::Duration};
 
 use reqwest::{Response, Url, multipart};
+use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::AsyncWrite;
 use tokio_util::io::ReaderStream;
@@ -12,8 +13,11 @@ use tokio_util::io::ReaderStream;
 pub const METADATA_LIMIT: usize = 64 * 1024;
 pub const DOCUMENT_LIMIT: u64 = 512 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(with = "String")]
 pub struct Digest([u8; 32]);
 
 impl Digest {
@@ -65,7 +69,7 @@ impl From<Digest> for String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Format {
     #[serde(rename = "application/pdf")]
     Pdf,
@@ -90,19 +94,21 @@ pub struct Document {
     pub media_type: Format,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Identifier {
     pub scheme: String,
     pub value: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+#[schemars(transform = without_defaults)]
 pub struct Metadata {
     pub kind: String,
     pub title: String,
     pub authors: Vec<String>,
     pub identifiers: Vec<Identifier>,
+    /// A year or an ISO 8601 date.
     pub published: String,
     pub language: String,
     pub tags: Vec<String>,
@@ -117,6 +123,20 @@ pub struct Metadata {
     pub same_edition_as: Vec<String>,
 }
 
+/// Without defaults removes the empty default of each field. In an update, an
+/// absent field keeps its value, so a default would mislead an agent.
+fn without_defaults(schema: &mut Schema) {
+    schema
+        .get_mut("properties")
+        .and_then(|fields| fields.as_object_mut())
+        .into_iter()
+        .flat_map(|fields| fields.values_mut())
+        .filter_map(|field| field.as_object_mut())
+        .for_each(|field| {
+            field.remove("default");
+        });
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Publication {
     pub id: String,
@@ -125,7 +145,7 @@ pub struct Publication {
     pub documents: Vec<Document>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Search {
     pub q: Option<String>,
@@ -134,6 +154,7 @@ pub struct Search {
     pub kind: Option<String>,
     pub format: Option<Format>,
     pub library: Option<String>,
+    /// Whether this library holds the file.
     pub local: Option<bool>,
     pub offset: u32,
     pub limit: Option<u32>,
@@ -184,7 +205,7 @@ pub struct Edit {
     pub metadata: Metadata,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Merge {
     pub version: u64,
@@ -230,6 +251,13 @@ pub enum Error {
     NoToken,
     #[error("upload path has no filename")]
     Filename,
+}
+
+/// The MCP endpoint of a library, with the HTTP client and token to use there.
+pub struct McpEndpoint {
+    pub http: reqwest::Client,
+    pub url: Url,
+    pub token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -314,18 +342,16 @@ impl Client {
         Self::json(self.http.get(self.url(&["publications"])).query(query)).await
     }
 
-    /// Mcp sends one JSON-RPC request to the MCP endpoint of the library.
-    pub async fn mcp(&self, request: &serde_json::Value) -> Result<serde_json::Value, Error> {
-        let post = self.http.post(
-            self.base
+    /// Mcp returns what an MCP client needs to reach the library.
+    pub fn mcp(&self) -> McpEndpoint {
+        McpEndpoint {
+            http: self.http.clone(),
+            url: self
+                .base
                 .join("mcp")
                 .expect("a relative path joins an HTTP URL"),
-        );
-        let post = match &self.token {
-            Some(token) => post.bearer_auth(token),
-            None => post,
-        };
-        Self::json(post.json(request)).await
+            token: self.token.clone(),
+        }
     }
 
     pub async fn show(&self, id: &str) -> Result<Record, Error> {

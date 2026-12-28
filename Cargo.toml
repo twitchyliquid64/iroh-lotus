@@ -93,7 +93,9 @@ nutype = { version = "0.8", features = ["serde"] }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "multipart", "query"] }
 # `bundled` pins the SQLite version instead of trusting whatever the host ships.
+rmcp = { version = "3.17", default-features = false, features = ["macros", "server"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
+schemars = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 # File contents as CBOR byte strings rather than arrays of integers.
 serde_bytes = "0.11"

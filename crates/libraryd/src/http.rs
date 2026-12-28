@@ -181,7 +181,7 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let app = Router::new()
         .merge(web::routes())
-        .merge(mcp::routes())
+        .route_service("/mcp", mcp::service(Arc::clone(state), cancel.clone()))
         .route("/v1/publications", get(search))
         .route(
             "/v1/publications/{id}",

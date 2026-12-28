@@ -3,22 +3,33 @@
 mod common;
 
 use common::{Library, PDF};
-use library_client::{Client, Deposit, Error, Metadata, Upload};
+use library_client::{Client, Deposit, Error, McpEndpoint, Metadata, Upload};
+use rmcp::{
+    ServiceExt,
+    model::CallToolRequestParams,
+    transport::{
+        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+    },
+};
 use serde_json::{Value, json};
 
-async fn call(client: &Client, name: &str, arguments: Value) -> Result<Value, String> {
-    let response = client
-        .mcp(&json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": name, "arguments": arguments }
-        }))
-        .await
-        .unwrap();
-    let text = response["result"]["content"][0]["text"].as_str().unwrap();
-    if response["result"]["isError"] == true {
-        Err(text.to_owned())
+/// Call uses the MCP client of the SDK, as an agent does.
+async fn call(client: &Client, name: &'static str, arguments: Value) -> Result<Value, String> {
+    let McpEndpoint { http, url, token } = client.mcp();
+    let config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+    let config = match token {
+        Some(token) => config.auth_header(token),
+        None => config,
+    };
+    let agent = ().serve(StreamableHttpClientTransport::with_client(http, config)).await.unwrap();
+    let request =
+        CallToolRequestParams::new(name).with_arguments(arguments.as_object().unwrap().clone());
+    let result = agent.call_tool(request).await.unwrap();
+    let text = result.content[0].as_text().unwrap().text.clone();
+    if result.is_error == Some(true) {
+        Err(text)
     } else {
-        Ok(serde_json::from_str(text).unwrap())
+        Ok(serde_json::from_str(&text).unwrap())
     }
 }
 
