@@ -95,12 +95,7 @@ enum Command {
         version: u64,
     },
     /// Run an MCP server on standard input and output.
-    Mcp {
-        #[arg(long, env = "LOTUSLIB_IMPORT_DIR")]
-        import_dir: PathBuf,
-        #[arg(long, env = "LOTUSLIB_EXPORT_DIR")]
-        export_dir: PathBuf,
-    },
+    Mcp,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -176,17 +171,7 @@ async fn main() -> Result<()> {
             digest,
             output: path,
         } => {
-            let parent = path
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let staged = tempfile::NamedTempFile::new_in(parent)?;
-            let mut file = tokio::fs::File::from_std(staged.reopen()?);
-            client.get(digest, &mut file).await?;
-            file.sync_all().await?;
-            staged
-                .persist_noclobber(&path)
-                .wrap_err_with(|| format!("saving {}", path.display()))?;
+            save(&client, digest, &path).await?;
             output(path)
         }
         Command::Deposit {
@@ -254,11 +239,24 @@ async fn main() -> Result<()> {
                 )
                 .await?,
         ),
-        Command::Mcp {
-            import_dir,
-            export_dir,
-        } => mcp::run(client, &import_dir, &export_dir).await,
+        Command::Mcp => mcp::run(client).await,
     }
+}
+
+/// Save downloads a document to a new file. It never replaces a file.
+async fn save(client: &Client, digest: Digest, path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staged = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = tokio::fs::File::from_std(staged.reopen()?);
+    client.get(digest, &mut file).await?;
+    file.sync_all().await?;
+    staged
+        .persist_noclobber(path)
+        .wrap_err_with(|| format!("saving {}", path.display()))?;
+    Ok(())
 }
 
 async fn read_metadata(path: &Path) -> Result<Metadata> {

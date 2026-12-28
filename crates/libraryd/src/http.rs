@@ -43,7 +43,7 @@ use crate::{
     FetchResult, Serve, State,
     catalog::{self, Sort, validate_metadata},
     federation::{blob_hash, valid_filename},
-    web,
+    mcp, web,
 };
 
 #[derive(Clone)]
@@ -181,6 +181,7 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let app = Router::new()
         .merge(web::routes())
+        .merge(mcp::routes())
         .route("/v1/publications", get(search))
         .route("/v1/publications/{id}", get(show).patch(edit))
         .route("/v1/publications/{id}/documents", post(attach))
@@ -344,7 +345,7 @@ pub fn failure(status: StatusCode, message: impl Into<String>) -> Failure {
     }
 }
 
-fn invalid(message: impl Into<String>) -> Failure {
+pub fn invalid(message: impl Into<String>) -> Failure {
     failure(StatusCode::BAD_REQUEST, message)
 }
 
@@ -421,7 +422,7 @@ pub fn resolve_library(state: &State, mut query: Search) -> Search {
     query
 }
 
-fn find(state: &State, query: Search) -> Result<Page> {
+pub fn find(state: &State, query: Search) -> Result<Page> {
     let query = resolve_library(state, query);
     let records = state
         .catalog
@@ -461,7 +462,7 @@ async fn show(
     Ok(Json(show_record(&state, &id)?))
 }
 
-async fn writer(state: &State, headers: &HeaderMap) -> Result<String> {
+pub async fn writer(state: &State, headers: &HeaderMap) -> Result<String> {
     let unauthorized = || failure(StatusCode::UNAUTHORIZED, "a valid writer token is required");
     let (writer, token) = headers
         .get(header::AUTHORIZATION)
@@ -701,7 +702,11 @@ async fn detach(
     headers: HeaderMap,
 ) -> Result<Json<Record>> {
     writer(&state, &headers).await?;
-    let updated = state.catalog.edit(&id, version.version, |record| {
+    Ok(Json(detach_document(&state, &id, digest, version.version)?))
+}
+
+pub fn detach_document(state: &State, id: &str, digest: Digest, version: u64) -> Result<Record> {
+    let updated = state.catalog.edit(id, version, |record| {
         let index = record
             .documents
             .iter()
@@ -710,7 +715,7 @@ async fn detach(
         record.documents.remove(index);
         Ok(())
     })?;
-    Ok(Json(record(&state, state.catalog.origin(), updated)))
+    Ok(record(state, state.catalog.origin(), updated))
 }
 
 pub fn list_sources(state: &State, digest: Digest) -> Result<Sources> {

@@ -8,7 +8,8 @@ becomes another source.
 ## Run a library
 
 Build and install the daemon on a host with a running `lotusd`. Install `lotuslib`
-on each machine that needs the CLI or the MCP adapter.
+on each machine that needs the CLI or the MCP adapter. An agent that only organizes the
+catalog needs no installation.
 
 ```sh
 cargo install --path crates/libraryd --locked
@@ -60,9 +61,17 @@ lotuslib deposit standard.pdf --metadata standard.json --request-id standard-42
 lotuslib find 'ISO 9001:2015'
 ```
 
-Run `lotuslib mcp --import-dir /path/to/imports --export-dir /path/to/downloads`
-as a stdio MCP server. The MCP host can supply the same environment settings.
-Paths passed to its tools are relative to the configured directories.
+The library serves MCP over HTTP at `/mcp`. An agent needs only the URL, and a writer token
+to make changes. For example, with Claude Code:
+
+```sh
+claude mcp add --transport http library https://library.home.arpa:8443/mcp \
+  --header "Authorization: Bearer $(cat writer.token)"
+```
+
+To let an agent deposit and download files by path, run `lotuslib mcp`
+as a stdio MCP server instead. It has all the tools of `/mcp` and adds the tools for files.
+The MCP host can supply the same environment settings. Its tools take absolute paths.
 
 Use `libraryd --state-dir /var/lib/libraryd revoke agent` to revoke a writer.
 Use `lotusctl unset libraries alice` to remove Alice's registration. A new
@@ -97,7 +106,7 @@ Lotus membership, control socket, iroh endpoint, device enrollment or catalog re
 |---|---|---|
 | Internal server | `lotusd` and `libraryd` | Cluster membership, storage, library name and LAN listener |
 | Reader's computer or phone | A browser | The library URL |
-| Agent's laptop | Standalone `lotuslib` | The library URL, writer credential and allowed local directories |
+| Agent's laptop | Nothing, or standalone `lotuslib` for deposits by path | The library URL and a writer credential |
 | Other API client | Any HTTPS client | The library URL and a credential for writes |
 
 ```text
@@ -123,7 +132,7 @@ Lotus membership, control socket, iroh endpoint, device enrollment or catalog re
    reads the server URL and writer token from local configuration. The agent does not
    need the token in its prompt or tool arguments.
 3. The agent inspects a local PDF and searches the catalog. It passes metadata and a
-   relative path to the adapter. The adapter uploads the file over HTTPS.
+   absolute path to the adapter. The adapter uploads the file over HTTPS.
 4. The server returns a deposit receipt. The laptop can now disconnect. The server
    holds the file, shares the record and serves other libraries over iroh. Only the
    server counts as a source.
@@ -138,7 +147,7 @@ request ID as described in [Deposits and edits](#deposits-and-edits).
 |---|---|
 | `libraryd` | Serve the browser and API from one origin. Own local records, snapshots, the search index, blob storage and federation. |
 | `library-client` | Define shared API types and the HTTPS client. Keep iroh and the Lotus SDK out of its dependencies. |
-| `lotuslib` | Adapt CLI commands and MCP tools to the same client methods. Keep catalog rules in the daemon. |
+| `lotuslib` | Adapt CLI commands to the client methods. Forward MCP requests to the daemon and add the tools that use local files. Keep catalog rules in the daemon. |
 
 Run the HTTP and blob servers alongside a Lotus watcher and periodic reconciliation.
 Accept deposits synchronously, with a 512 MiB limit per document. Reconcile local changes and missing snapshots on startup,
@@ -215,8 +224,8 @@ describes one exact file. Separate its digest from the list of libraries that ho
 }
 ```
 
-The example uses `alice` for an endpoint ID and abbreviates the digest. Preserve identifier spelling. Support ISBN, DOI,
-RFC and identifiers from standards bodies. Allow multiple identifiers or none. Include
+The example uses `alice` for an endpoint ID and abbreviates the digest. Preserve identifier spelling. Support ISBN, DOI
+and identifiers from standards bodies. Allow multiple identifiers or none. Include
 edition labels, publisher, descriptions and notes when available. Use explicit links
 such as `edition_of`, `supersedes`, `amends` and `corrects` to group related records for
 browsing. A link refers to another record without changing it.
@@ -402,7 +411,9 @@ when rendering pages.
 
 ### API, CLI and MCP
 
-The table shows operations under `/v1`. The CLI and MCP adapter use the same API.
+The table shows operations under `/v1`. The CLI uses this API. `/mcp` serves the MCP tools,
+except `get_document`, `deposit` and `attach_document`. Those three use files on the agent's
+machine, so only `lotuslib mcp` has them.
 Return stable IDs, paginated lists, structured errors and record versions. The browser
 pages are read-only. A writer uses the CLI, the MCP adapter or the API. Use the z-base-32 endpoint ID in a qualified record ID. Encode the ID as one URL path segment in place of `{id}`.
 
@@ -418,6 +429,7 @@ pages are read-only. A writer uses the CLI, the MCP adapter or the API. Use the 
 | `POST /publications/{id}/documents` | `attach` | `attach_document` | Local writer |
 | `DELETE /publications/{id}/documents/{digest}` | `detach` | `detach_document` | Local writer |
 | `PATCH /publications/{id}` | `edit` | `update_metadata` | Local writer |
+| None | None | `list_terms` | Reader |
 
 Use `Authorization: Bearer <token>` for writes. Uploads use multipart form data
 with a JSON `metadata` field followed by a `file` field. Use an `action` of
@@ -438,11 +450,16 @@ An edit can change metadata and relationships. Return the publishing library and
 whether the record is local in search results. A digest lookup returns matching records
 even when the local store lacks the bytes.
 
+`list_terms` counts the kinds, tags, authors and publishers in use, so an agent can reuse
+them and find variants. `update_metadata` changes only the fields that it receives, but the
+HTTP `PATCH` and the CLI replace all the metadata. `/mcp` is stateless and uses the same
+writer tokens as the API.
+
 Run `lotuslib mcp` over standard input and output on the agent's machine. Configure the
-library URL, credential and permitted import and export directories there. The adapter
-opens a file within the configured import directory and streams its bytes to the library.
-Reject paths that escape the directory, including through symbolic links. A download
-returns a local file reference. Keep large binary data out of model prompts. The daemon
+library URL and credential there. The adapter opens any file that its user can read, and
+streams its bytes to the library. It does not limit the agent to a directory: the MCP host
+controls which tool calls run. A download never replaces a file, and returns a local file
+reference. Keep large binary data out of model prompts. The daemon
 never opens a server path or fetches an arbitrary URL supplied by an agent.
 
 ## Removal and withdrawal

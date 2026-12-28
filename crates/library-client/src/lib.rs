@@ -296,6 +296,20 @@ impl Client {
         Self::json(self.http.get(self.url(&["publications"])).query(query)).await
     }
 
+    /// Mcp sends one JSON-RPC request to the MCP endpoint of the library.
+    pub async fn mcp(&self, request: &serde_json::Value) -> Result<serde_json::Value, Error> {
+        let post = self.http.post(
+            self.base
+                .join("mcp")
+                .expect("a relative path joins an HTTP URL"),
+        );
+        let post = match &self.token {
+            Some(token) => post.bearer_auth(token),
+            None => post,
+        };
+        Self::json(post.json(request)).await
+    }
+
     pub async fn show(&self, id: &str) -> Result<Record, Error> {
         Self::json(self.http.get(self.url(&["publications", id]))).await
     }

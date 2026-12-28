@@ -1,90 +1,16 @@
 //! A reader can start from a cached catalog while its origin is offline.
 
-use std::{
-    future::Future,
-    net::TcpListener,
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+mod common;
 
+use std::{path::PathBuf, time::Duration};
+
+use common::{Library, PDF, wait_for};
 use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
-use library_client::{Client, Deposit, Digest, Edit, Identifier, Metadata, Search, Upload};
+use library_client::{Deposit, Digest, Edit, Identifier, Metadata, Search, Upload};
 use lotus_sdk::{NamespaceKey, Value};
 use lotusd::{Core, IfInitialized, Server};
 use tempfile::TempDir;
-use tokio::{
-    process::{Child, Command},
-    time::{sleep, timeout},
-};
-
-const PDF: &[u8] = b"%PDF-1.7\nDocument body has the phrase zebrafish-only.\n%%EOF\n";
-
-struct Library {
-    root: PathBuf,
-    url: String,
-    http: Client,
-    child: Child,
-}
-
-impl Library {
-    async fn start(dir: &Path, socket: &Path, name: &str) -> Self {
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let root = dir.join(name);
-        let url = format!("http://{addr}");
-        let http = Client::new(&url).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_libraryd"))
-            .arg("--state-dir")
-            .arg(&root)
-            .args(["serve", "--name", name, "--socket"])
-            .arg(socket)
-            .args(["--listen", &addr.to_string(), "--reserve-bytes", "0"])
-            .env("RUST_LOG", "libraryd=info")
-            .stdout(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        wait_for("the HTTP listener", || async {
-            http.search(&Search::default()).await.ok()
-        })
-        .await;
-        Self {
-            root,
-            url,
-            http,
-            child,
-        }
-    }
-
-    async fn writer(&self) -> (Client, String) {
-        let token = Command::new(env!("CARGO_BIN_EXE_libraryd"))
-            .arg("--state-dir")
-            .arg(&self.root)
-            .args(["issue", "writer"])
-            .output()
-            .await
-            .unwrap();
-        assert!(token.status.success(), "{:?}", token.stderr);
-        let token = String::from_utf8(token.stdout).unwrap().trim().to_owned();
-        (self.http.clone().with_token(token.clone()), token)
-    }
-}
-
-async fn wait_for<T, F: Future<Output = Option<T>>>(what: &str, mut check: impl FnMut() -> F) -> T {
-    timeout(Duration::from_secs(45), async {
-        loop {
-            if let Some(value) = check().await {
-                return value;
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
-}
+use tokio::time::timeout;
 
 async fn ledger(dir: &TempDir) -> (PathBuf, lotusd::ServerHandle, tokio::task::JoinHandle<()>) {
     let core = Core::create_in_state_dir(dir.path().join("ledger"), IfInitialized::Fail)

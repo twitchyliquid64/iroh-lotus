@@ -44,6 +44,26 @@ pub enum Sort {
     Added,
 }
 
+/// Term is a metadata field whose values readers share.
+#[derive(Clone, Copy, Debug)]
+pub enum Term {
+    Kind,
+    Tag,
+    Author,
+    Publisher,
+}
+
+impl Term {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Kind => "$.metadata.kind",
+            Self::Tag => "$.metadata.tags",
+            Self::Author => "$.metadata.authors",
+            Self::Publisher => "$.metadata.publisher",
+        }
+    }
+}
+
 pub struct Catalog {
     db: Mutex<Connection>,
     origin: String,
@@ -180,6 +200,24 @@ impl Catalog {
             ..first_page(query)
         };
         self.groups(&query, active, "r.origin")
+    }
+
+    /// Terms counts the records that use each value of a field, most used first.
+    /// Values that differ only in case are separate, so a reader can find variants.
+    pub fn terms(&self, term: Term, active: &BTreeSet<String>) -> Result<Vec<(String, u32)>> {
+        let active = serde_json::to_string(active)?;
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT t.value, count(DISTINCT r.rowid) FROM records r, json_each(r.body, ?3) t
+             WHERE (r.origin = ?1 OR r.origin IN (SELECT value FROM json_each(?2)))
+                AND t.value <> ''
+             GROUP BY 1 ORDER BY 2 DESC, 1",
+        )?;
+        Ok(statement
+            .query_map(params![self.origin, active, term.path()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     fn groups(

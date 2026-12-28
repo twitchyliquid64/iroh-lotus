@@ -2765,12 +2765,10 @@ dependencies = [
 name = "lotuslib"
 version = "0.0.1"
 dependencies = [
- "cap-std",
  "clap",
  "color-eyre",
  "libc",
  "library-client",
- "rand",
  "serde",
  "serde_json",
  "tempfile",

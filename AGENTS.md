@@ -81,9 +81,9 @@ Rules:
 
 | Crate | Role |
 |-------|------|
-| `libraryd` | The library daemon. It serves the LAN catalog and API, shares snapshots through Lotus, and transfers immutable blobs over iroh. |
+| `libraryd` | The library daemon. It serves the LAN catalog, the API and the MCP endpoint, shares snapshots through Lotus, and transfers immutable blobs over iroh. |
 | `library-client` | The library API types and standalone HTTP client. |
-| `lotuslib` | The library CLI and stdio MCP adapter. |
+| `lotuslib` | The library CLI, and the stdio MCP adapter that adds local files to the MCP endpoint of `libraryd`. |
 
 ### Relay
 

@@ -5,6 +5,7 @@
 mod catalog;
 mod federation;
 mod http;
+mod mcp;
 mod web;
 
 use std::{

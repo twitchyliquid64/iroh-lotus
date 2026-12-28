@@ -1,29 +1,21 @@
-//! MCP JSON-RPC over stdio. The library URL and token come from process
-//! configuration. Tool arguments cannot change the server or file roots.
+//! MCP JSON-RPC over stdio. The adapter forwards each request to the MCP
+//! endpoint of libraryd, and adds the tools that use files on this machine.
+//! The library URL and token come from process configuration. Tool arguments
+//! cannot change the server. The adapter opens any path that its user can read;
+//! the MCP host decides which tool calls to permit.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions, OpenOptionsExt},
-};
-use color_eyre::eyre::{ContextCompat, Result, WrapErr, bail, ensure};
-use library_client::{Client, Deposit, Digest, Edit, Metadata, Search, Upload};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure};
+use library_client::{Client, Deposit, Digest, Metadata, Upload};
 use serde::Deserialize;
 use serde_json::{Value, from_value, json, to_value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const LINE_LIMIT: u64 = 1024 * 1024;
 
-pub async fn run(client: Client, import: &Path, export: &Path) -> Result<()> {
-    let adapter = Adapter {
-        client,
-        import: Dir::open_ambient_dir(import, ambient_authority())
-            .wrap_err("opening the import directory")?,
-        export: Dir::open_ambient_dir(export, ambient_authority())
-            .wrap_err("opening the export directory")?,
-        export_path: export.canonicalize()?,
-    };
+pub async fn run(client: Client) -> Result<()> {
+    let adapter = Adapter { client };
     let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut line = Vec::new();
@@ -62,9 +54,6 @@ pub async fn run(client: Client, import: &Path, export: &Path) -> Result<()> {
 
 struct Adapter {
     client: Client,
-    import: Dir,
-    export: Dir,
-    export_path: PathBuf,
 }
 
 impl Adapter {
@@ -78,96 +67,43 @@ impl Adapter {
             return Some(rpc_error(id.unwrap_or_default(), -32600, "invalid request"));
         }
         let id = id?;
-        let result = match method {
-            Some("initialize") => {
-                let requested = request["params"]["protocolVersion"].as_str();
-                let version = requested
-                    .filter(|version| {
-                        matches!(
-                            *version,
-                            "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
-                        )
-                    })
-                    .unwrap_or("2025-11-25");
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "lotuslib", "version": version::VERSION }
-                })
-            }
-            Some("ping") => json!({}),
-            Some("tools/list") => json!({ "tools": tools() }),
-            Some("tools/call") => {
-                let params = &request["params"];
-                let Some(name) = params["name"].as_str() else {
-                    return Some(rpc_error(id, -32602, "tool name is required"));
-                };
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                match self.dispatch(name, args).await {
-                    Ok(value) => {
-                        json!({ "content": [{ "type": "text", "text": value.to_string() }] })
-                    }
-                    Err(error) => json!({
-                        "isError": true,
-                        "content": [{ "type": "text", "text": format!("{error:#}") }]
-                    }),
+        let name = request["params"]["name"].as_str().unwrap_or_default();
+        if method == Some("tools/call") && files().iter().any(|tool| tool["name"] == name) {
+            let input = request["params"]
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let result = match self.dispatch(name, input).await {
+                Ok(value) => {
+                    json!({ "content": [{ "type": "text", "text": value.to_string() }] })
                 }
+                Err(error) => json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("{error:#}") }]
+                }),
+            };
+            return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        }
+        let mut response = match self.client.mcp(&request).await {
+            Ok(response) => response,
+            Err(error) => {
+                return Some(rpc_error(
+                    id,
+                    -32603,
+                    &format!("asking the library: {error}"),
+                ));
             }
-            _ => return Some(rpc_error(id, -32601, "method not found")),
         };
-        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        if method == Some("tools/list")
+            && let Some(tools) = response["result"]["tools"].as_array_mut()
+        {
+            tools.extend(files());
+        }
+        Some(response)
     }
 
     async fn dispatch(&self, name: &str, inputs: Value) -> Result<Value> {
         let result = match name {
-            "search" => to_value(self.client.search(&from_value(inputs)?).await?)?,
-            "find_by_identifier" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    identifier: String,
-                    #[serde(default)]
-                    offset: u32,
-                }
-                let Input { identifier, offset } = from_value(inputs)?;
-                to_value(
-                    self.client
-                        .search(&Search {
-                            identifier: Some(identifier),
-                            offset,
-                            ..Search::default()
-                        })
-                        .await?,
-                )?
-            }
-            "check_document" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    digest: Digest,
-                    #[serde(default)]
-                    offset: u32,
-                }
-                let Input { digest, offset } = from_value(inputs)?;
-                to_value(
-                    self.client
-                        .search(&Search {
-                            digest: Some(digest),
-                            offset,
-                            ..Search::default()
-                        })
-                        .await?,
-                )?
-            }
-            "get_publication" => {
-                let input: RecordId = from_value(inputs)?;
-                to_value(self.client.show(&input.id).await?)?
-            }
-            "list_sources" => {
-                let input: WithDigest = from_value(inputs)?;
-                to_value(self.client.sources(input.digest).await?)?
-            }
             "get_document" => {
                 #[derive(Deserialize)]
                 struct Input {
@@ -235,108 +171,47 @@ impl Adapter {
                 )
                 .await?
             }
-            "detach_document" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    id: String,
-                    digest: Digest,
-                    version: u64,
-                }
-                let Input {
-                    id,
-                    digest,
-                    version,
-                } = from_value(inputs)?;
-                to_value(self.client.detach(&id, digest, version).await?)?
-            }
-            "update_metadata" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    id: String,
-                    #[serde(flatten)]
-                    edit: Edit,
-                }
-                let Input { id, edit } = from_value(inputs)?;
-                to_value(self.client.edit(&id, &edit).await?)?
-            }
             _ => bail!("unknown tool"),
         };
         Ok(result)
     }
 
     async fn upload(&self, path: &Path, upload: Upload) -> Result<Value> {
-        relative(path)?;
-        let file = self
-            .import
-            .open_with(
-                path,
-                OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK),
-            )
+        absolute(path)?;
+        // A FIFO must not block the open.
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .await
             .wrap_err_with(|| format!("opening {}", path.display()))?;
         ensure!(
-            file.metadata()?.is_file(),
+            file.metadata().await?.is_file(),
             "the upload must be a regular file"
         );
-        Ok(to_value(
-            self.client
-                .upload(&upload, path, tokio::fs::File::from_std(file.into_std()))
-                .await?,
-        )?)
+        Ok(to_value(self.client.upload(&upload, path, file).await?)?)
     }
 
     async fn download(&self, digest: Digest, path: &Path) -> Result<Value> {
-        relative(path)?;
-        let base = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let parent = self.export.open_dir(base)?;
-        let filename = path.file_name().wrap_err("missing export filename")?;
-        // Stage in the destination directory, then link without replacing an existing file.
-        let temporary = format!(".lotuslib-{}", rand::random::<u128>());
-        let stage =
-            parent.open_with(&temporary, OpenOptions::new().write(true).create_new(true))?;
-        let mut file = tokio::fs::File::from_std(stage.into_std());
-        let result = async {
-            self.client.get(digest, &mut file).await?;
-            file.sync_all().await?;
-            parent.hard_link(&temporary, &parent, filename)?;
-            Ok(json!({ "path": self.export_path.join(path), "digest": digest }))
-        }
-        .await;
-        if let Err(error) = parent.remove_file(&temporary) {
-            eprintln!("Could not remove staged download {temporary}: {error}");
-        }
-        result
+        absolute(path)?;
+        crate::save(&self.client, digest, path).await?;
+        Ok(json!({ "path": path, "digest": digest }))
     }
 }
 
-fn relative(path: &Path) -> Result<()> {
-    ensure!(
-        !path.as_os_str().is_empty()
-            && path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_))),
-        "expected a relative path inside the configured directory"
-    );
+/// Absolute refuses a relative path, because the agent does not know the
+/// working directory of the adapter.
+fn absolute(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute(), "expected an absolute path");
     Ok(())
-}
-
-#[derive(Deserialize)]
-struct WithDigest {
-    digest: Digest,
-}
-
-#[derive(Deserialize)]
-struct RecordId {
-    id: String,
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn tools() -> Vec<Value> {
+/// Files lists the tools that need the files of this machine.
+fn files() -> Vec<Value> {
     let text = json!({ "type": "string" });
     let number = json!({ "type": "integer", "minimum": 0 });
     let metadata = json!({
@@ -367,65 +242,22 @@ fn tools() -> Vec<Value> {
     };
     vec![
         tool(
-            "search",
-            "Search publication metadata. Quote a phrase for an exact phrase match.",
-            json!({"q": text, "kind": text, "format": {"enum": ["application/pdf", "application/epub+zip"]},
-                "library": text, "local": {"type": "boolean"}, "offset": number, "limit": number}),
-            &[],
-        ),
-        tool(
-            "find_by_identifier",
-            "Find records by a publication identifier.",
-            json!({"identifier": text, "offset": number}),
-            &["identifier"],
-        ),
-        tool(
-            "get_publication",
-            "Read a record by its qualified ID.",
-            json!({"id": text}),
-            &["id"],
-        ),
-        tool(
-            "check_document",
-            "Find records that describe this exact digest.",
-            json!({"digest": text, "offset": number}),
-            &["digest"],
-        ),
-        tool(
-            "list_sources",
-            "List known and online sources for a document.",
-            json!({"digest": text}),
-            &["digest"],
-        ),
-        tool(
             "get_document",
-            "Download a document to a new file. Path is relative to the export directory.",
+            "Download a document to a new file at an absolute path. Never replaces a file.",
             json!({"digest": text, "path": text}),
             &["digest", "path"],
         ),
         tool(
             "deposit",
-            "Upload a PDF or EPUB by path relative to the import directory. Supply metadata for a new edition or copy for a known digest. Reuse request_id after a lost response.",
+            "Upload a PDF or EPUB by absolute path. Everyone who can reach the library can read it, so never upload private papers such as statements, contracts or medical records. Supply metadata for a new edition or copy for a known digest. Reuse request_id after a lost response.",
             json!({"path": text, "request_id": text, "metadata": metadata, "copy": text, "expected_digest": text}),
             &["path", "request_id"],
         ),
         tool(
             "attach_document",
-            "Attach a file from the import directory to a local edition.",
+            "Attach a PDF or EPUB by absolute path to a local edition.",
             json!({"id": text, "path": text, "version": number, "request_id": text, "expected_digest": text}),
             &["id", "path", "version", "request_id"],
-        ),
-        tool(
-            "detach_document",
-            "Detach a file from a local edition.",
-            json!({"id": text, "digest": text, "version": number}),
-            &["id", "digest", "version"],
-        ),
-        tool(
-            "update_metadata",
-            "Replace the metadata of a local edition.",
-            json!({"id": text, "version": number, "metadata": metadata}),
-            &["id", "version", "metadata"],
         ),
     ]
 }
