@@ -24,7 +24,7 @@ use axum::{
     routing::{get, post},
     serve::Listener,
 };
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
 use library_client::{
     DOCUMENT_LIMIT, Deleted, Deposit, Digest, Document, Edit, Format, METADATA_LIMIT, Merge, Page,
     Problem, Publication, Receipt, Record, Search, Sources, Upload,
@@ -41,7 +41,7 @@ use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
 use crate::{
     FetchResult, Serve, State,
-    catalog::{self, Sort, validate_metadata},
+    catalog::{self, Reader, Sort, validate_metadata},
     federation::{blob_hash, valid_filename},
     mcp, web,
 };
@@ -868,6 +868,19 @@ async fn fetch(state: &Arc<State>, doc: Document) -> Result<()> {
     }
 }
 
+/// Tally counts the bytes of one response, and logs them when the response ends.
+struct Tally {
+    state: Arc<State>,
+    fetch: i64,
+    sent: u64,
+}
+
+impl Drop for Tally {
+    fn drop(&mut self) {
+        self.state.log_sent(self.fetch, self.sent);
+    }
+}
+
 async fn document(
     Extract(state): Extract<Arc<State>>,
     RoutePath(digest): RoutePath<Digest>,
@@ -927,7 +940,22 @@ async fn document(
         if start != 0 {
             reader.seek(SeekFrom::Start(start)).await?;
         }
-        Body::from_stream(ReaderStream::new(reader.take(length)))
+        // `library.js` reads the first byte to wait for a remote file.
+        let mut tally = ((start, end) != (0, 0))
+            .then(|| state.log_fetch(&Reader::Http, digest, start))
+            .flatten()
+            .map(|fetch| Tally {
+                state: Arc::clone(&state),
+                fetch,
+                sent: 0,
+            });
+        Body::from_stream(
+            ReaderStream::new(reader.take(length)).inspect_ok(move |chunk| {
+                if let Some(tally) = &mut tally {
+                    tally.sent += chunk.len() as u64;
+                }
+            }),
+        )
     };
     let mut response = Response::new(body);
     let headers = response.headers_mut();

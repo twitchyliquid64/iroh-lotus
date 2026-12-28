@@ -19,7 +19,10 @@ use iroh::{
 use iroh_blobs::{
     BlobsProtocol,
     get::request::{GetBlobItem, get_blob},
-    provider::events::{AbortReason, EventMask, EventSender, ProviderMessage, RequestMode},
+    provider::events::{
+        AbortReason, ConnectMode, EventMask, EventSender, ProviderMessage, RequestMode,
+        RequestUpdate,
+    },
 };
 use library_client::{DOCUMENT_LIMIT, Digest, Document};
 use lotus_sdk::{Client, Value};
@@ -35,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     State,
-    catalog::{Dataset, valid_record_id, validate_metadata},
+    catalog::{Dataset, Reader, valid_record_id, validate_metadata},
 };
 
 const SNAPSHOT_LIMIT: u64 = 32 * 1024 * 1024;
@@ -165,6 +168,30 @@ impl State {
 
     pub fn active(&self) -> BTreeSet<String> {
         self.peers().keys().map(EndpointId::to_z32).collect()
+    }
+
+    fn log_peer_fetch(&self, peer: Option<&EndpointId>, hash: Digest) -> Option<i64> {
+        let reader = Reader::Library {
+            id: peer.map_or_else(|| "unknown".to_owned(), EndpointId::to_z32),
+            name: peer
+                .and_then(|id| self.peers().remove(id))
+                .map_or_else(|| "unknown".to_owned(), |peer| peer.label),
+        };
+        self.log_fetch(&reader, hash, 0)
+    }
+
+    /// Log fetch starts a row of the fetch log. A failure does not stop the fetch.
+    pub fn log_fetch(&self, reader: &Reader, hash: Digest, start: u64) -> Option<i64> {
+        self.catalog
+            .log_fetch(reader, hash, start)
+            .inspect_err(|error| tracing::warn!(%error, %hash, "logging a fetch"))
+            .ok()
+    }
+
+    pub fn log_sent(&self, fetch: i64, bytes: u64) {
+        if let Err(error) = self.catalog.log_sent(fetch, bytes) {
+            tracing::warn!(%error, fetch, "logging the size of a fetch");
+        }
     }
 
     pub fn stale(&self, origin: &str, kind: &str) -> bool {
@@ -387,7 +414,8 @@ impl Gate {
         let (events, mut requests) = EventSender::channel(
             32,
             EventMask {
-                get: RequestMode::Intercept,
+                connected: ConnectMode::Notify,
+                get: RequestMode::InterceptLog,
                 get_many: RequestMode::Disabled,
                 ..EventMask::DEFAULT
             },
@@ -395,13 +423,18 @@ impl Gate {
         let protocol = BlobsProtocol::new(&state.blobs, Some(events));
         let access = Arc::clone(&state);
         tokio::spawn(async move {
+            let mut readers = HashMap::new();
             loop {
                 let request = tokio::select! {
                     () = cancel.cancelled() => break,
                     request = requests.recv() => request,
                 };
                 let Some(request) = request else { break };
-                if let ProviderMessage::GetRequestReceived(get) = request {
+                if let ProviderMessage::ClientConnectedNotify(client) = &request {
+                    readers.extend(client.endpoint_id.map(|id| (client.connection_id, id)));
+                } else if let ProviderMessage::ConnectionClosed(client) = &request {
+                    readers.remove(&client.connection_id);
+                } else if let ProviderMessage::GetRequestReceived(get) = request {
                     let hash = Digest::from_bytes(*get.request.hash.as_bytes());
                     let local = match access.catalog.has(hash) {
                         Ok(local) => local,
@@ -412,6 +445,26 @@ impl Gate {
                     };
                     let allowed =
                         get.request.ranges.is_blob() && (local || access.serves_snapshot(hash));
+                    let fetch = (allowed && local)
+                        .then(|| access.log_peer_fetch(readers.get(&get.connection_id), hash))
+                        .flatten();
+                    let log = Arc::clone(&access);
+                    let mut updates = get.rx;
+                    // The provider aborts a transfer when nothing receives its updates.
+                    tokio::spawn(async move {
+                        let mut sent = 0;
+                        while let Ok(Some(update)) = updates.recv().await {
+                            sent = match update {
+                                RequestUpdate::Started(_) => 0,
+                                RequestUpdate::Progress(progress) => progress.end_offset,
+                                RequestUpdate::Completed(done) => done.stats.payload_bytes_sent,
+                                RequestUpdate::Aborted(done) => done.stats.payload_bytes_sent,
+                            };
+                        }
+                        if let Some(fetch) = fetch {
+                            log.log_sent(fetch, sent);
+                        }
+                    });
                     if let Err(error) = get
                         .tx
                         .send(if allowed {

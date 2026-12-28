@@ -137,6 +137,25 @@ async fn a_new_library_uses_an_offline_origins_snapshot_and_document_from_a_repl
     assert_eq!(first.bytes().await.unwrap().as_ref(), &PDF[..8]);
     assert_eq!(second.bytes().await.unwrap().as_ref(), &PDF[9..17]);
     assert!(bob.http.sources(digest).await.unwrap().available_locally);
+    let fetches = async |library: &Library| {
+        let page = http.get(format!("{}/fetches", library.url)).send().await;
+        page.unwrap().text().await.unwrap()
+    };
+    // The two parts are one row, or two when the later part arrives first.
+    wait_for("Bob's fetch log", || async {
+        let page = fetches(&bob).await;
+        ["16 B of 60 B", "8 B of 60 B"]
+            .iter()
+            .any(|sent| page.contains(sent))
+            .then_some(())
+    })
+    .await;
+    wait_for("Alice's fetch log", || async {
+        let page = fetches(&alice).await;
+        (page.contains(">bob</td>") && page.contains(">60 B</td>") && page.contains("1 in total"))
+            .then_some(())
+    })
+    .await;
     wait_for("Bob's published inventory", || async {
         (alice.http.sources(digest).await.ok()?.known.len() == 2).then_some(())
     })
