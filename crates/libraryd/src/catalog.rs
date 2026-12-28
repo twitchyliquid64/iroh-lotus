@@ -5,6 +5,9 @@
 //! the record or file moves to `deleted`, where nothing shows or serves it, and
 //! a writer can restore it. After [`KEEP_DELETED`] it is gone, and maintenance
 //! erases each file that no record and no soft-deleted record uses.
+//!
+//! `fetches` logs each file that this library sends. A row keeps the title and
+//! the name of the reader at that time, because both can change or go away.
 
 use std::{
     collections::BTreeSet,
@@ -45,6 +48,30 @@ const INDEX_VERSION: u32 = 1;
 const KEEP_DELETED: Duration = Duration::from_hours(30 * 24);
 
 const DELETED_PAGE: u32 = 100;
+
+/// How long a request for a later part of a file belongs to the fetch before it.
+const FETCH_WINDOW: Duration = Duration::from_hours(1);
+
+/// Reader is who receives a file from this library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// Another library, by its endpoint ID and its name in the ledger.
+    Library { id: String, name: String },
+    /// A client of the HTTP listener, which has no identity.
+    Http,
+}
+
+/// Fetch is one row of the fetch log.
+#[derive(Clone, Debug)]
+pub struct Fetch {
+    pub at: String,
+    pub reader: Reader,
+    pub title: String,
+    /// The record that has the file now.
+    pub record: Option<String>,
+    pub size: u64,
+    pub sent: u64,
+}
 
 /// The order of search results.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -122,6 +149,11 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS deleted (
                 deletion INTEGER PRIMARY KEY AUTOINCREMENT,
                 body TEXT NOT NULL, at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS fetches (
+                fetch INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+                library TEXT, name TEXT, digest TEXT NOT NULL, title TEXT NOT NULL,
+                size INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0
             );
         ",
         )?;
@@ -649,6 +681,92 @@ impl Catalog {
                     .map_err(|_| Error::Invalid("invalid stored digest"))
             })
             .collect()
+    }
+
+    /// Log fetch starts a row for a file that a reader requests from `start`, and
+    /// returns its number. A request for a later part continues the last row of
+    /// that reader and file, because a PDF viewer reads a file in many parts.
+    pub fn log_fetch(&self, reader: &Reader, hash: Digest, start: u64) -> Result<i64> {
+        let (library, name) = match reader {
+            Reader::Library { id, name } => (Some(id), Some(name)),
+            Reader::Http => (None, None),
+        };
+        let db = self.db();
+        let hash = hash.to_string();
+        let earlier = if start == 0 {
+            None
+        } else {
+            db.query_row(
+                "SELECT fetch FROM fetches
+                 WHERE library IS ?1 AND digest = ?2 AND at > unixepoch() - ?3
+                 ORDER BY fetch DESC LIMIT 1",
+                params![library, hash, FETCH_WINDOW.as_secs() as i64],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        if let Some(earlier) = earlier {
+            return Ok(earlier);
+        }
+        db.query_row(
+            "INSERT INTO fetches (at, library, name, digest, title, size)
+             SELECT unixepoch(), ?1, ?2, ?3, json_extract(r.body, '$.metadata.title'),
+                json_extract(f.value, '$.size')
+             FROM documents d JOIN records r ON r.rowid = d.record,
+                json_each(r.body, '$.documents') f
+             WHERE d.digest = ?3 AND json_extract(f.value, '$.hash') = ?3
+             ORDER BY r.origin = ?4 DESC, r.origin, r.id LIMIT 1
+             RETURNING fetch",
+            params![library, name, hash, self.origin],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::NotFound)
+    }
+
+    /// Log sent adds to the bytes that a fetch sent.
+    pub fn log_sent(&self, fetch: i64, bytes: u64) -> Result<()> {
+        self.db().execute(
+            "UPDATE fetches SET sent = sent + ?2 WHERE fetch = ?1",
+            params![fetch, bytes as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches lists the fetch log, latest first.
+    pub fn fetches(&self, limit: u32, offset: u32) -> Result<Vec<Fetch>> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT strftime('%FT%TZ', at, 'unixepoch'), library, name, title,
+                (SELECT r.origin || '/' || r.id
+                 FROM documents d JOIN records r ON r.rowid = d.record
+                 WHERE d.digest = fetches.digest
+                 ORDER BY r.origin = ?1 DESC, r.origin, r.id LIMIT 1),
+                size, sent
+             FROM fetches ORDER BY fetch DESC LIMIT ?2 OFFSET ?3",
+        )?;
+        Ok(statement
+            .query_map(params![self.origin, limit, offset], |row| {
+                let library: Option<String> = row.get(1)?;
+                let name: Option<String> = row.get(2)?;
+                Ok(Fetch {
+                    at: row.get(0)?,
+                    reader: library
+                        .zip(name)
+                        .map_or(Reader::Http, |(id, name)| Reader::Library { id, name }),
+                    title: row.get(3)?,
+                    record: row.get(4)?,
+                    size: row.get::<_, i64>(5)?.unsigned_abs(),
+                    sent: row.get::<_, i64>(6)?.unsigned_abs(),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn fetch_count(&self) -> Result<u32> {
+        Ok(self
+            .db()
+            .query_row("SELECT count(*) FROM fetches", [], |row| row.get(0))?)
     }
 
     /// Owner names the record of this library that has the file.
@@ -1300,5 +1418,38 @@ mod tests {
         catalog.expire().unwrap();
         assert!(catalog.has(file("b.epub").hash).unwrap());
         assert!(catalog.kept().unwrap().contains(&file("b.epub").hash));
+    }
+
+    #[test]
+    fn a_later_part_continues_the_fetch_of_the_same_reader() {
+        let (_dir, catalog) = empty();
+        shelve(&catalog, "a", &["a.pdf"], &[]);
+        let hash = file("a.pdf").hash;
+        let bob = Reader::Library {
+            id: "bob-id".to_owned(),
+            name: "bob".to_owned(),
+        };
+        let first = catalog.log_fetch(&Reader::Http, hash, 0).unwrap();
+        let other = catalog.log_fetch(&bob, hash, 0).unwrap();
+        assert_eq!(catalog.log_fetch(&Reader::Http, hash, 9).unwrap(), first);
+        assert_eq!(catalog.log_fetch(&bob, hash, 9).unwrap(), other);
+        assert!(catalog.log_fetch(&Reader::Http, hash, 0).unwrap() > other);
+        assert_eq!(catalog.fetch_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn a_fetch_stays_in_the_log_after_its_record_is_deleted() {
+        let (_dir, catalog) = empty();
+        let id = shelve(&catalog, "a", &["a.pdf"], &[]);
+        let fetch = catalog
+            .log_fetch(&Reader::Http, file("a.pdf").hash, 0)
+            .unwrap();
+        catalog.log_sent(fetch, 3).unwrap();
+        catalog.log_sent(fetch, 4).unwrap();
+        let before = catalog.fetches(10, 0).unwrap().remove(0);
+        assert_eq!((before.record, before.sent), (Some(id.clone()), 7));
+        catalog.delete(&id, 1).unwrap();
+        let after = catalog.fetches(10, 0).unwrap().remove(0);
+        assert_eq!((after.record, after.title), (None, before.title));
     }
 }

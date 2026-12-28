@@ -18,11 +18,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     State,
-    catalog::{self, Sort},
+    catalog::{self, Reader, Sort},
     http::{Failure, failure, list_sources, record, resolve_library, show_record},
 };
 
 const PAGE_SIZE: u32 = 30;
+const FETCH_PAGE: u32 = 100;
 const SHELF_SIZE: u32 = 16;
 const SHELVES: usize = 8;
 const CLOTHS: u8 = 6;
@@ -143,6 +144,7 @@ pub fn routes() -> Router<Arc<State>> {
         .route("/", get(shelves))
         .route("/browse", get(browse))
         .route("/record/{id}", get(edition))
+        .route("/fetches", get(fetches))
         .route("/library.js", get(script))
         .route("/library.css", get(style))
         .fallback(missing)
@@ -448,6 +450,79 @@ struct Choice {
     url: String,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Turn {
+    page: Option<u32>,
+}
+
+/// Fetches shows who received which file from this library.
+async fn fetches(
+    Extract(state): Extract<Arc<State>>,
+    turn: std::result::Result<Query<Turn>, QueryRejection>,
+) -> Result<Markup> {
+    let Query(turn) = turn.map_err(|error| failure(StatusCode::BAD_REQUEST, error.body_text()))?;
+    let total = state.catalog.fetch_count()?;
+    let pages = total.div_ceil(FETCH_PAGE).max(1);
+    let number = turn.page.unwrap_or(1).clamp(1, pages);
+    let rows = state
+        .catalog
+        .fetches(FETCH_PAGE, (number - 1) * FETCH_PAGE)?;
+    Ok(page(
+        "Fetches",
+        "",
+        html! {
+            div class="results-head" {
+                h1 { "Fetches" }
+                span class="count" { (total) " in total" }
+            }
+            p class="by" { "Files that this library sent, latest first. Times are UTC." }
+            @if rows.is_empty() {
+                div class="notice" { p { "Nobody has fetched a file yet." } }
+            } @else {
+                div class="fetches" {
+                    table {
+                        thead { tr { th { "When" } th { "Who" } th { "Title" } th class="sent" { "Sent" } } }
+                        tbody {
+                            @for fetch in &rows {
+                                tr {
+                                    td { time datetime=(fetch.at) { (fetch.at.replace('T', " ").trim_end_matches('Z')) } }
+                                    @match &fetch.reader {
+                                        Reader::Library { id, name } => td title=(id) { (name) },
+                                        Reader::Http => td class="by" { "Web or CLI" },
+                                    }
+                                    td {
+                                        @match &fetch.record {
+                                            Some(id) => a href=(record_link(id)) { (fetch.title) },
+                                            None => (fetch.title),
+                                        }
+                                    }
+                                    td class="sent" { (sent(fetch.sent, fetch.size)) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if pages > 1 {
+                nav class="pages" aria-label="Pages" {
+                    @if number > 1 { a rel="prev" href={ "/fetches?page=" (number - 1) } { "Previous" } }
+                    span { "Page " (number) " of " (pages) }
+                    @if number < pages { a rel="next" href={ "/fetches?page=" (number + 1) } { "Next" } }
+                }
+            }
+        },
+    ))
+}
+
+fn sent(sent: u64, total: u64) -> String {
+    if sent >= total {
+        size(total)
+    } else {
+        format!("{} of {}", size(sent), size(total))
+    }
+}
+
 async fn edition(
     Extract(state): Extract<Arc<State>>,
     RoutePath(id): RoutePath<String>,
@@ -701,6 +776,7 @@ fn page(title: &str, search: &str, contents: Markup) -> Markup {
                             placeholder="Title, author, ISBN, DOI…";
                         button { "Search" }
                     }
+                    a class="log" href="/fetches" { "Fetches" }
                 }
                 main { (contents) }
             }

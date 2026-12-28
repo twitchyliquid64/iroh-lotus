@@ -403,6 +403,12 @@ and peer protocol off the reader interface.
 Anyone who can reach the permitted listener can browse and download every published file.
 Other libraries retain and serve copies of a deposited file. Deposit only material intended for this distribution. There is no private collection in this design.
 
+The library logs each PDF or EPUB that it sends. The `/fetches` page shows the time, the title,
+the bytes sent and who received the file. Another library has its name from the ledger. A
+client of the listener has no identity, so the page shows it as `Web or CLI`. Anyone who can
+reach the listener can read this page. The log does not show later copies that another library
+gives out, and it does not include catalog and inventory snapshots. Rows do not expire.
+
 Issue a separate revocable API token to each writer or agent. Manage tokens on the host.
 Store token verifiers locally. Never put tokens in URLs, peer messages, catalog records
 or logs. Reject cross-origin browser writes. Serve uploaded files with `nosniff` and a
