@@ -112,9 +112,9 @@ Multi-arch images (`linux/amd64`, `linux/arm64`) are at
 - Each push to `main` has the tags `main` and `sha-<commit>`.
 
 The image is `distroless/static`. It has no shell and no package manager. It contains
-`lotusd`, `lotusctl`, `lotusweb`, `filerd`, `lotusfs`, `lotusfsweb` and `relayd`. It does not
-contain `gitd`, because `gitd` runs git. `LOTUS_STATE_DIR` is `/var/lib/lotus`, so the clients
-find the control socket of the daemon.
+`lotusd`, `lotusctl`, `lotusweb`, `filerd`, `lotusfs`, `lotusfsweb`, `relayd`, `libraryd` and
+`lotuslib`. It does not contain `gitd`, because `gitd` runs git. `LOTUS_STATE_DIR` is
+`/var/lib/lotus`, so the clients find the control socket of the daemon.
 
 ```sh
 docker run --rm -v lotus:/var/lib/lotus ghcr.io/twitchyliquid64/iroh-lotus:latest

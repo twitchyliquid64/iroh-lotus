@@ -7,12 +7,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-cap-std.workspace = true
 clap.workspace = true
 color-eyre.workspace = true
 libc.workspace = true
 library-client.workspace = true
-rand.workspace = true
+rmcp = { workspace = true, features = ["transport-io", "transport-streamable-http-client-reqwest"] }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

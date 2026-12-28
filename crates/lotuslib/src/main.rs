@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use color_eyre::eyre::{ContextCompat, Result, WrapErr};
-use library_client::{Client, Deposit, Digest, Edit, Format, Metadata, Search, Upload};
+use library_client::{Client, Deposit, Digest, Edit, Format, Merge, Metadata, Search, Upload};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -80,13 +80,35 @@ enum Command {
         #[arg(long)]
         expected_digest: Option<Digest>,
     },
-    /// Detach a file from a local edition.
+    /// Soft-delete one file of a local edition that has more than one.
     Detach {
         id: String,
         digest: Digest,
         #[arg(long)]
         version: u64,
     },
+    /// Soft-delete a local edition and its files.
+    Delete {
+        id: String,
+        #[arg(long)]
+        version: u64,
+    },
+    /// Move the files of a local edition to another, and soft-delete the first.
+    Merge {
+        id: String,
+        into: String,
+        #[arg(long)]
+        version: u64,
+        #[arg(long)]
+        into_version: u64,
+    },
+    /// List soft-deleted editions and files.
+    Deleted {
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+    },
+    /// Restore a soft-deleted edition or file by its deletion number.
+    Restore { deletion: u32 },
     /// Replace a local edition's metadata from JSON.
     Edit {
         id: String,
@@ -95,12 +117,7 @@ enum Command {
         version: u64,
     },
     /// Run an MCP server on standard input and output.
-    Mcp {
-        #[arg(long, env = "LOTUSLIB_IMPORT_DIR")]
-        import_dir: PathBuf,
-        #[arg(long, env = "LOTUSLIB_EXPORT_DIR")]
-        export_dir: PathBuf,
-    },
+    Mcp,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -176,17 +193,7 @@ async fn main() -> Result<()> {
             digest,
             output: path,
         } => {
-            let parent = path
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let staged = tempfile::NamedTempFile::new_in(parent)?;
-            let mut file = tokio::fs::File::from_std(staged.reopen()?);
-            client.get(digest, &mut file).await?;
-            file.sync_all().await?;
-            staged
-                .persist_noclobber(&path)
-                .wrap_err_with(|| format!("saving {}", path.display()))?;
+            save(&client, digest, &path).await?;
             output(path)
         }
         Command::Deposit {
@@ -239,6 +246,26 @@ async fn main() -> Result<()> {
             digest,
             version,
         } => output(client.detach(&id, digest, version).await?),
+        Command::Delete { id, version } => output(client.delete(&id, version).await?),
+        Command::Merge {
+            id,
+            into,
+            version,
+            into_version,
+        } => output(
+            client
+                .merge(
+                    &id,
+                    &Merge {
+                        version,
+                        into,
+                        into_version,
+                    },
+                )
+                .await?,
+        ),
+        Command::Deleted { offset } => output(client.deleted(offset).await?),
+        Command::Restore { deletion } => output(client.restore(deletion).await?),
         Command::Edit {
             id,
             metadata,
@@ -254,11 +281,24 @@ async fn main() -> Result<()> {
                 )
                 .await?,
         ),
-        Command::Mcp {
-            import_dir,
-            export_dir,
-        } => mcp::run(client, &import_dir, &export_dir).await,
+        Command::Mcp => mcp::run(client).await,
     }
+}
+
+/// Save downloads a document to a new file. It never replaces a file.
+async fn save(client: &Client, digest: Digest, path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staged = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = tokio::fs::File::from_std(staged.reopen()?);
+    client.get(digest, &mut file).await?;
+    file.sync_all().await?;
+    staged
+        .persist_noclobber(path)
+        .wrap_err_with(|| format!("saving {}", path.display()))?;
+    Ok(())
 }
 
 async fn read_metadata(path: &Path) -> Result<Metadata> {

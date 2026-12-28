@@ -1,431 +1,232 @@
-//! MCP JSON-RPC over stdio. The library URL and token come from process
-//! configuration. Tool arguments cannot change the server or file roots.
+//! An MCP server over stdio, with the `rmcp` SDK. The adapter is a client of
+//! the MCP endpoint of libraryd. It forwards the tools of the library, and adds
+//! the tools that use files on this machine.
+//! The library URL and token come from process configuration. Tool arguments
+//! cannot change the server. The adapter opens any path that its user can read;
+//! the MCP host decides which tool calls to permit.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions, OpenOptionsExt},
+use color_eyre::eyre::{Report, Result, WrapErr, bail, ensure};
+use library_client::{Client, Deposit, Digest, McpEndpoint, Metadata, Upload};
+use rmcp::{
+    ErrorData, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
+    handler::server::{tool::ToolCallContext, wrapper::Parameters},
+    model::{
+        CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    },
+    service::{RequestContext, RunningService},
+    tool, tool_router,
+    transport::{
+        StreamableHttpClientTransport, stdio,
+        streamable_http_client::StreamableHttpClientTransportConfig,
+    },
 };
-use color_eyre::eyre::{ContextCompat, Result, WrapErr, bail, ensure};
-use library_client::{Client, Deposit, Digest, Edit, Metadata, Search, Upload};
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, from_value, json, to_value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use serde_json::json;
 
-const LINE_LIMIT: u64 = 1024 * 1024;
-
-pub async fn run(client: Client, import: &Path, export: &Path) -> Result<()> {
-    let adapter = Adapter {
-        client,
-        import: Dir::open_ambient_dir(import, ambient_authority())
-            .wrap_err("opening the import directory")?,
-        export: Dir::open_ambient_dir(export, ambient_authority())
-            .wrap_err("opening the export directory")?,
-        export_path: export.canonicalize()?,
+pub async fn run(client: Client) -> Result<()> {
+    let McpEndpoint { http, url, token } = client.mcp();
+    let config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+    let config = match token {
+        Some(token) => config.auth_header(token),
+        None => config,
     };
-    let mut input = BufReader::new(tokio::io::stdin());
-    let mut output = tokio::io::stdout();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let size = (&mut input)
-            .take(LINE_LIMIT + 1)
-            .read_until(b'\n', &mut line)
-            .await?;
-        if size == 0 {
-            return Ok(());
-        }
-        let response = if size as u64 > LINE_LIMIT {
-            Some(rpc_error(
-                Value::Null,
-                -32700,
-                "request exceeds the line limit",
-            ))
-        } else {
-            match serde_json::from_slice::<Value>(&line) {
-                Ok(request) => adapter.handle(request).await,
-                Err(_) => Some(rpc_error(Value::Null, -32700, "invalid JSON")),
-            }
-        };
-        if let Some(response) = response {
-            let mut bytes = serde_json::to_vec(&response)?;
-            bytes.push(b'\n');
-            output.write_all(&bytes).await?;
-            output.flush().await?;
-        }
-        if size as u64 > LINE_LIMIT {
-            return Ok(());
-        }
-    }
+    let library = ClientConfig::new(ClientCapabilities::default(), implementation())
+        .serve(StreamableHttpClientTransport::with_client(http, config))
+        .await
+        .wrap_err_with(|| format!("connecting to {url}"))?;
+    Adapter { client, library }
+        .serve(stdio())
+        .await?
+        .waiting()
+        .await?;
+    Ok(())
+}
+
+fn implementation() -> Implementation {
+    Implementation::new("lotuslib", version::VERSION)
 }
 
 struct Adapter {
     client: Client,
-    import: Dir,
-    export: Dir,
-    export_path: PathBuf,
+    library: RunningService<RoleClient, ClientConfig>,
+}
+
+impl ServerHandler for Adapter {
+    fn get_info(&self) -> ServerConfig {
+        let info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(implementation());
+        match self
+            .library
+            .peer_info()
+            .and_then(|peer| peer.instructions.clone())
+        {
+            Some(instructions) => info.with_instructions(instructions),
+            None => info,
+        }
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let mut tools = self.library.list_all_tools().await.map_err(relay)?;
+        tools.extend(Self::tool_router().list_all());
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        mut request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let files = Self::tool_router();
+        if files.has_route(&request.name) {
+            return files
+                .call(ToolCallContext::new(self, request, context))
+                .await;
+        }
+        // The metadata describes the connection of the agent, not this one.
+        request.meta = None;
+        self.library
+            .call_tool(request)
+            .await
+            .map(Into::into)
+            .map_err(relay)
+    }
+}
+
+/// Relay passes an error of the library to the agent.
+fn relay(error: ServiceError) -> ErrorData {
+    match error {
+        ServiceError::McpError(error) => error,
+        other => ErrorData::internal_error(format!("asking the library: {other}"), None),
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Download {
+    digest: Digest,
+    /// Absolute path of the new file.
+    path: PathBuf,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NewFile {
+    /// Absolute path.
+    path: PathBuf,
+    /// Reuse it after a lost response.
+    request_id: String,
+    /// For a new record. Title and kind are necessary.
+    metadata: Option<Box<Metadata>>,
+    /// For a file whose digest the catalog already has.
+    copy: Option<Digest>,
+    expected_digest: Option<Digest>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Attachment {
+    /// Absolute path.
+    path: PathBuf,
+    id: String,
+    version: u64,
+    /// Reuse it after a lost response.
+    request_id: String,
+    expected_digest: Option<Digest>,
+}
+
+#[tool_router]
+impl Adapter {
+    /// Download a document to a new file at an absolute path. Never replaces a file.
+    #[tool]
+    async fn get_document(
+        &self,
+        Parameters(Download { digest, path }): Parameters<Download>,
+    ) -> Result<String, String> {
+        self.download(digest, &path).await.map_err(chain)
+    }
+
+    /// Upload a PDF or EPUB by absolute path. Everyone who can reach the library can read it, so never upload private papers such as statements, contracts or medical records. Supply metadata for a new edition or copy for a known digest.
+    #[tool]
+    async fn deposit(&self, Parameters(input): Parameters<NewFile>) -> Result<String, String> {
+        self.create(input).await.map_err(chain)
+    }
+
+    /// Attach a PDF or EPUB by absolute path to a local edition.
+    #[tool]
+    async fn attach_document(
+        &self,
+        Parameters(Attachment {
+            path,
+            id,
+            version,
+            request_id,
+            expected_digest,
+        }): Parameters<Attachment>,
+    ) -> Result<String, String> {
+        let upload = Upload {
+            request_id,
+            expected_digest,
+            action: Deposit::Attach { id, version },
+        };
+        self.upload(&path, upload).await.map_err(chain)
+    }
+}
+
+fn chain(error: Report) -> String {
+    format!("{error:#}")
 }
 
 impl Adapter {
-    async fn handle(&self, request: Value) -> Option<Value> {
-        let id = request.get("id").cloned();
-        let valid_id = id
-            .as_ref()
-            .is_none_or(|id| id.is_string() || id.is_number());
-        let method = request["method"].as_str();
-        if !valid_id || request["jsonrpc"] != "2.0" || method.is_none() {
-            return Some(rpc_error(id.unwrap_or_default(), -32600, "invalid request"));
-        }
-        let id = id?;
-        let result = match method {
-            Some("initialize") => {
-                let requested = request["params"]["protocolVersion"].as_str();
-                let version = requested
-                    .filter(|version| {
-                        matches!(
-                            *version,
-                            "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
-                        )
-                    })
-                    .unwrap_or("2025-11-25");
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "lotuslib", "version": version::VERSION }
-                })
-            }
-            Some("ping") => json!({}),
-            Some("tools/list") => json!({ "tools": tools() }),
-            Some("tools/call") => {
-                let params = &request["params"];
-                let Some(name) = params["name"].as_str() else {
-                    return Some(rpc_error(id, -32602, "tool name is required"));
-                };
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                match self.dispatch(name, args).await {
-                    Ok(value) => {
-                        json!({ "content": [{ "type": "text", "text": value.to_string() }] })
-                    }
-                    Err(error) => json!({
-                        "isError": true,
-                        "content": [{ "type": "text", "text": format!("{error:#}") }]
-                    }),
-                }
-            }
-            _ => return Some(rpc_error(id, -32601, "method not found")),
+    async fn create(&self, input: NewFile) -> Result<String> {
+        let action = match (input.metadata, input.copy) {
+            (Some(metadata), None) => Deposit::Create { metadata },
+            (None, Some(digest)) => Deposit::Copy { digest },
+            _ => bail!("supply metadata for a new record or copy for a known digest"),
         };
-        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        let upload = Upload {
+            request_id: input.request_id,
+            expected_digest: input.expected_digest,
+            action,
+        };
+        self.upload(&input.path, upload).await
     }
 
-    async fn dispatch(&self, name: &str, inputs: Value) -> Result<Value> {
-        let result = match name {
-            "search" => to_value(self.client.search(&from_value(inputs)?).await?)?,
-            "find_by_identifier" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    identifier: String,
-                    #[serde(default)]
-                    offset: u32,
-                }
-                let Input { identifier, offset } = from_value(inputs)?;
-                to_value(
-                    self.client
-                        .search(&Search {
-                            identifier: Some(identifier),
-                            offset,
-                            ..Search::default()
-                        })
-                        .await?,
-                )?
-            }
-            "check_document" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    digest: Digest,
-                    #[serde(default)]
-                    offset: u32,
-                }
-                let Input { digest, offset } = from_value(inputs)?;
-                to_value(
-                    self.client
-                        .search(&Search {
-                            digest: Some(digest),
-                            offset,
-                            ..Search::default()
-                        })
-                        .await?,
-                )?
-            }
-            "get_publication" => {
-                let input: RecordId = from_value(inputs)?;
-                to_value(self.client.show(&input.id).await?)?
-            }
-            "list_sources" => {
-                let input: WithDigest = from_value(inputs)?;
-                to_value(self.client.sources(input.digest).await?)?
-            }
-            "get_document" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    digest: Digest,
-                    path: PathBuf,
-                }
-                let Input { digest, path } = from_value(inputs)?;
-                self.download(digest, &path).await?
-            }
-            "deposit" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    path: PathBuf,
-                    request_id: String,
-                    metadata: Option<Box<Metadata>>,
-                    copy: Option<Digest>,
-                    expected_digest: Option<Digest>,
-                }
-                let Input {
-                    path,
-                    request_id,
-                    metadata,
-                    copy,
-                    expected_digest,
-                } = from_value(inputs)?;
-                let action = match (metadata, copy) {
-                    (Some(metadata), None) => Deposit::Create { metadata },
-                    (None, Some(digest)) => Deposit::Copy { digest },
-                    _ => bail!("supply metadata for a new record or copy for a known digest"),
-                };
-                self.upload(
-                    &path,
-                    Upload {
-                        request_id,
-                        expected_digest,
-                        action,
-                    },
-                )
-                .await?
-            }
-            "attach_document" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    path: PathBuf,
-                    id: String,
-                    version: u64,
-                    request_id: String,
-                    expected_digest: Option<Digest>,
-                }
-                let Input {
-                    path,
-                    id,
-                    version,
-                    request_id,
-                    expected_digest,
-                } = from_value(inputs)?;
-                let action = Deposit::Attach { id, version };
-                self.upload(
-                    &path,
-                    Upload {
-                        request_id,
-                        expected_digest,
-                        action,
-                    },
-                )
-                .await?
-            }
-            "detach_document" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    id: String,
-                    digest: Digest,
-                    version: u64,
-                }
-                let Input {
-                    id,
-                    digest,
-                    version,
-                } = from_value(inputs)?;
-                to_value(self.client.detach(&id, digest, version).await?)?
-            }
-            "update_metadata" => {
-                #[derive(Deserialize)]
-                struct Input {
-                    id: String,
-                    #[serde(flatten)]
-                    edit: Edit,
-                }
-                let Input { id, edit } = from_value(inputs)?;
-                to_value(self.client.edit(&id, &edit).await?)?
-            }
-            _ => bail!("unknown tool"),
-        };
-        Ok(result)
-    }
-
-    async fn upload(&self, path: &Path, upload: Upload) -> Result<Value> {
-        relative(path)?;
-        let file = self
-            .import
-            .open_with(
-                path,
-                OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK),
-            )
+    async fn upload(&self, path: &Path, upload: Upload) -> Result<String> {
+        absolute(path)?;
+        // A FIFO must not block the open.
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .await
             .wrap_err_with(|| format!("opening {}", path.display()))?;
         ensure!(
-            file.metadata()?.is_file(),
+            file.metadata().await?.is_file(),
             "the upload must be a regular file"
         );
-        Ok(to_value(
-            self.client
-                .upload(&upload, path, tokio::fs::File::from_std(file.into_std()))
-                .await?,
+        Ok(serde_json::to_string(
+            &self.client.upload(&upload, path, file).await?,
         )?)
     }
 
-    async fn download(&self, digest: Digest, path: &Path) -> Result<Value> {
-        relative(path)?;
-        let base = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let parent = self.export.open_dir(base)?;
-        let filename = path.file_name().wrap_err("missing export filename")?;
-        // Stage in the destination directory, then link without replacing an existing file.
-        let temporary = format!(".lotuslib-{}", rand::random::<u128>());
-        let stage =
-            parent.open_with(&temporary, OpenOptions::new().write(true).create_new(true))?;
-        let mut file = tokio::fs::File::from_std(stage.into_std());
-        let result = async {
-            self.client.get(digest, &mut file).await?;
-            file.sync_all().await?;
-            parent.hard_link(&temporary, &parent, filename)?;
-            Ok(json!({ "path": self.export_path.join(path), "digest": digest }))
-        }
-        .await;
-        if let Err(error) = parent.remove_file(&temporary) {
-            eprintln!("Could not remove staged download {temporary}: {error}");
-        }
-        result
+    async fn download(&self, digest: Digest, path: &Path) -> Result<String> {
+        absolute(path)?;
+        crate::save(&self.client, digest, path).await?;
+        Ok(json!({ "path": path, "digest": digest }).to_string())
     }
 }
 
-fn relative(path: &Path) -> Result<()> {
-    ensure!(
-        !path.as_os_str().is_empty()
-            && path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_))),
-        "expected a relative path inside the configured directory"
-    );
+/// Absolute refuses a relative path, because the agent does not know the
+/// working directory of the adapter.
+fn absolute(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute(), "expected an absolute path");
     Ok(())
-}
-
-#[derive(Deserialize)]
-struct WithDigest {
-    digest: Digest,
-}
-
-#[derive(Deserialize)]
-struct RecordId {
-    id: String,
-}
-
-fn rpc_error(id: Value, code: i32, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
-}
-
-fn tools() -> Vec<Value> {
-    let text = json!({ "type": "string" });
-    let number = json!({ "type": "integer", "minimum": 0 });
-    let metadata = json!({
-        "type": "object",
-        "properties": {
-            "title": text, "kind": text, "published": text, "language": text, "edition": text,
-            "publisher": text, "description": text, "notes": text,
-            "authors": { "type": "array", "items": text },
-            "tags": { "type": "array", "items": text },
-            "identifiers": { "type": "array", "items": {
-                "type": "object", "properties": { "scheme": text, "value": text },
-                "required": ["scheme", "value"]
-            }},
-            "edition_of": { "type": "array", "items": text },
-            "supersedes": { "type": "array", "items": text },
-            "amends": { "type": "array", "items": text },
-            "corrects": { "type": "array", "items": text },
-            "same_edition_as": { "type": "array", "items": text }
-        },
-        "required": ["title", "kind"],
-        "additionalProperties": false
-    });
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        json!({
-            "name": name, "description": description,
-            "inputSchema": { "type": "object", "properties": properties, "required": required, "additionalProperties": false }
-        })
-    };
-    vec![
-        tool(
-            "search",
-            "Search publication metadata. Quote a phrase for an exact phrase match.",
-            json!({"q": text, "kind": text, "format": {"enum": ["application/pdf", "application/epub+zip"]},
-                "library": text, "local": {"type": "boolean"}, "offset": number, "limit": number}),
-            &[],
-        ),
-        tool(
-            "find_by_identifier",
-            "Find records by a publication identifier.",
-            json!({"identifier": text, "offset": number}),
-            &["identifier"],
-        ),
-        tool(
-            "get_publication",
-            "Read a record by its qualified ID.",
-            json!({"id": text}),
-            &["id"],
-        ),
-        tool(
-            "check_document",
-            "Find records that describe this exact digest.",
-            json!({"digest": text, "offset": number}),
-            &["digest"],
-        ),
-        tool(
-            "list_sources",
-            "List known and online sources for a document.",
-            json!({"digest": text}),
-            &["digest"],
-        ),
-        tool(
-            "get_document",
-            "Download a document to a new file. Path is relative to the export directory.",
-            json!({"digest": text, "path": text}),
-            &["digest", "path"],
-        ),
-        tool(
-            "deposit",
-            "Upload a PDF or EPUB by path relative to the import directory. Supply metadata for a new edition or copy for a known digest. Reuse request_id after a lost response.",
-            json!({"path": text, "request_id": text, "metadata": metadata, "copy": text, "expected_digest": text}),
-            &["path", "request_id"],
-        ),
-        tool(
-            "attach_document",
-            "Attach a file from the import directory to a local edition.",
-            json!({"id": text, "path": text, "version": number, "request_id": text, "expected_digest": text}),
-            &["id", "path", "version", "request_id"],
-        ),
-        tool(
-            "detach_document",
-            "Detach a file from a local edition.",
-            json!({"id": text, "digest": text, "version": number}),
-            &["id", "digest", "version"],
-        ),
-        tool(
-            "update_metadata",
-            "Replace the metadata of a local edition.",
-            json!({"id": text, "version": number, "metadata": metadata}),
-            &["id", "version", "metadata"],
-        ),
-    ]
 }

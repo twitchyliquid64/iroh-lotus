@@ -857,7 +857,11 @@ pub async fn maintenance(state: Arc<State>, cancel: CancellationToken) {
 
 async fn prune_tags(state: &State) -> Result<()> {
     let _retention = state.retention.write().await;
-    let documents = state.catalog.inventory(state.catalog.origin())?;
+    let expired = state.catalog.expire()?;
+    if expired != 0 {
+        tracing::info!(expired, "erasing soft-deleted records");
+    }
+    let documents = state.catalog.kept()?;
     let mut tags = state.blobs.tags().list_prefix("document/").await?;
     while let Some(tag) = tags.next().await {
         let tag = tag?;

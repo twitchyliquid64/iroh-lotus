@@ -1,13 +1,21 @@
 //! The catalog, inventory, receipts and metadata index share one SQLite
 //! transaction. Imported datasets are keyed by the publishing endpoint.
+//!
+//! A record of this library has at least one file. A removal is a soft delete:
+//! the record or file moves to `deleted`, where nothing shows or serves it, and
+//! a writer can restore it. After [`KEEP_DELETED`] it is gone, and maintenance
+//! erases each file that no record and no soft-deleted record uses.
 
 use std::{
     collections::BTreeSet,
     path::Path,
     sync::{Mutex, MutexGuard},
+    time::Duration,
 };
 
-use library_client::{Deposit, Digest, Document, Metadata, Publication, Receipt, Search, Upload};
+use library_client::{
+    Deleted, Deposit, Digest, Document, Metadata, Publication, Receipt, Search, Upload,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Debug, thiserror::Error)]
@@ -18,6 +26,8 @@ pub enum Error {
     Foreign,
     #[error("record version or request ID conflicts with the current state")]
     Conflict,
+    #[error("this file already belongs to record {0}")]
+    Duplicate(String),
     #[error("{0}")]
     Invalid(&'static str),
     #[error(transparent)]
@@ -30,6 +40,11 @@ type Result<T> = std::result::Result<T, Error>;
 
 /// The layout of the search index. A change makes the next start rebuild it.
 const INDEX_VERSION: u32 = 1;
+
+/// How long a soft-deleted record can be restored.
+const KEEP_DELETED: Duration = Duration::from_hours(30 * 24);
+
+const DELETED_PAGE: u32 = 100;
 
 /// The order of search results.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -44,6 +59,26 @@ pub enum Sort {
     Added,
 }
 
+/// Term is a metadata field whose values readers share.
+#[derive(Clone, Copy, Debug)]
+pub enum Term {
+    Kind,
+    Tag,
+    Author,
+    Publisher,
+}
+
+impl Term {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Kind => "$.metadata.kind",
+            Self::Tag => "$.metadata.tags",
+            Self::Author => "$.metadata.authors",
+            Self::Publisher => "$.metadata.publisher",
+        }
+    }
+}
+
 pub struct Catalog {
     db: Mutex<Connection>,
     origin: String,
@@ -55,6 +90,8 @@ impl Catalog {
         db.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            -- A container can have no writable directory for temporary files.
+            PRAGMA temp_store = MEMORY;
             PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS records (
@@ -81,6 +118,10 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS snapshots (
                 origin TEXT NOT NULL, kind TEXT NOT NULL, digest TEXT NOT NULL,
                 PRIMARY KEY(origin, kind)
+            );
+            CREATE TABLE IF NOT EXISTS deleted (
+                deletion INTEGER PRIMARY KEY AUTOINCREMENT,
+                body TEXT NOT NULL, at INTEGER NOT NULL
             );
         ",
         )?;
@@ -180,6 +221,24 @@ impl Catalog {
             ..first_page(query)
         };
         self.groups(&query, active, "r.origin")
+    }
+
+    /// Terms counts the records that use each value of a field, most used first.
+    /// Values that differ only in case are separate, so a reader can find variants.
+    pub fn terms(&self, term: Term, active: &BTreeSet<String>) -> Result<Vec<(String, u32)>> {
+        let active = serde_json::to_string(active)?;
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT t.value, count(DISTINCT r.rowid) FROM records r, json_each(r.body, ?3) t
+             WHERE (r.origin = ?1 OR r.origin IN (SELECT value FROM json_each(?2)))
+                AND t.value <> ''
+             GROUP BY 1 ORDER BY 2 DESC, 1",
+        )?;
+        Ok(statement
+            .query_map(params![self.origin, active, term.path()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     fn groups(
@@ -375,6 +434,9 @@ impl Catalog {
                 ));
             }
             Deposit::Create { metadata } => {
+                if let Some(id) = owner(&tx, &self.origin, doc.hash)? {
+                    return Err(Error::Duplicate(format!("{}/{id}", self.origin)));
+                }
                 let record = Publication {
                     id: rand::random::<u128>().to_string(),
                     version: 1,
@@ -389,6 +451,9 @@ impl Catalog {
                 let mut record = read_record(&tx, &self.origin, bare)?;
                 check_version(&record, version)?;
                 if !record.documents.iter().any(|other| other.hash == doc.hash) {
+                    if let Some(id) = owner(&tx, &self.origin, doc.hash)? {
+                        return Err(Error::Duplicate(format!("{}/{id}", self.origin)));
+                    }
                     record.documents.push(doc.clone());
                     record.version += 1;
                     put(&tx, &self.origin, &record)?;
@@ -431,6 +496,224 @@ impl Catalog {
         put(&tx, &self.origin, &record)?;
         tx.commit()?;
         Ok(record)
+    }
+
+    /// Detach soft-deletes one file of a record. The last file stays.
+    pub fn detach(&self, id: &str, hash: Digest, version: u64) -> Result<Publication> {
+        let id = self.owned_id(id)?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let mut record = read_record(&tx, &self.origin, id)?;
+        check_version(&record, version)?;
+        let index = record
+            .documents
+            .iter()
+            .position(|doc| doc.hash == hash)
+            .ok_or(Error::NotFound)?;
+        if record.documents.len() == 1 {
+            return Err(Error::Invalid(
+                "this is the only file of the record; delete the record instead",
+            ));
+        }
+        let removed = Publication {
+            documents: vec![record.documents.remove(index)],
+            ..record.clone()
+        };
+        record.version += 1;
+        put(&tx, &self.origin, &record)?;
+        self.set_aside(&tx, &removed)?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Delete soft-deletes a record and its files.
+    pub fn delete(&self, id: &str, version: u64) -> Result<Deleted> {
+        let id = self.owned_id(id)?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let record = read_record(&tx, &self.origin, id)?;
+        check_version(&record, version)?;
+        drop_record(&tx, &self.origin, id)?;
+        let deletion = self.set_aside(&tx, &record)?;
+        let deleted = self.read_deleted(&tx, "WHERE deletion = ?1", [deletion])?;
+        tx.commit()?;
+        deleted.into_iter().next().ok_or(Error::NotFound)
+    }
+
+    /// Merge moves the files of a record to another record and soft-deletes the
+    /// first. Links to it from the records of this library follow.
+    pub fn merge(
+        &self,
+        id: &str,
+        version: u64,
+        into: &str,
+        into_version: u64,
+    ) -> Result<Publication> {
+        let from = self.owned_id(id)?;
+        let to = self.owned_id(into)?;
+        if from == to {
+            return Err(Error::Invalid("a record cannot merge into itself"));
+        }
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let source = read_record(&tx, &self.origin, from)?;
+        check_version(&source, version)?;
+        let mut target = read_record(&tx, &self.origin, to)?;
+        check_version(&target, into_version)?;
+        let moved: Vec<_> = source
+            .documents
+            .iter()
+            .filter(|doc| target.documents.iter().all(|other| other.hash != doc.hash))
+            .cloned()
+            .collect();
+        target.documents.extend(moved);
+        relink(&mut target.metadata, id, into);
+        links(&mut target.metadata).for_each(|links| links.retain(|link| link != into));
+        target.version += 1;
+        put(&tx, &self.origin, &target)?;
+        drop_record(&tx, &self.origin, from)?;
+        self.set_aside(&tx, &source)?;
+        for mut record in linking(&tx, &self.origin, id)? {
+            relink(&mut record.metadata, id, into);
+            record.version += 1;
+            put(&tx, &self.origin, &record)?;
+        }
+        tx.commit()?;
+        Ok(target)
+    }
+
+    /// Deleted lists the soft-deleted records and files, latest first.
+    pub fn deleted(&self, offset: u32) -> Result<Vec<Deleted>> {
+        self.read_deleted(
+            &self.db(),
+            "ORDER BY deletion DESC LIMIT ?1 OFFSET ?2",
+            [DELETED_PAGE, offset],
+        )
+    }
+
+    /// Restore returns a soft-deleted record, or a detached file to its record.
+    pub fn restore(&self, deletion: u32) -> Result<Publication> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let removed = self
+            .read_deleted(&tx, "WHERE deletion = ?1", [deletion])?
+            .into_iter()
+            .next()
+            .ok_or(Error::NotFound)?
+            .publication;
+        let mut record = match read_record(&tx, &self.origin, &removed.id) {
+            Err(Error::NotFound) => Publication {
+                documents: Vec::new(),
+                ..removed.clone()
+            },
+            live => live?,
+        };
+        for doc in removed.documents {
+            add_inventory(&tx, &self.origin, doc.hash)?;
+            if record.documents.iter().all(|other| other.hash != doc.hash) {
+                record.documents.push(doc);
+            }
+        }
+        record.version += 1;
+        put(&tx, &self.origin, &record)?;
+        tx.execute("DELETE FROM deleted WHERE deletion = ?1", [deletion])?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Expire forgets each soft delete that is older than [`KEEP_DELETED`].
+    pub fn expire(&self) -> Result<usize> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let expired = tx.execute(
+            "DELETE FROM deleted WHERE at <= unixepoch() - ?1",
+            [KEEP_DELETED.as_secs() as i64],
+        )?;
+        tx.commit()?;
+        Ok(expired)
+    }
+
+    /// Kept lists the files that this library must not erase. It reads both
+    /// tables in one statement, so a file that a restore moves is never absent.
+    pub fn kept(&self) -> Result<BTreeSet<Digest>> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT digest FROM inventory WHERE origin = ?1
+             UNION SELECT json_extract(d.value, '$.hash')
+             FROM deleted, json_each(deleted.body, '$.documents') d",
+        )?;
+        statement
+            .query_map([&self.origin], |row| row.get::<_, String>(0))?
+            .map(|row| {
+                row?.parse()
+                    .map_err(|_| Error::Invalid("invalid stored digest"))
+            })
+            .collect()
+    }
+
+    /// Owner names the record of this library that has the file.
+    pub fn owner(&self, hash: Digest) -> Result<Option<String>> {
+        owner(&self.db(), &self.origin, hash)
+    }
+
+    /// Set aside stores a soft delete. It withdraws each file that no record of
+    /// any library uses, and forgets the receipts, so a new deposit is possible.
+    fn set_aside(&self, db: &Connection, removed: &Publication) -> Result<u32> {
+        db.execute(
+            "INSERT INTO deleted (body, at) VALUES (?1, unixepoch())",
+            [serde_json::to_string(removed)?],
+        )?;
+        let deletion = db.query_row("SELECT last_insert_rowid()", [], |row| row.get(0))?;
+        let id = format!("{}/{}", self.origin, removed.id);
+        for doc in &removed.documents {
+            let hash = doc.hash.to_string();
+            db.execute(
+                "DELETE FROM inventory WHERE origin = ?1 AND digest = ?2
+                 AND NOT EXISTS (SELECT 1 FROM documents WHERE digest = ?2)",
+                params![self.origin, hash],
+            )?;
+            db.execute(
+                "DELETE FROM receipts WHERE json_extract(body, '$.id') = ?1
+                 AND json_extract(body, '$.digest') = ?2",
+                params![id, hash],
+            )?;
+        }
+        Ok(deletion)
+    }
+
+    fn read_deleted(
+        &self,
+        db: &Connection,
+        tail: &str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<Deleted>> {
+        let mut statement = db.prepare(&format!(
+            "SELECT deletion, body, strftime('%FT%TZ', at, 'unixepoch'),
+                strftime('%FT%TZ', at + {}, 'unixepoch')
+             FROM deleted {tail}",
+            KEEP_DELETED.as_secs()
+        ))?;
+        statement
+            .query_map(args, |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            })?
+            .map(|row| {
+                let (deletion, body, deleted_at, erased_after) = row?;
+                let publication: Publication = serde_json::from_str(&body)?;
+                Ok(Deleted {
+                    deletion,
+                    qualified_id: format!("{}/{}", self.origin, publication.id),
+                    deleted_at,
+                    erased_after,
+                    publication,
+                })
+            })
+            .collect()
     }
 
     pub fn installed_hashes(&self) -> Result<BTreeSet<Digest>> {
@@ -665,11 +948,69 @@ fn check_version(record: &Publication, version: u64) -> Result<()> {
     Ok(())
 }
 
-fn put(db: &Connection, origin: &str, record: &Publication) -> Result<()> {
+fn drop_record(db: &Connection, origin: &str, id: &str) -> Result<()> {
     db.execute(
         "DELETE FROM records WHERE origin = ?1 AND id = ?2",
-        params![origin, record.id],
+        params![origin, id],
     )?;
+    Ok(())
+}
+
+fn owner(db: &Connection, origin: &str, hash: Digest) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT r.id FROM documents d JOIN records r ON r.rowid = d.record
+             WHERE r.origin = ?1 AND d.digest = ?2 LIMIT 1",
+            params![origin, hash.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Linking reads the records that link to a qualified ID.
+fn linking(db: &Connection, origin: &str, id: &str) -> Result<Vec<Publication>> {
+    let mut statement =
+        db.prepare("SELECT body FROM records WHERE origin = ?1 AND instr(body, ?2) > 0")?;
+    let records = statement
+        .query_map([origin, id], |row| row.get::<_, String>(0))?
+        .map(|body| Ok(serde_json::from_str(&body?)?))
+        .collect::<Result<Vec<Publication>>>()?;
+    Ok(records
+        .into_iter()
+        .filter_map(|mut record| {
+            let linked =
+                links(&mut record.metadata).any(|links| links.iter().any(|link| link == id));
+            linked.then_some(record)
+        })
+        .collect())
+}
+
+fn links(meta: &mut Metadata) -> impl Iterator<Item = &mut Vec<String>> {
+    [
+        &mut meta.edition_of,
+        &mut meta.supersedes,
+        &mut meta.amends,
+        &mut meta.corrects,
+        &mut meta.same_edition_as,
+    ]
+    .into_iter()
+}
+
+fn relink(meta: &mut Metadata, from: &str, to: &str) {
+    for links in links(meta) {
+        if links.iter().any(|link| link == to) {
+            links.retain(|link| link != from);
+        } else {
+            links
+                .iter_mut()
+                .filter(|link| *link == from)
+                .for_each(|link| to.clone_into(link));
+        }
+    }
+}
+
+fn put(db: &Connection, origin: &str, record: &Publication) -> Result<()> {
+    drop_record(db, origin, &record.id)?;
     db.execute(
         "INSERT INTO records (origin, id, kind, body) VALUES (?1, ?2, ?3, ?4)",
         params![
@@ -853,5 +1194,111 @@ mod tests {
             .unwrap();
         let catalog = Catalog::open(&path, origin()).unwrap();
         assert_eq!(titles(&catalog, "gardens"), ["Gardens"]);
+    }
+
+    fn file(name: &str) -> Document {
+        Document {
+            hash: Digest::of(name.as_bytes()),
+            filename: name.to_owned(),
+            size: 1,
+            media_type: library_client::Format::Pdf,
+        }
+    }
+
+    /// Shelve adds a record with files, and returns its qualified ID.
+    fn shelve(catalog: &Catalog, id: &str, files: &[&str], same_edition_as: &[&str]) -> String {
+        let record = Publication {
+            id: id.to_owned(),
+            version: 1,
+            metadata: Metadata {
+                title: id.to_owned(),
+                kind: "book".to_owned(),
+                same_edition_as: same_edition_as.iter().map(|&id| id.to_owned()).collect(),
+                ..Metadata::default()
+            },
+            documents: files.iter().map(|name| file(name)).collect(),
+        };
+        put(&catalog.db(), &catalog.origin, &record).unwrap();
+        for doc in &record.documents {
+            catalog.retain(doc.hash).unwrap();
+        }
+        format!("{}/{id}", catalog.origin)
+    }
+
+    fn empty() -> (tempfile::TempDir, Catalog) {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(&dir.path().join("db"), origin()).unwrap();
+        (dir, catalog)
+    }
+
+    fn age(catalog: &Catalog, days: u32) {
+        catalog
+            .db()
+            .execute("UPDATE deleted SET at = at - ?1 * 86400", [days])
+            .unwrap();
+    }
+
+    #[test]
+    fn a_deleted_file_is_withdrawn_but_kept_until_it_expires() {
+        let (_dir, catalog) = empty();
+        let id = shelve(&catalog, "a", &["a.pdf"], &[]);
+        let hash = file("a.pdf").hash;
+        catalog.delete(&id, 1).unwrap();
+        assert!(!catalog.has(hash).unwrap());
+        assert!(matches!(catalog.show(&id), Err(Error::NotFound)));
+
+        age(&catalog, 29);
+        assert_eq!(catalog.expire().unwrap(), 0);
+        assert!(catalog.kept().unwrap().contains(&hash));
+        age(&catalog, 1);
+        assert_eq!(catalog.expire().unwrap(), 1);
+        assert!(catalog.kept().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_restore_returns_the_record_and_its_file() {
+        let (_dir, catalog) = empty();
+        let id = shelve(&catalog, "a", &["a.pdf"], &[]);
+        let deletion = catalog.delete(&id, 1).unwrap().deletion;
+        let restored = catalog.restore(deletion).unwrap();
+        assert_eq!(restored.documents, [file("a.pdf")]);
+        assert!(catalog.has(file("a.pdf").hash).unwrap());
+        assert!(catalog.deleted(0).unwrap().is_empty());
+        assert!(matches!(catalog.restore(deletion), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn a_detached_file_returns_to_its_record() {
+        let (_dir, catalog) = empty();
+        let id = shelve(&catalog, "a", &["a.pdf", "b.pdf"], &[]);
+        let hash = file("b.pdf").hash;
+        let record = catalog.detach(&id, hash, 1).unwrap();
+        assert_eq!(record.documents, [file("a.pdf")]);
+        assert!(!catalog.has(hash).unwrap());
+        assert!(catalog.detach(&id, file("a.pdf").hash, 2).is_err());
+
+        let deletion = catalog.deleted(0).unwrap()[0].deletion;
+        let record = catalog.restore(deletion).unwrap();
+        assert_eq!(record.documents, [file("a.pdf"), file("b.pdf")]);
+    }
+
+    #[test]
+    fn a_merge_moves_the_files_and_the_links() {
+        let (_dir, catalog) = empty();
+        let from = shelve(&catalog, "from", &["b.epub"], &[]);
+        let into = shelve(&catalog, "into", &["a.pdf"], &[&from]);
+        let other = shelve(&catalog, "other", &["c.pdf"], &[&from]);
+        let merged = catalog.merge(&from, 1, &into, 1).unwrap();
+        assert_eq!(merged.documents, [file("a.pdf"), file("b.epub")]);
+        assert!(merged.metadata.same_edition_as.is_empty());
+        let (_, other) = catalog.show(&other).unwrap();
+        assert_eq!(other.metadata.same_edition_as, [into]);
+        assert!(matches!(catalog.show(&from), Err(Error::NotFound)));
+
+        // The file stays when the soft delete of the merged record expires.
+        age(&catalog, 30);
+        catalog.expire().unwrap();
+        assert!(catalog.has(file("b.epub").hash).unwrap());
+        assert!(catalog.kept().unwrap().contains(&file("b.epub").hash));
     }
 }

@@ -22,7 +22,9 @@ maud.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
 relay-ledger.workspace = true
+rmcp = { workspace = true, features = ["transport-streamable-http-server"] }
 rusqlite.workspace = true
+schemars.workspace = true
 rustix.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -45,3 +47,4 @@ axum = { workspace = true, features = ["multipart"] }
 [dev-dependencies]
 lotusd.workspace = true
 reqwest.workspace = true
+rmcp = { workspace = true, features = ["transport-streamable-http-client-reqwest"] }

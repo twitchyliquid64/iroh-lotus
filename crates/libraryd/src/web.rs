@@ -651,10 +651,7 @@ fn cover(record: &Record) -> Markup {
     let kind = meta.kind.to_lowercase();
     let binding = if kind.contains("book") || kind == "novel" {
         "cloth"
-    } else if ["standard", "rfc", "spec"]
-        .iter()
-        .any(|name| kind.contains(name))
-    {
+    } else if ["standard", "spec"].iter().any(|name| kind.contains(name)) {
         "standard"
     } else {
         "paper"
@@ -701,7 +698,7 @@ fn page(title: &str, search: &str, contents: Markup) -> Markup {
                     a class="wordmark" href="/" { "Lotus Library" }
                     form action="/browse" role="search" {
                         input type="search" name="q" value=(search) aria-label="Search the catalog"
-                            placeholder="Title, author, ISBN, DOI, RFC…";
+                            placeholder="Title, author, ISBN, DOI…";
                         button { "Search" }
                     }
                 }
@@ -736,11 +733,8 @@ fn byline(meta: &Metadata) -> String {
         .join(", ")
 }
 
-/// Kind name shows a free-text kind: an acronym such as `rfc` in capitals.
+/// Kind name shows a free-text kind with an initial capital.
 fn kind_name(kind: &str) -> String {
-    if kind.chars().count() <= 3 {
-        return kind.to_uppercase();
-    }
     let mut chars = kind.chars();
     chars
         .next()
@@ -799,7 +793,6 @@ mod tests {
 
     #[test]
     fn names_read_as_words() {
-        assert_eq!(plural(&kind_name("rfc")), "RFCs");
         assert_eq!(plural(&kind_name("book")), "Books");
         assert_eq!(counted(2_u32, "library"), "2 libraries");
         assert_eq!(counted(1_u32, "title"), "1 title");

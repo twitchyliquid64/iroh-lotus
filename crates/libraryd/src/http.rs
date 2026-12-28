@@ -26,8 +26,8 @@ use axum::{
 };
 use futures::{StreamExt, stream::FuturesUnordered};
 use library_client::{
-    DOCUMENT_LIMIT, Deposit, Digest, Document, Edit, Format, METADATA_LIMIT, Page, Problem,
-    Publication, Receipt, Record, Search, Sources, Upload,
+    DOCUMENT_LIMIT, Deleted, Deposit, Digest, Document, Edit, Format, METADATA_LIMIT, Merge, Page,
+    Problem, Publication, Receipt, Record, Search, Sources, Upload,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::Deserialize;
@@ -43,7 +43,7 @@ use crate::{
     FetchResult, Serve, State,
     catalog::{self, Sort, validate_metadata},
     federation::{blob_hash, valid_filename},
-    web,
+    mcp, web,
 };
 
 #[derive(Clone)]
@@ -181,8 +181,15 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let app = Router::new()
         .merge(web::routes())
+        .route_service("/mcp", mcp::service(Arc::clone(state), cancel.clone()))
         .route("/v1/publications", get(search))
-        .route("/v1/publications/{id}", get(show).patch(edit))
+        .route(
+            "/v1/publications/{id}",
+            get(show).patch(edit).delete(delete),
+        )
+        .route("/v1/publications/{id}/merge", post(merge))
+        .route("/v1/deleted", get(deleted))
+        .route("/v1/deleted/{deletion}/restore", post(restore))
         .route("/v1/publications/{id}/documents", post(attach))
         .route(
             "/v1/publications/{id}/documents/{digest}",
@@ -344,7 +351,7 @@ pub fn failure(status: StatusCode, message: impl Into<String>) -> Failure {
     }
 }
 
-fn invalid(message: impl Into<String>) -> Failure {
+pub fn invalid(message: impl Into<String>) -> Failure {
     failure(StatusCode::BAD_REQUEST, message)
 }
 
@@ -365,9 +372,10 @@ impl From<catalog::Error> for Failure {
         let status = match error {
             catalog::Error::Foreign => StatusCode::FORBIDDEN,
             catalog::Error::NotFound => StatusCode::NOT_FOUND,
-            catalog::Error::Conflict => StatusCode::CONFLICT,
+            catalog::Error::Conflict | catalog::Error::Duplicate(_) => StatusCode::CONFLICT,
             catalog::Error::Invalid(_) => StatusCode::BAD_REQUEST,
-            other => return other.into(),
+            // `other.into()` would select this same conversion and never return.
+            other => return anyhow::Error::from(other).into(),
         };
         failure(status, error.to_string())
     }
@@ -421,7 +429,7 @@ pub fn resolve_library(state: &State, mut query: Search) -> Search {
     query
 }
 
-fn find(state: &State, query: Search) -> Result<Page> {
+pub fn find(state: &State, query: Search) -> Result<Page> {
     let query = resolve_library(state, query);
     let records = state
         .catalog
@@ -461,7 +469,7 @@ async fn show(
     Ok(Json(show_record(&state, &id)?))
 }
 
-async fn writer(state: &State, headers: &HeaderMap) -> Result<String> {
+pub async fn writer(state: &State, headers: &HeaderMap) -> Result<String> {
     let unauthorized = || failure(StatusCode::UNAUTHORIZED, "a valid writer token is required");
     let (writer, token) = headers
         .get(header::AUTHORIZATION)
@@ -701,16 +709,68 @@ async fn detach(
     headers: HeaderMap,
 ) -> Result<Json<Record>> {
     writer(&state, &headers).await?;
-    let updated = state.catalog.edit(&id, version.version, |record| {
-        let index = record
-            .documents
-            .iter()
-            .position(|doc| doc.hash == digest)
-            .ok_or(catalog::Error::NotFound)?;
-        record.documents.remove(index);
-        Ok(())
-    })?;
-    Ok(Json(record(&state, state.catalog.origin(), updated)))
+    Ok(Json(detach_document(&state, &id, digest, version.version)?))
+}
+
+pub fn detach_document(state: &State, id: &str, digest: Digest, version: u64) -> Result<Record> {
+    let updated = state.catalog.detach(id, digest, version)?;
+    Ok(record(state, state.catalog.origin(), updated))
+}
+
+async fn delete(
+    Extract(state): Extract<Arc<State>>,
+    RoutePath(id): RoutePath<String>,
+    Query(Version { version }): Query<Version>,
+    headers: HeaderMap,
+) -> Result<Json<Deleted>> {
+    writer(&state, &headers).await?;
+    Ok(Json(state.catalog.delete(&id, version)?))
+}
+
+async fn merge(
+    Extract(state): Extract<Arc<State>>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(request): Json<Merge>,
+) -> Result<Json<Record>> {
+    writer(&state, &headers).await?;
+    Ok(Json(merge_records(&state, &id, &request)?))
+}
+
+pub fn merge_records(state: &State, id: &str, request: &Merge) -> Result<Record> {
+    let merged = state
+        .catalog
+        .merge(id, request.version, &request.into, request.into_version)?;
+    Ok(record(state, state.catalog.origin(), merged))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Offset {
+    offset: u32,
+}
+
+async fn deleted(
+    Extract(state): Extract<Arc<State>>,
+    Query(Offset { offset }): Query<Offset>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Deleted>>> {
+    writer(&state, &headers).await?;
+    Ok(Json(state.catalog.deleted(offset)?))
+}
+
+async fn restore(
+    Extract(state): Extract<Arc<State>>,
+    RoutePath(deletion): RoutePath<u32>,
+    headers: HeaderMap,
+) -> Result<Json<Record>> {
+    writer(&state, &headers).await?;
+    Ok(Json(restore_deleted(&state, deletion)?))
+}
+
+pub fn restore_deleted(state: &State, deletion: u32) -> Result<Record> {
+    let restored = state.catalog.restore(deletion)?;
+    Ok(record(state, state.catalog.origin(), restored))
 }
 
 pub fn list_sources(state: &State, digest: Digest) -> Result<Sources> {
@@ -940,4 +1000,18 @@ fn range(value: &HeaderValue, size: u64) -> std::result::Result<(u64, u64), ()> 
         return Err(());
     }
     Ok((start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_error_is_an_internal_error() {
+        let error = catalog::Error::Sql(rusqlite::Error::InvalidQuery);
+        assert_eq!(
+            Failure::from(error).status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 }

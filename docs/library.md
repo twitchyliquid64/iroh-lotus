@@ -8,7 +8,8 @@ becomes another source.
 ## Run a library
 
 Build and install the daemon on a host with a running `lotusd`. Install `lotuslib`
-on each machine that needs the CLI or the MCP adapter.
+on each machine that needs the CLI or the MCP adapter. An agent that only organizes the
+catalog needs no installation.
 
 ```sh
 cargo install --path crates/libraryd --locked
@@ -60,9 +61,17 @@ lotuslib deposit standard.pdf --metadata standard.json --request-id standard-42
 lotuslib find 'ISO 9001:2015'
 ```
 
-Run `lotuslib mcp --import-dir /path/to/imports --export-dir /path/to/downloads`
-as a stdio MCP server. The MCP host can supply the same environment settings.
-Paths passed to its tools are relative to the configured directories.
+The library serves MCP over HTTP at `/mcp`. An agent needs only the URL, and a writer token
+to make changes. For example, with Claude Code:
+
+```sh
+claude mcp add --transport http library https://library.home.arpa:8443/mcp \
+  --header "Authorization: Bearer $(cat writer.token)"
+```
+
+To let an agent deposit and download files by path, run `lotuslib mcp`
+as a stdio MCP server instead. It has all the tools of `/mcp` and adds the tools for files.
+The MCP host can supply the same environment settings. Its tools take absolute paths.
 
 Use `libraryd --state-dir /var/lib/libraryd revoke agent` to revoke a writer.
 Use `lotusctl unset libraries alice` to remove Alice's registration. A new
@@ -97,7 +106,7 @@ Lotus membership, control socket, iroh endpoint, device enrollment or catalog re
 |---|---|---|
 | Internal server | `lotusd` and `libraryd` | Cluster membership, storage, library name and LAN listener |
 | Reader's computer or phone | A browser | The library URL |
-| Agent's laptop | Standalone `lotuslib` | The library URL, writer credential and allowed local directories |
+| Agent's laptop | Nothing, or standalone `lotuslib` for deposits by path | The library URL and a writer credential |
 | Other API client | Any HTTPS client | The library URL and a credential for writes |
 
 ```text
@@ -123,7 +132,7 @@ Lotus membership, control socket, iroh endpoint, device enrollment or catalog re
    reads the server URL and writer token from local configuration. The agent does not
    need the token in its prompt or tool arguments.
 3. The agent inspects a local PDF and searches the catalog. It passes metadata and a
-   relative path to the adapter. The adapter uploads the file over HTTPS.
+   absolute path to the adapter. The adapter uploads the file over HTTPS.
 4. The server returns a deposit receipt. The laptop can now disconnect. The server
    holds the file, shares the record and serves other libraries over iroh. Only the
    server counts as a source.
@@ -138,7 +147,7 @@ request ID as described in [Deposits and edits](#deposits-and-edits).
 |---|---|
 | `libraryd` | Serve the browser and API from one origin. Own local records, snapshots, the search index, blob storage and federation. |
 | `library-client` | Define shared API types and the HTTPS client. Keep iroh and the Lotus SDK out of its dependencies. |
-| `lotuslib` | Adapt CLI commands and MCP tools to the same client methods. Keep catalog rules in the daemon. |
+| `lotuslib` | Adapt CLI commands to the client methods. Forward MCP requests to the daemon and add the tools that use local files. Keep catalog rules in the daemon. |
 
 Run the HTTP and blob servers alongside a Lotus watcher and periodic reconciliation.
 Accept deposits synchronously, with a 512 MiB limit per document. Reconcile local changes and missing snapshots on startup,
@@ -215,8 +224,8 @@ describes one exact file. Separate its digest from the list of libraries that ho
 }
 ```
 
-The example uses `alice` for an endpoint ID and abbreviates the digest. Preserve identifier spelling. Support ISBN, DOI,
-RFC and identifiers from standards bodies. Allow multiple identifiers or none. Include
+The example uses `alice` for an endpoint ID and abbreviates the digest. Preserve identifier spelling. Support ISBN, DOI
+and identifiers from standards bodies. Allow multiple identifiers or none. Include
 edition labels, publisher, descriptions and notes when available. Use explicit links
 such as `edition_of`, `supersedes`, `amends` and `corrects` to group related records for
 browsing. A link refers to another record without changing it.
@@ -234,7 +243,7 @@ the difference in local metadata. There is no review queue or confirmation workf
 | What the writer finds | Action at the receiving library |
 |---|---|
 | New edition | Create a local record with a title, kind, file and any known metadata. |
-| Identical bytes already stored locally | Reuse the blob. The source count stays the same. |
+| Identical bytes in a local record | Refuse the deposit and name that record. Never make a second record for one file. |
 | Identical bytes listed only at a peer | Store the verified bytes and publish the inventory change. Reuse the imported description. |
 | Another format or variant of a local edition | Attach the file to that record. Preserve both digests. |
 | Different file for an edition published by a peer | Create a local record with an explicit link to the related edition. Leave the peer's record intact. |
@@ -257,8 +266,8 @@ Alice retains control of her description even when her server is offline.
    reuse with different input. On restart, reconcile committed references with the
    store. Never publish missing or uncommitted files.
 
-Editing metadata changes only the local catalog. Detaching a file removes the link
-from the local record. It does not delete the blob or change another library's inventory.
+Editing metadata changes only the local catalog. For a removal, see
+[Removal and withdrawal](#removal-and-withdrawal). It never changes another library's inventory.
 
 ## Catalog synchronization
 
@@ -402,7 +411,9 @@ when rendering pages.
 
 ### API, CLI and MCP
 
-The table shows operations under `/v1`. The CLI and MCP adapter use the same API.
+The table shows operations under `/v1`. The CLI uses this API. `/mcp` serves the MCP tools,
+except `get_document`, `deposit` and `attach_document`. Those three use files on the agent's
+machine, so only `lotuslib mcp` has them.
 Return stable IDs, paginated lists, structured errors and record versions. The browser
 pages are read-only. A writer uses the CLI, the MCP adapter or the API. Use the z-base-32 endpoint ID in a qualified record ID. Encode the ID as one URL path segment in place of `{id}`.
 
@@ -417,7 +428,12 @@ pages are read-only. A writer uses the CLI, the MCP adapter or the API. Use the 
 | `POST /deposits` | `deposit` | `deposit` | Local writer |
 | `POST /publications/{id}/documents` | `attach` | `attach_document` | Local writer |
 | `DELETE /publications/{id}/documents/{digest}` | `detach` | `detach_document` | Local writer |
+| `DELETE /publications/{id}` | `delete` | `delete_publication` | Local writer |
+| `POST /publications/{id}/merge` | `merge` | `merge_publications` | Local writer |
+| `GET /deleted` | `deleted` | `list_deleted` | Local writer |
+| `POST /deleted/{deletion}/restore` | `restore` | `restore_deleted` | Local writer |
 | `PATCH /publications/{id}` | `edit` | `update_metadata` | Local writer |
+| None | None | `list_terms` | Reader |
 
 Use `Authorization: Bearer <token>` for writes. Uploads use multipart form data
 with a JSON `metadata` field followed by a `file` field. Use an `action` of
@@ -425,7 +441,8 @@ with a JSON `metadata` field followed by a `file` field. Use an `action` of
 `expected_digest` when available. Include `metadata` for a create, `digest`
 for a copy and the qualified `id` and `version` for an attach. On an edit
 send a JSON object with `version` and the complete updated `metadata`. On a
-detach send the record version in the `version` query parameter.
+detach or a delete send the record version in the `version` query parameter. On a merge
+send a JSON object with `version`, `into` and `into_version`.
 
 Reader responses page with `offset` and `limit`. Use `next_offset` to request
 the next page. Search parameters include `kind`, `library`, `format` and `local`.
@@ -438,22 +455,36 @@ An edit can change metadata and relationships. Return the publishing library and
 whether the record is local in search results. A digest lookup returns matching records
 even when the local store lacks the bytes.
 
+`list_terms` counts the kinds, tags, authors and publishers in use, so an agent can reuse
+them and find variants. `update_metadata` changes only the fields that it receives, but the
+HTTP `PATCH` and the CLI replace all the metadata. `/mcp` is stateless and uses the same
+writer tokens as the API.
+
 Run `lotuslib mcp` over standard input and output on the agent's machine. Configure the
-library URL, credential and permitted import and export directories there. The adapter
-opens a file within the configured import directory and streams its bytes to the library.
-Reject paths that escape the directory, including through symbolic links. A download
-returns a local file reference. Keep large binary data out of model prompts. The daemon
+library URL and credential there. The adapter opens any file that its user can read, and
+streams its bytes to the library. It does not limit the agent to a directory: the MCP host
+controls which tool calls run. A download never replaces a file, and returns a local file
+reference. Keep large binary data out of model prompts. The daemon
 never opens a server path or fetches an arbitrary URL supplied by an agent.
 
 ## Removal and withdrawal
 
-Each operator controls local storage. Stop the daemon and run
-`libraryd --state-dir /var/lib/libraryd remove <digest>` to withdraw a local
-source. Start the daemon again to publish the new inventory. Use
+A local record has at least one file, and each file belongs to a record. Thus a record and
+its files go together. To remove a wrong record, delete it. To remove one of several files,
+detach it. The last file of a record cannot be detached. To join two records of one edition,
+merge them: the files and the local links move, and the first record is deleted.
+
+Each removal is a soft delete. The record and its files leave the catalog, the search and
+the inventory immediately, but the library keeps them for 30 days. A writer can list and
+restore them in that time. Then the library erases each file that no record uses. A record
+of another library also counts as a use. No API operation erases a file earlier.
+
+Stop the daemon and run `libraryd --state-dir /var/lib/libraryd remove <digest>` to
+withdraw a local copy of a file from another library. Start the daemon again to publish the new inventory. Use
 `libraryd --state-dir /var/lib/libraryd rebuild-index` while the daemon is stopped
 to rebuild the metadata index.
 
-- Removing a local file withdraws that source. Warn if it is the last known source.
+- Removing such a copy withdraws that source. Warn if it is the last known source.
   Keep the catalog record. A later read can fetch the file again.
 - Correcting a mistaken edition link changes the catalog. It does not delete any bytes.
 - Removing a library from Lotus ends federation with that endpoint. It cannot recall
@@ -480,7 +511,7 @@ Use three libraries in one test cluster and an unregistered fourth endpoint.
 5. **Search.** Find a standard by designation and a phrase in its description. A unique
    phrase present only in the PDF yields no match. Repeat while all peers are offline.
 6. **Variants.** An agent compares two PDFs with the same identifier and different
-   digests. Attach both to one local record. Detach one and verify both blobs remain.
+   digests. Attach both to one local record. Detach one, then restore it, and verify that both files open.
 7. **Ownership.** Bob tries to change Alice's title and attach a document through his
    server. Both requests fail immediately, even when Alice is offline. Bob can publish
    a linked local record. Reconnecting never changes Alice's record.
