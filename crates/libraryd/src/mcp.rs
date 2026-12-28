@@ -14,14 +14,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use library_client::{Digest, METADATA_LIMIT, Metadata, Search};
+use library_client::{Digest, METADATA_LIMIT, Merge, Metadata, Search};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, from_value, json};
 
 use crate::{
     State,
     catalog::{self, Term, validate_metadata},
-    http::{Result, detach_document, find, invalid, list_sources, record, show_record, writer},
+    http::{
+        Result, detach_document, find, invalid, list_sources, merge_records, record,
+        restore_deleted, show_record, writer,
+    },
 };
 
 /// Versions of the protocol that start with `initialize`, latest first. A
@@ -36,6 +39,11 @@ publishers that it returns. Page through search without a query to see every rec
 update_metadata changes only the fields that you send, but a list that you send replaces \
 the whole list. Only a record with local=true can change. If a write reports a conflict, \
 read the record again.
+
+A record has one or more files, for example the PDF and the EPUB of one edition. If two \
+records describe the same edition, use merge_publications. The library refuses a file that \
+already belongs to a record. Each removal is a soft delete: list_deleted shows it and \
+restore_deleted reverses it, until the library erases it after 30 days.
 
 To read a file, GET /v1/documents/{digest} from the origin of this server. To add a file, \
 search for it first. Then use the deposit tool if you have it, or send multipart form data to \
@@ -147,6 +155,32 @@ struct Detach {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ByVersion {
+    id: String,
+    version: u64,
+}
+
+#[derive(Deserialize)]
+struct MergeFrom {
+    id: String,
+    #[serde(flatten)]
+    merge: Merge,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Page {
+    offset: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ByDeletion {
+    deletion: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Update {
     id: String,
     version: u64,
@@ -229,6 +263,26 @@ async fn call(state: &State, headers: &HeaderMap, name: &str, input: Value) -> R
                 version,
             } = arguments(input)?;
             output(detach_document(state, &id, digest, version)?)
+        }
+        "delete_publication" => {
+            writer(state, headers).await?;
+            let ByVersion { id, version } = arguments(input)?;
+            output(state.catalog.delete(&id, version)?)
+        }
+        "merge_publications" => {
+            writer(state, headers).await?;
+            let MergeFrom { id, merge } = arguments(input)?;
+            output(merge_records(state, &id, &merge)?)
+        }
+        "list_deleted" => {
+            writer(state, headers).await?;
+            let Page { offset } = arguments(input)?;
+            output(state.catalog.deleted(offset)?)
+        }
+        "restore_deleted" => {
+            writer(state, headers).await?;
+            let ByDeletion { deletion } = arguments(input)?;
+            output(restore_deleted(state, deletion)?)
         }
         _ => Err(invalid(format!("unknown tool: {name}"))),
     }
@@ -344,9 +398,37 @@ fn tools() -> Vec<Value> {
         tool(
             "detach_document",
             true,
-            "Detach a file from a local record. The library keeps the file.",
+            "Soft-delete one file of a local record that has more than one file.",
             json!({ "id": text, "digest": text, "version": number }),
             &["id", "digest", "version"],
+        ),
+        tool(
+            "delete_publication",
+            true,
+            "Soft-delete a local record and its files.",
+            json!({ "id": text, "version": number }),
+            &["id", "version"],
+        ),
+        tool(
+            "merge_publications",
+            true,
+            "Move the files of one local record (id) to another (into), and soft-delete the first record. The metadata of `into` stays, so copy anything of value with update_metadata.",
+            json!({ "id": text, "version": number, "into": text, "into_version": number }),
+            &["id", "version", "into", "into_version"],
+        ),
+        tool(
+            "list_deleted",
+            false,
+            "List soft-deleted records and files, latest first, at most 100. Needs a writer token.",
+            json!({ "offset": number }),
+            &[],
+        ),
+        tool(
+            "restore_deleted",
+            true,
+            "Restore a soft-deleted record or file by the `deletion` number from list_deleted.",
+            json!({ "deletion": number }),
+            &["deletion"],
         ),
     ]
 }

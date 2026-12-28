@@ -81,3 +81,56 @@ async fn an_agent_updates_one_field_with_a_writer_token() {
     assert_eq!(terms["authors"][0]["name"], "Leslie Lamport");
     assert_eq!(terms["publishers"], json!([]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_deletes_and_restores_a_record_with_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::start(dir.path(), &dir.path().join("none.sock"), "alice").await;
+    let (writer, _) = library.writer().await;
+    let id = deposit(&writer, "one", paper("Paxos")).await.unwrap();
+    let duplicate = deposit(&writer, "two", paper("Paxos again")).await;
+    let duplicate = duplicate.unwrap_err();
+    assert!(matches!(duplicate, Error::Server { status: 409, .. }));
+    assert!(duplicate.to_string().contains(&id));
+
+    let removal = json!({ "id": id, "version": 1 });
+    let refused = call(&library.http, "delete_publication", removal.clone()).await;
+    assert!(refused.unwrap_err().contains("token"));
+    let deleted = call(&writer, "delete_publication", removal).await.unwrap();
+    let digest = library_client::Digest::of(PDF);
+    let mut copy = Vec::new();
+    assert!(library.http.show(&id).await.is_err());
+    assert!(library.http.get(digest, &mut copy).await.is_err());
+
+    let listed = call(&writer, "list_deleted", json!({})).await.unwrap();
+    assert_eq!(listed[0]["qualified_id"], id);
+    let restore = json!({ "deletion": deleted["deletion"] });
+    call(&writer, "restore_deleted", restore).await.unwrap();
+    library.http.get(digest, &mut copy).await.unwrap();
+    assert_eq!(copy, PDF);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_merges_two_records_of_one_edition() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::start(dir.path(), &dir.path().join("none.sock"), "alice").await;
+    let (writer, _) = library.writer().await;
+    let into = deposit(&writer, "one", paper("Paxos")).await.unwrap();
+    let other = b"%PDF-1.7\nA different scan.\n%%EOF\n";
+    let from = deposit_file(&writer, "two", paper("paxos (scan)"), other)
+        .await
+        .unwrap();
+    let merge = json!({ "id": from, "version": 1, "into": into, "into_version": 1 });
+    let merged = call(&writer, "merge_publications", merge).await.unwrap();
+    assert_eq!(
+        merged["publication"]["documents"].as_array().unwrap().len(),
+        2
+    );
+    let records = library
+        .http
+        .search(&Default::default())
+        .await
+        .unwrap()
+        .records;
+    assert_eq!(records.len(), 1);
+}

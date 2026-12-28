@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use color_eyre::eyre::{ContextCompat, Result, WrapErr};
-use library_client::{Client, Deposit, Digest, Edit, Format, Metadata, Search, Upload};
+use library_client::{Client, Deposit, Digest, Edit, Format, Merge, Metadata, Search, Upload};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -80,13 +80,35 @@ enum Command {
         #[arg(long)]
         expected_digest: Option<Digest>,
     },
-    /// Detach a file from a local edition.
+    /// Soft-delete one file of a local edition that has more than one.
     Detach {
         id: String,
         digest: Digest,
         #[arg(long)]
         version: u64,
     },
+    /// Soft-delete a local edition and its files.
+    Delete {
+        id: String,
+        #[arg(long)]
+        version: u64,
+    },
+    /// Move the files of a local edition to another, and soft-delete the first.
+    Merge {
+        id: String,
+        into: String,
+        #[arg(long)]
+        version: u64,
+        #[arg(long)]
+        into_version: u64,
+    },
+    /// List soft-deleted editions and files.
+    Deleted {
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+    },
+    /// Restore a soft-deleted edition or file by its deletion number.
+    Restore { deletion: u32 },
     /// Replace a local edition's metadata from JSON.
     Edit {
         id: String,
@@ -224,6 +246,26 @@ async fn main() -> Result<()> {
             digest,
             version,
         } => output(client.detach(&id, digest, version).await?),
+        Command::Delete { id, version } => output(client.delete(&id, version).await?),
+        Command::Merge {
+            id,
+            into,
+            version,
+            into_version,
+        } => output(
+            client
+                .merge(
+                    &id,
+                    &Merge {
+                        version,
+                        into,
+                        into_version,
+                    },
+                )
+                .await?,
+        ),
+        Command::Deleted { offset } => output(client.deleted(offset).await?),
+        Command::Restore { deletion } => output(client.restore(deletion).await?),
         Command::Edit {
             id,
             metadata,

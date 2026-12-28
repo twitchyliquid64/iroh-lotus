@@ -50,7 +50,7 @@ enum Command {
     Issue { writer: service_ledger::ClientName },
     /// Revoke a writer token.
     Revoke { writer: service_ledger::ClientName },
-    /// Withdraw a local source. Stop the daemon first.
+    /// Withdraw the local copy of a file from another library. Stop the daemon first.
     Remove { digest: Digest },
     /// Rebuild the metadata index. Stop the daemon first.
     RebuildIndex,
@@ -174,6 +174,10 @@ async fn main() -> Result<()> {
         Command::Remove { digest } => {
             let _lock = state_lock(&root)?;
             let catalog = open_catalog(&root)?;
+            if let Some(id) = catalog.owner(digest)? {
+                anyhow::bail!("record {id} has this file; delete the record instead");
+            }
+            anyhow::ensure!(catalog.has(digest)?, "the library does not serve this file");
             if catalog.sources(digest)?.len() <= 1 {
                 tracing::warn!(%digest, "removing the last known source");
             }

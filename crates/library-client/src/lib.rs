@@ -185,6 +185,24 @@ pub struct Edit {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Merge {
+    pub version: u64,
+    pub into: String,
+    pub into_version: u64,
+}
+
+/// A soft-deleted record. After a detach, it has only the detached file.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Deleted {
+    pub deletion: u32,
+    pub qualified_id: String,
+    pub deleted_at: String,
+    pub erased_after: String,
+    pub publication: Publication,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Receipt {
     pub id: String,
     pub digest: Digest,
@@ -374,6 +392,34 @@ impl Client {
                 .json(edit),
         )
         .await
+    }
+
+    pub async fn delete(&self, id: &str, version: u64) -> Result<Deleted, Error> {
+        let url = self.url(&["publications", id]);
+        Self::json(
+            self.writer(self.http.delete(url))?
+                .query(&[("version", version)]),
+        )
+        .await
+    }
+
+    pub async fn merge(&self, id: &str, merge: &Merge) -> Result<Record, Error> {
+        let url = self.url(&["publications", id, "merge"]);
+        Self::json(self.writer(self.http.post(url))?.json(merge)).await
+    }
+
+    pub async fn deleted(&self, offset: u32) -> Result<Vec<Deleted>, Error> {
+        let url = self.url(&["deleted"]);
+        Self::json(
+            self.writer(self.http.get(url))?
+                .query(&[("offset", offset)]),
+        )
+        .await
+    }
+
+    pub async fn restore(&self, deletion: u32) -> Result<Record, Error> {
+        let url = self.url(&["deleted", &deletion.to_string(), "restore"]);
+        Self::json(self.writer(self.http.post(url))?).await
     }
 
     pub async fn detach(&self, id: &str, digest: Digest, version: u64) -> Result<Record, Error> {

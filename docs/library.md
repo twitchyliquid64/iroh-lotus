@@ -243,7 +243,7 @@ the difference in local metadata. There is no review queue or confirmation workf
 | What the writer finds | Action at the receiving library |
 |---|---|
 | New edition | Create a local record with a title, kind, file and any known metadata. |
-| Identical bytes already stored locally | Reuse the blob. The source count stays the same. |
+| Identical bytes in a local record | Refuse the deposit and name that record. Never make a second record for one file. |
 | Identical bytes listed only at a peer | Store the verified bytes and publish the inventory change. Reuse the imported description. |
 | Another format or variant of a local edition | Attach the file to that record. Preserve both digests. |
 | Different file for an edition published by a peer | Create a local record with an explicit link to the related edition. Leave the peer's record intact. |
@@ -266,8 +266,8 @@ Alice retains control of her description even when her server is offline.
    reuse with different input. On restart, reconcile committed references with the
    store. Never publish missing or uncommitted files.
 
-Editing metadata changes only the local catalog. Detaching a file removes the link
-from the local record. It does not delete the blob or change another library's inventory.
+Editing metadata changes only the local catalog. For a removal, see
+[Removal and withdrawal](#removal-and-withdrawal). It never changes another library's inventory.
 
 ## Catalog synchronization
 
@@ -428,6 +428,10 @@ pages are read-only. A writer uses the CLI, the MCP adapter or the API. Use the 
 | `POST /deposits` | `deposit` | `deposit` | Local writer |
 | `POST /publications/{id}/documents` | `attach` | `attach_document` | Local writer |
 | `DELETE /publications/{id}/documents/{digest}` | `detach` | `detach_document` | Local writer |
+| `DELETE /publications/{id}` | `delete` | `delete_publication` | Local writer |
+| `POST /publications/{id}/merge` | `merge` | `merge_publications` | Local writer |
+| `GET /deleted` | `deleted` | `list_deleted` | Local writer |
+| `POST /deleted/{deletion}/restore` | `restore` | `restore_deleted` | Local writer |
 | `PATCH /publications/{id}` | `edit` | `update_metadata` | Local writer |
 | None | None | `list_terms` | Reader |
 
@@ -437,7 +441,8 @@ with a JSON `metadata` field followed by a `file` field. Use an `action` of
 `expected_digest` when available. Include `metadata` for a create, `digest`
 for a copy and the qualified `id` and `version` for an attach. On an edit
 send a JSON object with `version` and the complete updated `metadata`. On a
-detach send the record version in the `version` query parameter.
+detach or a delete send the record version in the `version` query parameter. On a merge
+send a JSON object with `version`, `into` and `into_version`.
 
 Reader responses page with `offset` and `limit`. Use `next_offset` to request
 the next page. Search parameters include `kind`, `library`, `format` and `local`.
@@ -464,13 +469,22 @@ never opens a server path or fetches an arbitrary URL supplied by an agent.
 
 ## Removal and withdrawal
 
-Each operator controls local storage. Stop the daemon and run
-`libraryd --state-dir /var/lib/libraryd remove <digest>` to withdraw a local
-source. Start the daemon again to publish the new inventory. Use
+A local record has at least one file, and each file belongs to a record. Thus a record and
+its files go together. To remove a wrong record, delete it. To remove one of several files,
+detach it. The last file of a record cannot be detached. To join two records of one edition,
+merge them: the files and the local links move, and the first record is deleted.
+
+Each removal is a soft delete. The record and its files leave the catalog, the search and
+the inventory immediately, but the library keeps them for 30 days. A writer can list and
+restore them in that time. Then the library erases each file that no record uses. A record
+of another library also counts as a use. No API operation erases a file earlier.
+
+Stop the daemon and run `libraryd --state-dir /var/lib/libraryd remove <digest>` to
+withdraw a local copy of a file from another library. Start the daemon again to publish the new inventory. Use
 `libraryd --state-dir /var/lib/libraryd rebuild-index` while the daemon is stopped
 to rebuild the metadata index.
 
-- Removing a local file withdraws that source. Warn if it is the last known source.
+- Removing such a copy withdraws that source. Warn if it is the last known source.
   Keep the catalog record. A later read can fetch the file again.
 - Correcting a mistaken edition link changes the catalog. It does not delete any bytes.
 - Removing a library from Lotus ends federation with that endpoint. It cannot recall
@@ -497,7 +511,7 @@ Use three libraries in one test cluster and an unregistered fourth endpoint.
 5. **Search.** Find a standard by designation and a phrase in its description. A unique
    phrase present only in the PDF yields no match. Repeat while all peers are offline.
 6. **Variants.** An agent compares two PDFs with the same identifier and different
-   digests. Attach both to one local record. Detach one and verify both blobs remain.
+   digests. Attach both to one local record. Detach one, then restore it, and verify that both files open.
 7. **Ownership.** Bob tries to change Alice's title and attach a document through his
    server. Both requests fail immediately, even when Alice is offline. Bob can publish
    a linked local record. Reconnecting never changes Alice's record.
