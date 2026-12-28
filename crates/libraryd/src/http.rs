@@ -374,7 +374,8 @@ impl From<catalog::Error> for Failure {
             catalog::Error::NotFound => StatusCode::NOT_FOUND,
             catalog::Error::Conflict | catalog::Error::Duplicate(_) => StatusCode::CONFLICT,
             catalog::Error::Invalid(_) => StatusCode::BAD_REQUEST,
-            other => return other.into(),
+            // `other.into()` would select this same conversion and never return.
+            other => return anyhow::Error::from(other).into(),
         };
         failure(status, error.to_string())
     }
@@ -999,4 +1000,18 @@ fn range(value: &HeaderValue, size: u64) -> std::result::Result<(u64, u64), ()> 
         return Err(());
     }
     Ok((start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_error_is_an_internal_error() {
+        let error = catalog::Error::Sql(rusqlite::Error::InvalidQuery);
+        assert_eq!(
+            Failure::from(error).status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 }

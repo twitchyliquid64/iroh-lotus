@@ -90,6 +90,8 @@ impl Catalog {
         db.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            -- A container can have no writable directory for temporary files.
+            PRAGMA temp_store = MEMORY;
             PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS records (
