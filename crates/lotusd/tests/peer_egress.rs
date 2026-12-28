@@ -159,19 +159,34 @@ impl Node {
     }
 
     /// Replaces the `_lotus_nodes` of this node with `entries`.
+    ///
+    /// Over IP, the node also publishes its own address when it starts. If that
+    /// write takes the same parent, the chain keeps only one of the two. Thus
+    /// this writes again until its envelope is canonical.
     async fn list(&self, entries: impl IntoIterator<Item = (KeyId, EndpointAddr)>) {
-        let prev = self.handle.head().await.unwrap();
-        let envelope = self
-            .keys
-            .sign(Envelope::new(Msg::SetNamespace(SetNamespace {
-                prev,
-                key: NamespaceKey::try_new(CLUSTER_NODES_KEY).unwrap(),
-                namespace: Namespace {
-                    value: cluster_nodes(entries),
-                },
-            })))
-            .unwrap();
-        self.handle.insert([envelope]).await.unwrap();
+        let value = cluster_nodes(entries);
+        timeout(GRACE, async {
+            loop {
+                let prev = self.handle.head().await.unwrap();
+                let envelope = self
+                    .keys
+                    .sign(Envelope::new(Msg::SetNamespace(SetNamespace {
+                        prev,
+                        key: NamespaceKey::try_new(CLUSTER_NODES_KEY).unwrap(),
+                        namespace: Namespace {
+                            value: value.clone(),
+                        },
+                    })))
+                    .unwrap();
+                let digest = envelope.digest().unwrap();
+                self.handle.insert([envelope]).await.unwrap();
+                if self.handle.contains(digest).await.unwrap() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the listing must become canonical");
     }
 
     /// Waits until `accept` is true for the peer table of this node.
