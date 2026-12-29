@@ -77,7 +77,9 @@ impl From<&Published> for Health {
     fn from(published: &Published) -> Self {
         match published {
             Published::Published(_) => Health::Up,
-            Published::Unchecked(_) | Published::Pending(_) => Health::Pending,
+            Published::Unchecked(_) | Published::Pending(_) | Published::AwaitingSync(_) => {
+                Health::Pending
+            }
             Published::NotListed(_) | Published::OtherEndpoint(_) => Health::Idle,
             Published::CannotSign(_) | Published::Failed(_) => Health::Down,
         }
@@ -145,6 +147,14 @@ fn this_node(status: &NodeStatus) -> Markup {
                 "root " code title=(status.chain.root.to_hex().as_ref()) { (view::short(&status.chain.root)) }
                 " · head " code title=(status.chain.head.to_hex().as_ref()) { (view::short(&status.chain.head)) }
             }
+            // Shown only when there is a loss to act on.
+            @if let Some(orphans) = status.orphans.filter(|orphans| *orphans > 0) {
+                dt { "orphans" }
+                dd {
+                    (dot(Health::Down)) (orphans) " lost " (if orphans == 1 { "write" } else { "writes" })
+                    " — list with " code { "lotusctl chain --orphans" }
+                }
+            }
             dt { "version" }
             dd { (status.version) }
         }
@@ -178,6 +188,7 @@ fn listing(published: &Published) -> Markup {
             Published::Unchecked(_) => "not checked yet",
             Published::Published(_) => "published",
             Published::Pending(_) => "address moved; update pending",
+            Published::AwaitingSync(_) => "address moved; waiting to sync with a peer before the update",
             Published::NotListed(_) => "not listed in the cluster",
             Published::OtherEndpoint(OtherEndpoint { endpoint }) => {
                 "listed under another endpoint, " code { (endpoint) }
@@ -299,6 +310,7 @@ mod tests {
             inbound: 1,
             published,
             name: None,
+            orphans: None,
         }
     }
 
@@ -452,6 +464,7 @@ mod tests {
         for (published, dot) in [
             (Published::Published(Unchecked {}), "dot up"),
             (Published::Pending(Unchecked {}), "dot pending"),
+            (Published::AwaitingSync(Unchecked {}), "dot pending"),
             (Published::NotListed(Unchecked {}), "dot idle"),
             (
                 Published::Failed(Reason {
@@ -462,6 +475,46 @@ mod tests {
         ] {
             let page = pane(&status(true, vec![], Some(published))).into_string();
             assert!(page.contains(dot), "no `{dot}` in {page}");
+        }
+    }
+
+    #[test]
+    fn a_listing_that_waits_for_a_sync_says_so() {
+        let page = pane(&status(
+            true,
+            vec![],
+            Some(Published::AwaitingSync(Unchecked {})),
+        ))
+        .into_string();
+        assert!(
+            page.contains("waiting to sync with a peer before the update"),
+            "{page}"
+        );
+    }
+
+    #[test]
+    fn lost_writes_are_shown_with_the_command_that_lists_them() {
+        for (orphans, words) in [(1, "1 lost write "), (3, "3 lost writes ")] {
+            let page = pane(&NodeStatus {
+                orphans: Some(orphans),
+                ..status(true, vec![], None)
+            })
+            .into_string();
+            assert!(page.contains("<dt>orphans</dt>"), "{page}");
+            assert!(page.contains(words), "no `{words}` in {page}");
+            assert!(page.contains("lotusctl chain --orphans"), "{page}");
+        }
+    }
+
+    #[test]
+    fn a_node_that_lost_no_write_shows_no_orphans() {
+        for orphans in [None, Some(0)] {
+            let page = pane(&NodeStatus {
+                orphans,
+                ..status(true, vec![], None)
+            })
+            .into_string();
+            assert!(!page.contains("orphans"), "{page}");
         }
     }
 

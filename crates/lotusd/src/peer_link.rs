@@ -15,12 +15,19 @@
 //!
 //! Only one pull runs at a time. All announces that arrive during a pull
 //! cause one more pull after it, not a queue of pulls.
+//!
+//! A link is *synced* after this node learns, on this connection, that its
+//! log contains the head of the peer: a pull succeeded, or the peer
+//! announced the head of this node. The link stays synced until the
+//! connection ends. [`SyncedLinks`] counts the synced links of the ingress
+//! and the egress together. The egress uses the count to answer a sync
+//! request: see [`peer_egress`](crate::peer_egress).
 
 use std::{io, ops::ControlFlow, time::Duration};
 
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
 use sync::{Announce, Codec, Message, PullOutcome, ServeOutcome};
-use tokio::{task::JoinSet, time::timeout};
+use tokio::{sync::watch, task::JoinSet, time::timeout};
 use tokio_util::{
     bytes::BytesMut,
     codec::{Decoder, Encoder},
@@ -55,6 +62,39 @@ pub enum AnnounceError {
     TimedOut,
 }
 
+/// The number of connections on which this node is synced with the peer.
+/// All links of a daemon share one counter.
+#[derive(Debug, Clone)]
+pub(crate) struct SyncedLinks(watch::Sender<usize>);
+
+impl SyncedLinks {
+    pub(crate) fn new() -> Self {
+        Self(watch::Sender::new(0))
+    }
+
+    /// A channel that has the current count.
+    pub(crate) fn watch(&self) -> watch::Receiver<usize> {
+        self.0.subscribe()
+    }
+
+    /// Counts one more synced link, until the result drops.
+    pub(crate) fn enter(&self) -> SyncedLink {
+        self.0.send_modify(|count| *count += 1);
+        SyncedLink(self.0.clone())
+    }
+}
+
+/// One synced link in the count of [`SyncedLinks`]. The link leaves the
+/// count when this drops, which is when the connection ends.
+#[derive(Debug)]
+pub(crate) struct SyncedLink(watch::Sender<usize>);
+
+impl Drop for SyncedLink {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 /// The result of one session on the connection.
 #[derive(Debug)]
 pub(crate) enum Session {
@@ -87,16 +127,28 @@ pub(crate) struct Link {
     pull: Pull,
     /// The software version in the latest `Hello` from the peer.
     peer_software: Option<String>,
+    links: SyncedLinks,
+    /// Present after this link synced.
+    synced: Option<SyncedLink>,
 }
 
 impl Link {
-    pub(crate) fn new(conn: Connection, server: ServerHandle) -> Self {
+    pub(crate) fn new(conn: Connection, server: ServerHandle, links: SyncedLinks) -> Self {
         Self {
             conn,
             server,
             sessions: JoinSet::new(),
             pull: Pull::Idle,
             peer_software: None,
+            links,
+            synced: None,
+        }
+    }
+
+    /// Records that the log of this node contains the head of the peer.
+    fn mark_synced(&mut self) {
+        if self.synced.is_none() {
+            self.synced = Some(self.links.enter());
         }
     }
 
@@ -146,6 +198,7 @@ impl Link {
         };
         if announced.head == ours {
             tracing::debug!("peer announced the head we stand at");
+            self.mark_synced();
         } else {
             tracing::info!(
                 head = announced.head.to_hex().as_ref(),
@@ -254,6 +307,14 @@ impl Link {
                 outcome: Ok(outcome),
                 ..
             }) => {
+                // Both outcomes mean that the log of this node contains the
+                // head of the peer.
+                if matches!(
+                    outcome,
+                    PullOutcome::Synced { .. } | PullOutcome::AlreadyCurrent
+                ) {
+                    self.mark_synced();
+                }
                 match &outcome {
                     PullOutcome::Synced { .. } => tracing::info!(?outcome, "pulled from peer"),
                     PullOutcome::AlreadyCurrent => tracing::debug!("pulled: already current"),

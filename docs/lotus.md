@@ -120,6 +120,47 @@ lotusctl chain --limit 10
 
 Each command accepts `--format json`, for scripts.
 
+## Forks and lost writes
+
+If two nodes write onto the same message, the chain forks. Each node keeps one branch, and
+the writes on the other branch are lost: no node applies them again. A message that is in
+the log of a node but not on its chain is an *orphan*.
+
+A node reports each lost write:
+
+- `lotusd` logs the warning `a write is lost` for each orphan, with the message, its signers
+  and the namespace that it wrote. `own=true` means that this node signed it.
+- `lotusctl status` and the peers page of `lotusweb` show the number of orphans.
+- `lotusctl chain --orphans` prints the orphans.
+
+To recover a lost write, read what the orphan wrote and write it again. A node keeps an
+orphan until compaction removes the messages around it.
+
+```sh
+lotusctl chain --orphans
+```
+
+```
+1 orphan on /var/lib/lotus/local.sock
+
+5e0475c7…
+   prev           e3e6d2c3…
+   message        set namespace web
+   value          {"port": 8080}
+   verification   all matched, weight 2
+   signed by      cffddc5c…
+```
+
+A node writes its own address to the ledger when the address changes. It writes only while
+it has a connection on which it synced with another node. Thus a node that was offline (for
+example, a laptop that was asleep) gets the messages of one node before it writes, and does
+not fork the chain below the messages that it missed. While no other node
+is reachable, `lotusctl status` shows `listing    waiting to sync with a peer`, and the
+ledger keeps the old address. The other nodes still find the node through its endpoint id.
+
+If the other nodes are gone permanently, remove their entries from `_lotus_nodes`. A node
+that lists no other node writes its address immediately.
+
 ## Schemas
 
 The `_lotus_schema` namespace maps a namespace name to a schema. The ledger refuses each write

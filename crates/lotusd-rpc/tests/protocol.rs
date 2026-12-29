@@ -8,10 +8,10 @@ use lotusd_rpc::{
     Call, ChainRange, ChainWalk, Changed, Compact, Compacted, Connected, EndpointInfo,
     EnvelopeFrame, EnvelopeSelector, Error, Failure, FailureKind, GetChainRange, GetEnvelopes,
     GetVersion, Handler, InviteCode, IpFamily, Len, ListNamespaces, MAX_FRAME_LEN, MapMeta, Method,
-    NamespaceChange, NamespaceEntry, NamespaceList, NodeStatus, PeerInfo, PeerState, Queried,
-    Query, QueryKind, Read, Reorged, Request, Response, Responses, Shape, ValueAt, ValueMeta,
-    Verification, Watch, WatchEvent, WatchPath, WatchSelector, WeakDelete, WeakDeleteMatching,
-    WeakIncrement, WeakPush, WeakSet, WriteOutcome, Written, call, serve,
+    NamespaceChange, NamespaceEntry, NamespaceList, NodeStatus, PeerInfo, PeerState, Published,
+    Queried, Query, QueryKind, Read, Reorged, Request, Response, Responses, Shape, Unchecked,
+    ValueAt, ValueMeta, Verification, Watch, WatchEvent, WatchPath, WatchSelector, WeakDelete,
+    WeakDeleteMatching, WeakIncrement, WeakPush, WeakSet, WriteOutcome, Written, call, serve,
 };
 use std::time::Duration;
 
@@ -190,6 +190,7 @@ impl Handler for Fake {
                         inbound: 0,
                         published: None,
                         name: None,
+                        orphans: None,
                     }))
                     .await
             }
@@ -200,6 +201,7 @@ impl Handler for Fake {
                 // envelope for each requested digest, or a chain of two envelopes.
                 let digests = match get.select {
                     EnvelopeSelector::Digests(digests) => digests,
+                    EnvelopeSelector::Orphans(_) => vec![EnvelopeDigest::from_bytes([9; 32])],
                     EnvelopeSelector::Chain(walk) => (0..walk.limit.unwrap_or(2))
                         .map(|n| EnvelopeDigest::from_bytes([n as u8; 32]))
                         .collect(),
@@ -632,6 +634,7 @@ async fn a_get_envelopes_carries_its_selector_across() {
         GetEnvelopes::walk(ChainWalk::default().with_limit(4).with_since(HALF_A_SECOND)),
         GetEnvelopes::digests([EnvelopeDigest::from_bytes([5u8; 32])]),
         GetEnvelopes::digests([]),
+        GetEnvelopes::orphans(),
     ] {
         let (client, mut server) = duplex(64 * 1024);
         let served = tokio::spawn(async move {
@@ -1010,4 +1013,82 @@ fn a_peer_without_a_name_decodes() {
         wire::decode::<PeerInfo>(&wire::encode(&info).unwrap()).unwrap(),
         info
     );
+}
+
+/// A status as a daemon sends it, with the fields that this test names.
+fn status(published: Option<Published>, orphans: Option<u64>) -> NodeStatus {
+    NodeStatus {
+        version: "1.2.3".to_owned(),
+        node: KeyId::from_bytes([7; 32]),
+        endpoint: None,
+        chain: range(),
+        peers: Vec::new(),
+        inbound: 0,
+        published,
+        name: None,
+        orphans,
+    }
+}
+
+#[test]
+fn a_status_carries_the_number_of_orphans() {
+    for orphans in [None, Some(0), Some(3), Some(u64::MAX)] {
+        let sent = status(None, orphans);
+
+        let received: NodeStatus = wire::decode(&wire::encode(&sent).unwrap()).unwrap();
+
+        assert_eq!(received, sent);
+    }
+}
+
+#[test]
+fn a_status_carries_a_listing_that_waits_for_a_sync() {
+    let sent = status(Some(Published::AwaitingSync(Unchecked {})), None);
+
+    let received: NodeStatus = wire::decode(&wire::encode(&sent).unwrap()).unwrap();
+
+    assert_eq!(received, sent);
+    assert_eq!(
+        received.published.unwrap().to_string(),
+        "waiting to sync with a peer"
+    );
+}
+
+/// A status from a daemon that does not know the orphan count has no such
+/// field. A client must read that status, and not refuse it.
+#[test]
+fn a_status_without_an_orphan_count_is_read_as_unknown() {
+    #[derive(cbor2::Cbor)]
+    struct OlderStatus {
+        #[cbor(key = 1)]
+        version: String,
+        #[cbor(key = 2)]
+        node: KeyId,
+        #[cbor(key = 3)]
+        endpoint: Option<EndpointInfo>,
+        #[cbor(key = 4)]
+        chain: ChainRange,
+        #[cbor(key = 5)]
+        peers: Vec<PeerInfo>,
+        #[cbor(key = 6)]
+        inbound: u32,
+        #[cbor(key = 7)]
+        published: Option<Published>,
+        #[cbor(key = 8)]
+        name: Option<String>,
+    }
+    let older = OlderStatus {
+        version: "1.2.3".to_owned(),
+        node: KeyId::from_bytes([7; 32]),
+        endpoint: None,
+        chain: range(),
+        peers: Vec::new(),
+        inbound: 0,
+        published: None,
+        name: None,
+    };
+
+    let received: NodeStatus = wire::decode(&wire::encode(&older).unwrap()).unwrap();
+
+    assert_eq!(received, status(None, None));
 }

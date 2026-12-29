@@ -34,7 +34,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::{Responder, ServerHandle, bootstrap, peer_link::Link, server::WeakServerHandle};
+use crate::{
+    Responder, ServerHandle, bootstrap,
+    peer_link::{Link, SyncedLinks},
+    server::WeakServerHandle,
+};
 
 /// The maximum number of peer connections that are served at the same
 /// time. The handshake refuses more connections.
@@ -139,13 +143,15 @@ pub(crate) struct PeerIngress {
     endpoint: Endpoint,
     server: WeakServerHandle,
     limit: usize,
+    links: SyncedLinks,
 }
 
 impl PeerIngress {
-    pub(crate) fn new(endpoint: Endpoint, server: WeakServerHandle) -> Self {
+    pub(crate) fn new(endpoint: Endpoint, server: WeakServerHandle, links: SyncedLinks) -> Self {
         Self {
             endpoint,
             server,
+            links,
             limit: DEFAULT_CONNECTION_LIMIT,
         }
     }
@@ -207,7 +213,12 @@ impl PeerIngress {
                         incoming.refuse();
                         return Self::stop(conns, cancel).await;
                     };
-                    conns.spawn(Self::handle_incoming(server, incoming, cancel.child_token()));
+                    conns.spawn(Self::handle_incoming(
+                        server,
+                        incoming,
+                        cancel.child_token(),
+                        self.links.clone(),
+                    ));
                 }
             }
         }
@@ -240,7 +251,12 @@ impl PeerIngress {
     /// Handshake failures are logged and dropped: the UDP socket of the
     /// endpoint receives all data that the network sends to it, requested
     /// or not.
-    async fn handle_incoming(server: ServerHandle, incoming: Incoming, cancel: CancellationToken) {
+    async fn handle_incoming(
+        server: ServerHandle,
+        incoming: Incoming,
+        cancel: CancellationToken,
+        links: SyncedLinks,
+    ) {
         let accepting = match incoming.accept() {
             Ok(accepting) => accepting,
             Err(e) => {
@@ -264,7 +280,7 @@ impl PeerIngress {
         async {
             tracing::debug!("peer connected");
             tokio::select! {
-                () = Self::serve_connection(&server, &conn) => {}
+                () = Self::serve_connection(&server, &conn, links) => {}
                 () = cancel.cancelled() => CloseReason::ShuttingDown.close(&conn),
             }
         }
@@ -273,7 +289,7 @@ impl PeerIngress {
     }
 
     /// Serves one connection until the peer closes it or this side closes it.
-    async fn serve_connection(server: &ServerHandle, conn: &Connection) {
+    async fn serve_connection(server: &ServerHandle, conn: &Connection, links: SyncedLinks) {
         // The endpoint completes handshakes only for the ALPNs that it was
         // bound with. Thus an unknown ALPN here means that the bind does
         // not agree with `ALL`.
@@ -285,7 +301,7 @@ impl PeerIngress {
         };
         match protocol {
             Protocol::Sync => match Self::member(server, conn).await {
-                Ok(()) => Self::serve_sync(server, conn).await,
+                Ok(()) => Self::serve_sync(server, conn, links).await,
                 Err(reason) => reason.close(conn),
             },
             // A joining node is not listed yet: the join adds the listing.
@@ -330,8 +346,8 @@ impl PeerIngress {
     /// The peer dialled this node, so the peer sends the announces. If the
     /// announced head is not the head of this node, this node pulls it over
     /// the same connection.
-    async fn serve_sync(server: &ServerHandle, conn: &Connection) {
-        let mut link = Link::new(conn.clone(), server.clone());
+    async fn serve_sync(server: &ServerHandle, conn: &Connection, links: SyncedLinks) {
+        let mut link = Link::new(conn.clone(), server.clone(), links);
         loop {
             let flow = tokio::select! {
                 bi = conn.accept_bi() => match bi {

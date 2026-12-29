@@ -48,13 +48,14 @@ use wire::{
 
 use crate::{
     AdmitError, AdvertiseError, Advertised, ChainError, ChangeFilter, ChangeSelector, CompactError,
-    Compacted, Core, InitError, Responder, SubscriptionHandle, VERSION,
+    Compacted, Core, InitError, Listing, Responder, SubscriptionHandle, VERSION,
     addr_publish::{AddrPublish, AddrPublishHandle, PublishState},
     bootstrap::{InviteError, Invites, Welcomed},
     invite::{self, Invite, Token},
     ip_family::IpFamily,
     peer_egress::{PeerEgress, PeerEgressHandle, PeerState, PeerStatus, Route},
     peer_ingress::{PeerIngress, PeerIngressHandle},
+    peer_link::SyncedLinks,
     relay_follow,
 };
 
@@ -122,8 +123,12 @@ enum ServerMsg {
         EndpointAddr,
         Responder<EnvelopeDigest, AdmitError>,
     ),
+    Listing(EndpointAddr, Responder<Listing, AdvertiseError>),
     Advertise(EndpointAddr, Responder<Advertised, AdvertiseError>),
     Published(Responder<Option<PublishState>, ()>),
+    /// The egress answers on the responder, possibly much later.
+    Sync(Responder<(), ()>),
+    OrphanCount(Responder<u64, ChainError>),
 }
 
 /// A write that a local client requests. This node signs it onto its
@@ -364,8 +369,10 @@ impl Server {
         let handle = ServerHandle(hnd_tx);
         let weak = handle.downgrade();
 
+        // The two actors count their synced connections together.
+        let links = SyncedLinks::new();
         let ingress = endpoint.clone().map(|ep| {
-            let ingress = PeerIngress::new(ep, weak.clone());
+            let ingress = PeerIngress::new(ep, weak.clone(), links.clone());
             match peer_connection_limit {
                 Some(limit) => ingress.with_connection_limit(limit),
                 None => ingress,
@@ -377,7 +384,7 @@ impl Server {
         // the mainloop also awaits them.
         let egress = endpoint
             .clone()
-            .map(|ep| PeerEgress::new(ep, weak.clone(), core.key_id()).spawn(&core));
+            .map(|ep| PeerEgress::new(ep, weak.clone(), core.key_id(), links).spawn(&core));
         let publisher = endpoint.as_ref().map(|ep| {
             let extra = Arc::clone(&advertise);
             let addr = ep.watch_addr().map(move |addr| advertised(addr, &extra));
@@ -559,8 +566,15 @@ impl Server {
             // On the mainloop, as all writes are: both envelopes are signed
             // onto the current head of the core before other code runs.
             ServerMsg::Admit(key, addr, r) => r.respond(core.admit(key, &addr)),
+            ServerMsg::Listing(addr, r) => r.respond(core.listing(&addr)),
             ServerMsg::Advertise(addr, r) => r.respond(core.advertise(&addr)),
             ServerMsg::Published(r) => r.handle(peers.published()).await,
+            // The mainloop only passes the request on. The answer can take
+            // until a peer is reachable, and the mainloop must not wait.
+            ServerMsg::Sync(r) => peers.sync(r).await,
+            ServerMsg::OrphanCount(r) => {
+                r.respond(core.orphan_count().map_err(ChainError::Storage));
+            }
         }
 
         ControlFlow::Continue(())
@@ -632,6 +646,7 @@ impl Server {
                 core.canonical_chain(walk.limit, walk.since().and_then(StoredAt::ago))
             }
             rpc::EnvelopeSelector::Digests(digests) => core.envelopes(digests),
+            rpc::EnvelopeSelector::Orphans(_) => core.orphans(),
         }
         .map_err(ChainError::Storage)
     }
@@ -733,6 +748,16 @@ impl Peers {
         match &self.publisher {
             Some(publisher) => publisher.state().await.map(Some),
             None => Ok(None),
+        }
+    }
+
+    /// Gives a sync request to the egress, which answers on `r`. Without an
+    /// endpoint, the node has no peer to sync with, and the request is
+    /// answered immediately.
+    async fn sync(&self, r: Responder<(), ()>) {
+        match &self.egress {
+            Some(egress) => egress.sync(r).await,
+            None => r.respond(Ok(())),
         }
     }
 
@@ -888,6 +913,13 @@ impl Rpc {
             tracing::warn!(%error, "reading node names for status");
             BTreeMap::new()
         });
+        // Also optional, for the same reason.
+        let orphans = self
+            .0
+            .orphan_count()
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "counting orphans for status"))
+            .ok();
 
         Ok(rpc::NodeStatus {
             version: VERSION.to_owned(),
@@ -939,6 +971,7 @@ impl Rpc {
                 PublishState::Unchecked => rpc::Published::Unchecked(rpc::Unchecked {}),
                 PublishState::Published => rpc::Published::Published(rpc::Unchecked {}),
                 PublishState::Pending => rpc::Published::Pending(rpc::Unchecked {}),
+                PublishState::AwaitingSync => rpc::Published::AwaitingSync(rpc::Unchecked {}),
                 PublishState::NotListed => rpc::Published::NotListed(rpc::Unchecked {}),
                 PublishState::OtherEndpoint(id) => {
                     rpc::Published::OtherEndpoint(rpc::OtherEndpoint {
@@ -950,6 +983,7 @@ impl Rpc {
                 }),
                 PublishState::Failed(reason) => rpc::Published::Failed(rpc::Reason { reason }),
             }),
+            orphans,
         })
     }
 
@@ -1357,6 +1391,46 @@ impl ServerHandle {
         let (send, recv) = Responder::channel();
         let _ = self.0.send(ServerMsg::Admit(key, addr, send)).await;
         recv.await.map_err(|_| AdmitError::ServerGone)?
+    }
+
+    /// Compares the listing of this node with `addr`, and writes nothing.
+    /// See [`Core::listing`].
+    pub async fn listing(&self, addr: EndpointAddr) -> Result<Listing, AdvertiseError> {
+        let (send, recv) = Responder::channel();
+        let _ = self.0.send(ServerMsg::Listing(addr, send)).await;
+        recv.await.map_err(|_| AdvertiseError::ServerGone)?
+    }
+
+    /// Returns when this node is synced with at least one peer: on one
+    /// connection, the node learned that its log contains the head of the
+    /// peer. Returns immediately if such a connection is up, or if the
+    /// ledger lists no other node. There is no time limit: while no peer
+    /// is reachable, this does not return. See
+    /// [`peer_egress`](crate::peer_egress) for the limits of this promise.
+    ///
+    /// Use this before an automatic write. A node that was offline has no
+    /// synced connection, and a write onto its stale head makes a fork
+    /// that can remove the writes of other nodes.
+    pub async fn sync(&self) -> Result<(), ()> {
+        self.request_sync().await.await.map_err(|_| ())?
+    }
+
+    /// Starts a [`sync`](Self::sync) and returns the channel that gets its
+    /// answer. A caller that the mainloop owns uses this: it drops its
+    /// strong handle before it waits, so the wait does not keep the server
+    /// running.
+    pub(crate) async fn request_sync(&self) -> oneshot::Receiver<Result<(), ()>> {
+        let (send, recv) = Responder::channel();
+        let _ = self.0.send(ServerMsg::Sync(send)).await;
+        recv
+    }
+
+    /// The number of orphans in the log: the envelopes that are not on the
+    /// canonical chain. See [`Core::orphans`].
+    pub async fn orphan_count(&self) -> Result<u64, RequestError> {
+        let (send, recv) = Responder::channel();
+        let _ = self.0.send(ServerMsg::OrphanCount(send)).await;
+        Self::answer(recv.await)
     }
 
     /// Makes the listing of this node agree with `addr`. See

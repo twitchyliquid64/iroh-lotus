@@ -321,3 +321,131 @@ async fn show_reports_a_digest_the_daemon_does_not_hold() {
     assert!(!ok, "a missing envelope must not exit zero");
     assert!(text.contains(&hex(root)), "got {text}");
 }
+
+/// A cluster with one fork at the genesis, served by the daemon. Returns
+/// the digests of the winner and of the orphan.
+async fn forked(dir: &TempDir) -> ([EnvelopeDigest; 2], ServerHandle, JoinHandle<()>) {
+    let (head, keys, handle, join) = serve(dir).await;
+    let (winner, loser) = ranked(set_ns(&keys, head, "one"), set_ns(&keys, head, "two"));
+    handle.insert([loser.clone()]).await.unwrap();
+    handle.insert([winner.clone()]).await.unwrap();
+
+    (
+        [winner.digest().unwrap(), loser.digest().unwrap()],
+        handle,
+        join,
+    )
+}
+
+/// `chain --orphans` is how an operator finds the writes that a fork lost.
+#[tokio::test]
+async fn chain_orphans_prints_the_envelopes_that_lost_a_fork() {
+    let dir = TempDir::new().unwrap();
+    let ([winner, orphan], _handle, _join) = forked(&dir).await;
+
+    let text = output(&dir, &["chain", "--orphans"]).await;
+
+    assert!(text.starts_with("1 orphan on "), "got {text}");
+    assert!(text.contains(&hex(orphan)), "got {text}");
+    assert!(
+        text.contains("message        set namespace cfg"),
+        "got {text}"
+    );
+    assert!(
+        !text.contains(&hex(winner)),
+        "the winner is on the chain: {text}"
+    );
+}
+
+#[tokio::test]
+async fn chain_orphans_prints_a_losing_branch_parents_first() {
+    let dir = TempDir::new().unwrap();
+    let (head, keys, handle, _join) = serve(&dir).await;
+    let (winner, loser) = ranked(set_ns(&keys, head, "one"), set_ns(&keys, head, "two"));
+    let child = set_ns(&keys, loser.digest().unwrap(), "three");
+    handle.insert([winner]).await.unwrap();
+    handle.insert([loser.clone(), child.clone()]).await.unwrap();
+
+    let text = output(&dir, &["chain", "--orphans"]).await;
+
+    assert!(text.starts_with("2 orphans on "), "got {text}");
+    assert!(
+        text.find(&format!("{}\n", hex(loser.digest().unwrap())))
+            < text.find(&format!("{}\n", hex(child.digest().unwrap()))),
+        "got {text}"
+    );
+}
+
+#[tokio::test]
+async fn chain_orphans_says_when_there_are_none() {
+    let dir = TempDir::new().unwrap();
+    let (_digests, _handle, _join) = chain_of_three(&dir).await;
+
+    let text = output(&dir, &["chain", "--orphans"]).await;
+
+    assert!(text.starts_with("0 orphans on "), "got {text}");
+    assert_eq!(text.lines().count(), 1, "got {text}");
+}
+
+#[tokio::test]
+async fn chain_orphans_renders_json_when_asked() {
+    let dir = TempDir::new().unwrap();
+    let ([_winner, orphan], _handle, _join) = forked(&dir).await;
+
+    let text = output(&dir, &["--format", "json", "chain", "--orphans"]).await;
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("one JSON document");
+
+    let entries = parsed.as_array().expect("an array of envelopes");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["digest"], format!("ed:{}", hex(orphan)));
+    assert_eq!(entries[0]["envelope"]["payload"]["type"], "set_namespace");
+}
+
+/// The bounds of a walk count back from the head. The orphans are not on
+/// that walk, so a bound on them has no meaning.
+#[tokio::test]
+async fn chain_orphans_refuses_the_bounds_of_a_walk() {
+    let dir = TempDir::new().unwrap();
+    let (_digests, _handle, _join) = forked(&dir).await;
+
+    for bound in [["-n", "1"], ["--since", "1h"]] {
+        let (ok, _) = run(&dir, &["chain", "--orphans", bound[0], bound[1]]).await;
+        assert!(!ok, "`chain --orphans {}` must be refused", bound.join(" "));
+    }
+}
+
+/// The chain itself does not show an orphan, so `status` must say that
+/// there is one.
+#[tokio::test]
+async fn status_counts_the_lost_writes() {
+    let dir = TempDir::new().unwrap();
+    let (_digests, _handle, _join) = forked(&dir).await;
+
+    let text = output(&dir, &["status"]).await;
+
+    assert!(
+        text.contains("orphans    1 lost write (see `lotusctl chain --orphans`)\n"),
+        "got {text}"
+    );
+}
+
+#[tokio::test]
+async fn status_has_no_orphans_line_when_no_write_is_lost() {
+    let dir = TempDir::new().unwrap();
+    let (_digests, _handle, _join) = chain_of_three(&dir).await;
+
+    let text = output(&dir, &["status"]).await;
+
+    assert!(!text.contains("orphans"), "got {text}");
+}
+
+#[tokio::test]
+async fn status_reports_the_number_of_orphans_in_json() {
+    let dir = TempDir::new().unwrap();
+    let (_digests, _handle, _join) = forked(&dir).await;
+
+    let text = output(&dir, &["--format", "json", "status"]).await;
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("one JSON document");
+
+    assert_eq!(parsed["orphans"], 1, "got {text}");
+}

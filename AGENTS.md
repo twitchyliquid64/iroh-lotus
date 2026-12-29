@@ -123,6 +123,11 @@ Rules:
  - **In `lotusd`, the mainloop owns everything.** `Core::insert` is the only path that advances the chain. An object
    that the mainloop owns holds a `WeakServerHandle`, and a child actor that the mainloop awaits never awaits the
    mainloop, or shutdown deadlocks.
+ - **In `lotusd`, an automatic write syncs first.** A write that no operator asked for (the address listing) calls
+   `ServerHandle::sync` before it signs. A write onto a stale head makes a fork, and the fork can remove the writes of
+   other nodes.
+ - **A lost write is never silent.** `Core::insert` logs each envelope that loses a fork, and `Core::orphans` lists
+   them. Keep both when you change fork handling.
  - **`peer_ingress` fails closed.** It serves sync only to an endpoint that `_lotus_nodes` lists. `bootstrap` is the
    only exemption, because a node joins in order to be listed.
  - **A new service namespace must be added to `SERVICES` of `relay-ledger`**, or relayd does not admit its servers and

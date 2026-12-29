@@ -10,10 +10,36 @@
 //!  - The trusted key set changes, so a write that failed before can
 //!    possibly succeed now.
 //!
-//! Every wake ends in the same step: the actor sends the current address of
-//! the endpoint to the mainloop. [`Core::advertise`](crate::Core::advertise)
-//! compares it with the ledger and writes only if they are different. A
-//! wake that finds no change costs one read.
+//! Every wake starts the same round of steps:
+//!  1. The actor sends the current address of the endpoint to the mainloop.
+//!     [`Core::listing`](crate::Core::listing) compares it with the ledger.
+//!     A wake that finds no change stops here, and costs one read.
+//!  2. If the listing is stale, the actor waits until the node is synced
+//!     with at least one peer
+//!     ([`ServerHandle::sync`](crate::ServerHandle::sync)). If a synced
+//!     connection is up, this step is immediate.
+//!  3. After the sync, the actor sends the address that the endpoint has at
+//!     that time. [`Core::advertise`](crate::Core::advertise) compares
+//!     again and writes.
+//!
+//! Step 2 is necessary because a write onto a stale head makes a fork. A
+//! node that was offline (a laptop that was asleep) gets a new address
+//! before it gets the envelopes that it missed. If it writes then, its one
+//! envelope competes with the first envelope that it missed. If the write
+//! wins the fork, all the writes that the node missed are lost.
+//!
+//! The sync is the first sync with any peer after the node connects
+//! again. It does not prove that the peer has all envelopes of the
+//! cluster: see [`peer_egress`](crate::peer_egress).
+//!
+//! The sync has no time limit. While no peer is reachable, the listing
+//! stays stale ([`PublishState::AwaitingSync`]). This loses nothing: an
+//! envelope gets to other nodes only through a peer, so a write that no
+//! peer receives helps no node to find this one. If the ledger lists no
+//! other node, the sync returns immediately.
+//!
+//! A wake during the sync starts the round again, so a listing that
+//! changed in the meantime is not written from an old comparison.
 //!
 //! The actor maintains the transports only for the endpoint that the
 //! ledger already names. A delisted node stays delisted, and a node that is
@@ -50,8 +76,8 @@ use wire::{
 };
 
 use crate::{
-    AdvertiseError, Advertised, CannotSignAlone, ChangeFilter, Core, Responder, SubscriptionHandle,
-    server::WeakServerHandle,
+    AdvertiseError, Advertised, CannotSignAlone, ChangeFilter, Core, Listing, Responder,
+    SubscriptionHandle, server::WeakServerHandle,
 };
 
 /// The time that the address must stay the same after a change before it
@@ -72,6 +98,9 @@ pub enum PublishState {
     /// The address changed. A publish is in progress, or will start when
     /// the address settles.
     Pending,
+    /// The listing is stale. The actor waits to sync with a peer before it
+    /// writes, because a write onto a stale head makes a fork.
+    AwaitingSync,
     /// The ledger does not list this node, so there is no listing to keep.
     NotListed,
     /// The ledger lists this node under another endpoint id, so this
@@ -90,6 +119,7 @@ impl fmt::Display for PublishState {
             PublishState::Unchecked => f.write_str("not checked yet"),
             PublishState::Published => f.write_str("published"),
             PublishState::Pending => f.write_str("pending"),
+            PublishState::AwaitingSync => f.write_str("waiting to sync with a peer"),
             PublishState::NotListed => f.write_str("not listed in the cluster"),
             PublishState::OtherEndpoint(id) => {
                 write!(f, "listed under another endpoint, {}", id.to_z32())
@@ -104,7 +134,11 @@ impl fmt::Display for PublishState {
 enum PublishMsg {
     Shutdown(Responder<(), ()>),
     State(Responder<PublishState, ()>),
-    /// The publish task received the result from the mainloop.
+    /// The mainloop compared the listing with the address.
+    Checked(Result<Listing, AdvertiseError>),
+    /// The sync wait with this number ended. `Err` if the server is stopping.
+    Synced(u64, Result<(), ()>),
+    /// The mainloop answered the write.
     Landed(Result<Advertised, AdvertiseError>),
 }
 
@@ -163,7 +197,7 @@ where
         mut ledger: SubscriptionHandle,
     ) {
         let mut state = PublishState::Unchecked;
-        let mut publish = Publish::default();
+        let mut round = Round::default();
         let mut timer = Settle::default();
         // The first check runs immediately: the listing can be stale from
         // before this node started.
@@ -176,11 +210,44 @@ where
                 biased;
 
                 msg = cmd.recv() => match msg {
-                    Some(PublishMsg::Shutdown(r)) => return r.respond(Ok(())),
+                    Some(PublishMsg::Shutdown(r)) => {
+                        round.abandon();
+                        return r.respond(Ok(()));
+                    }
                     Some(PublishMsg::State(r)) => r.respond(Ok(state.clone())),
+                    Some(PublishMsg::Checked(Ok(Listing::Stale))) => {
+                        if state != PublishState::AwaitingSync {
+                            tracing::info!("this node's listed address is stale; syncing with a peer before the update");
+                        }
+                        state = PublishState::AwaitingSync;
+                        round.await_sync(&self.server, &tx);
+                    }
+                    Some(PublishMsg::Checked(checked)) => {
+                        // A listing that is not stale needs no write, so it
+                        // settles as an advertise that kept the listing.
+                        let kept = checked.map(|listing| {
+                            listing.kept().expect("the arm above takes a stale listing")
+                        });
+                        state = Self::settle_outcome(kept);
+                        if round.landed() {
+                            timer.arm(self.settle);
+                        }
+                    }
+                    Some(PublishMsg::Synced(wait, Ok(()))) if round.awaits(wait) => {
+                        state = PublishState::Pending;
+                        round.write(&self.server, &tx, self.addr.get());
+                    }
+                    Some(PublishMsg::Synced(wait, Err(()))) if round.awaits(wait) => {
+                        state = Self::settle_outcome(Err(AdvertiseError::ServerGone));
+                        if round.landed() {
+                            timer.arm(self.settle);
+                        }
+                    }
+                    // A wait that a later wake replaced.
+                    Some(PublishMsg::Synced(..)) => {}
                     Some(PublishMsg::Landed(outcome)) => {
                         state = Self::settle_outcome(outcome);
-                        if publish.landed() {
+                        if round.landed() {
                             timer.arm(self.settle);
                         }
                     }
@@ -189,13 +256,13 @@ where
                 },
                 () = timer.fired() => {
                     let addr = self.addr.get();
-                    if publish.request(&self.server, &tx, addr) {
-                        state = PublishState::Pending;
+                    if round.check(&self.server, &tx, addr) {
+                        state = Self::in_progress(state);
                     }
                 }
                 moved = self.addr.updated() => match moved {
                     Ok(_) => {
-                        state = PublishState::Pending;
+                        state = Self::in_progress(state);
                         timer.arm(self.settle);
                     }
                     // The endpoint is gone. The address cannot change again.
@@ -207,6 +274,16 @@ where
                     None => return,
                 },
             }
+        }
+    }
+
+    /// The state while a round runs. A node that waits to sync stays in
+    /// that state through a new check, because the check does not end the
+    /// wait: `status` must not show a different state for a moment.
+    fn in_progress(state: PublishState) -> PublishState {
+        match state {
+            PublishState::AwaitingSync => PublishState::AwaitingSync,
+            _ => PublishState::Pending,
         }
     }
 
@@ -278,30 +355,106 @@ impl Settle {
     }
 }
 
-/// Merges requests to the mainloop. Only one request is in progress at a
-/// time. All wakes that arrive during a request cause only one more
-/// request, after the current request completes.
+/// The step of a round that is in progress.
 #[derive(Debug, Default)]
-struct Publish {
-    in_flight: bool,
-    again: bool,
+enum Step {
+    #[default]
+    Idle,
+    /// The mainloop compares the listing with the address.
+    Checking,
+    /// The task that waits for a sync with a peer.
+    AwaitingSync(JoinHandle<()>),
+    /// The mainloop writes the listing.
+    Writing,
 }
 
-impl Publish {
-    /// Sends `addr` to the mainloop. If a request is in progress, records
-    /// that one more request is necessary after it completes. Returns
-    /// whether a request was started.
-    fn request(
+/// One round at a time: check, sync, write. Merges the wakes that arrive
+/// during a round.
+///
+/// A wake during the check or the write causes only one more round, after
+/// the current round completes. A wake during the sync wait starts the
+/// round again immediately: the wait can be long, and the listing or the
+/// address can change during it.
+#[derive(Debug, Default)]
+struct Round {
+    step: Step,
+    again: bool,
+    /// The number of the last sync wait. A message from an earlier wait is
+    /// ignored.
+    waits: u64,
+}
+
+impl Round {
+    /// Starts a round with the check of `addr`. If a check or a write is in
+    /// progress, records that one more round is necessary after it.
+    /// Returns whether a round was started.
+    fn check(
         &mut self,
         server: &WeakServerHandle,
         tx: &mpsc::Sender<PublishMsg>,
         addr: EndpointAddr,
     ) -> bool {
-        if self.in_flight {
-            self.again = true;
-            return false;
+        match std::mem::take(&mut self.step) {
+            Step::Idle => {}
+            Step::AwaitingSync(wait) => wait.abort(),
+            busy @ (Step::Checking | Step::Writing) => {
+                self.step = busy;
+                self.again = true;
+                return false;
+            }
         }
-        self.in_flight = true;
+        self.step = Step::Checking;
+        let server = server.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let checked = match server.upgrade() {
+                Some(server) => server.listing(addr).await,
+                None => Err(AdvertiseError::ServerGone),
+            };
+            // This fails only if the actor is gone. Then no caller waits
+            // for the answer.
+            let _ = tx.send(PublishMsg::Checked(checked)).await;
+        });
+        true
+    }
+
+    /// Waits for a sync with a peer, on its own task.
+    fn await_sync(&mut self, server: &WeakServerHandle, tx: &mpsc::Sender<PublishMsg>) {
+        self.waits += 1;
+        let wait = self.waits;
+        let server = server.clone();
+        let tx = tx.clone();
+        self.step = Step::AwaitingSync(tokio::spawn(async move {
+            // The strong handle drops at the end of this statement, before
+            // the wait. The wait can last until a peer is reachable, and a
+            // strong handle keeps the server running.
+            let answer = match server.upgrade() {
+                Some(server) => Some(server.request_sync().await),
+                None => None,
+            };
+            let synced = match answer {
+                // A dropped sender means that the egress is gone.
+                Some(answer) => answer.await.unwrap_or(Err(())),
+                None => Err(()),
+            };
+            // This fails only if the actor is gone.
+            let _ = tx.send(PublishMsg::Synced(wait, synced)).await;
+        }));
+    }
+
+    /// Whether the round waits for the sync wait number `wait`.
+    fn awaits(&self, wait: u64) -> bool {
+        matches!(self.step, Step::AwaitingSync(_)) && self.waits == wait
+    }
+
+    /// Sends `addr` to the mainloop to write.
+    fn write(
+        &mut self,
+        server: &WeakServerHandle,
+        tx: &mpsc::Sender<PublishMsg>,
+        addr: EndpointAddr,
+    ) {
+        self.step = Step::Writing;
         let server = server.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -309,18 +462,23 @@ impl Publish {
                 Some(server) => server.advertise(addr).await,
                 None => Err(AdvertiseError::ServerGone),
             };
-            // This fails only if the actor is gone. Then no caller waits
-            // for the answer.
+            // This fails only if the actor is gone.
             let _ = tx.send(PublishMsg::Landed(outcome)).await;
         });
-        true
     }
 
-    /// Records that the request completed. Returns whether one more request
-    /// is necessary.
+    /// Records that the round completed. Returns whether one more round is
+    /// necessary.
     fn landed(&mut self) -> bool {
-        self.in_flight = false;
+        self.step = Step::Idle;
         std::mem::take(&mut self.again)
+    }
+
+    /// Stops the sync wait, if one is in progress.
+    fn abandon(&mut self) {
+        if let Step::AwaitingSync(wait) = std::mem::take(&mut self.step) {
+            wait.abort();
+        }
     }
 }
 

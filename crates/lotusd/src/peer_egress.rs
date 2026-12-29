@@ -28,6 +28,25 @@
 //! which `lotusctl status` and the `/peers` page of `lotusweb` show).
 //! Without this pull, a peer that is in sync never opens a session.
 //!
+//! The actor also answers sync requests
+//! ([`ServerHandle::sync`](crate::ServerHandle::sync)). A request is
+//! answered while at least one connection to a peer is synced: on that
+//! connection, this node learned that its log contains the head of the
+//! peer (see [`peer_link`](crate::peer_link)). The connection can be one
+//! that this actor dialled or one that the ingress accepted. A request
+//! starts no pull. This is a weaker promise than a pull at the time of the
+//! request: the peer can be behind the other nodes, and it can have a new
+//! envelope that it did not announce yet. It is sufficient to stop a node
+//! that was offline from a write before it reconnects, because a
+//! connection does not survive the time offline.
+//!
+//! If no connection is synced, the request waits, and each peer task that
+//! waits in backoff dials immediately. If the ledger lists no other node,
+//! there is no peer to sync with, and the request is answered immediately.
+//! A request has no time limit: while no peer is reachable, it stays open.
+//! The [address publisher](crate::addr_publish) uses a request before each
+//! write.
+//!
 //! `route` in [`PeerState::Connected`] follows the selected path of the
 //! connection (`paths_stream`): direct, relay, or a custom transport.
 //!
@@ -55,7 +74,9 @@ use wire::{EnvelopeDigest, KeyId, msg::NamespaceKey};
 
 use crate::{
     ChangeFilter, Core, RequestError, Responder, ServerHandle, SubscriptionHandle, ip_family,
-    peer_ingress::CloseReason, peer_link::Link, server::WeakServerHandle,
+    peer_ingress::CloseReason,
+    peer_link::{Link, SyncedLinks},
+    server::WeakServerHandle,
 };
 
 /// The first wait after a dial fails. Each subsequent failure doubles it.
@@ -176,6 +197,9 @@ pub struct PeerStatus {
 enum EgressMsg {
     Shutdown(Responder<(), ()>),
     Peers(Responder<Vec<PeerStatus>, ()>),
+    /// A sync request. The actor keeps the responder until a connection
+    /// is synced.
+    Sync(Responder<(), ()>),
     /// The result of the ledger read by the refresh task.
     Desired(Result<BTreeMap<KeyId, EndpointAddr>, RequestError>),
 }
@@ -187,6 +211,7 @@ pub(crate) struct PeerEgress {
     server: WeakServerHandle,
     /// The id of this node. The actor never dials the entry of this node.
     node: KeyId,
+    links: SyncedLinks,
 }
 
 /// A peer in the table: the task that keeps its connection, and the
@@ -204,11 +229,17 @@ struct Peer {
 }
 
 impl PeerEgress {
-    pub(crate) fn new(endpoint: Endpoint, server: WeakServerHandle, node: KeyId) -> Self {
+    pub(crate) fn new(
+        endpoint: Endpoint,
+        server: WeakServerHandle,
+        node: KeyId,
+        links: SyncedLinks,
+    ) -> Self {
         Self {
             endpoint,
             server,
             node,
+            links,
         }
     }
 
@@ -245,6 +276,8 @@ impl PeerEgress {
         let mut peer_table: BTreeMap<KeyId, Peer> = BTreeMap::new();
         let mut peer_conn_tasks: JoinSet<KeyId> = JoinSet::new();
         let cancel = CancellationToken::new();
+        let mut gate = SyncGate::new(&self.links);
+        let mut synced = self.links.watch();
         let mut refresh = Refresh::default();
         refresh.request(&self.server, &tx);
 
@@ -261,8 +294,18 @@ impl PeerEgress {
                         return;
                     }
                     Some(EgressMsg::Peers(r)) => r.respond(Ok(Self::statuses(&peer_table))),
+                    Some(EgressMsg::Sync(r)) => gate.request(r, peer_table.len()),
                     Some(EgressMsg::Desired(Ok(desired))) => {
-                        self.reconcile(desired, &mut peer_table, &mut peer_conn_tasks, &cancel, &head);
+                        self.reconcile(
+                            desired,
+                            &mut peer_table,
+                            &mut peer_conn_tasks,
+                            &cancel,
+                            &head,
+                            &gate,
+                        );
+                        gate.listed = true;
+                        gate.settle(peer_table.len());
                         refresh.landed(&self.server, &tx);
                     }
                     Some(EgressMsg::Desired(Err(RequestError::ServerGone))) => {
@@ -295,6 +338,8 @@ impl PeerEgress {
                     Ok((id, node)) => {
                         if peer_table.get(&node).is_some_and(|peer| peer.task == id) {
                             peer_table.remove(&node);
+                            // The last peer can be gone now.
+                            gate.settle(peer_table.len());
                         }
                     }
                     Err(e) if e.is_panic() => {
@@ -302,6 +347,8 @@ impl PeerEgress {
                     }
                     Err(_) => {}
                 },
+                // The actor holds a sender, so this channel never closes.
+                Ok(()) = synced.changed() => gate.settle(peer_table.len()),
             }
         }
     }
@@ -320,6 +367,7 @@ impl PeerEgress {
         tasks: &mut JoinSet<KeyId>,
         cancel: &CancellationToken,
         head: &watch::Sender<EnvelopeDigest>,
+        gate: &SyncGate,
     ) {
         let desired: BTreeMap<KeyId, EndpointAddr> = desired
             .into_iter()
@@ -356,12 +404,12 @@ impl PeerEgress {
                 Some(peer) => {
                     tracing::info!(%node, "node re-keyed its endpoint");
                     peer.cancel.cancel();
-                    let peer = self.spawn_peer(node, addr, tasks, cancel, head);
+                    let peer = self.spawn_peer(node, addr, tasks, cancel, head, gate);
                     table.insert(node, peer);
                 }
                 None => {
                     tracing::info!(%node, "node added to cluster");
-                    let peer = self.spawn_peer(node, addr, tasks, cancel, head);
+                    let peer = self.spawn_peer(node, addr, tasks, cancel, head, gate);
                     table.insert(node, peer);
                 }
             }
@@ -376,6 +424,7 @@ impl PeerEgress {
         tasks: &mut JoinSet<KeyId>,
         cancel: &CancellationToken,
         head: &watch::Sender<EnvelopeDigest>,
+        gate: &SyncGate,
     ) -> Peer {
         let (addr_tx, addr_rx) = watch::channel(addr);
         let (state_tx, state_rx) = watch::channel(PeerState::Dialing { attempt: 0 });
@@ -383,15 +432,17 @@ impl PeerEgress {
         let span = tracing::info_span!("peer", %node);
         let task = tasks
             .spawn(
-                maintain(
-                    self.endpoint.clone(),
-                    self.server.clone(),
+                maintain(PeerTask {
+                    endpoint: self.endpoint.clone(),
+                    server: self.server.clone(),
                     node,
-                    addr_rx,
-                    head.subscribe(),
-                    state_tx,
-                    cancel.clone(),
-                )
+                    addr: addr_rx,
+                    head: head.subscribe(),
+                    state: state_tx,
+                    cancel: cancel.clone(),
+                    dial: gate.dial.subscribe(),
+                    links: self.links.clone(),
+                })
                 .instrument(span),
             )
             .id();
@@ -472,17 +523,84 @@ impl Refresh {
     }
 }
 
-/// Keeps the connection to one peer until cancelled. It dials, holds the
-/// connection until it drops, and dials again with backoff.
-async fn maintain(
+/// The sync requests that wait for an answer.
+#[derive(Debug)]
+struct SyncGate {
+    /// The number of synced connections, of the ingress and the egress.
+    synced: watch::Receiver<usize>,
+    /// Changes when a request must wait. Each peer task that waits in
+    /// backoff watches it, and dials.
+    dial: watch::Sender<u64>,
+    waiting: Vec<Responder<(), ()>>,
+    /// Whether the first read of the listed nodes completed. Before it, an
+    /// empty table does not mean that the ledger lists no other node.
+    listed: bool,
+}
+
+impl SyncGate {
+    fn new(links: &SyncedLinks) -> Self {
+        Self {
+            synced: links.watch(),
+            dial: watch::Sender::new(0),
+            waiting: Vec::new(),
+            listed: false,
+        }
+    }
+
+    /// Adds a request. `peers` is the number of peers in the table. If the
+    /// request must wait, tells the peer tasks to dial.
+    fn request(&mut self, r: Responder<(), ()>, peers: usize) {
+        // A caller that stopped waiting must not collect here.
+        self.waiting.retain(|waiter| !waiter.is_closed());
+        self.waiting.push(r);
+        self.settle(peers);
+        if !self.waiting.is_empty() {
+            self.dial
+                .send_modify(|asked| *asked = asked.wrapping_add(1));
+        }
+    }
+
+    /// Answers all requests if a connection is synced. Also answers them
+    /// if the ledger lists no other node: no peer can hold an envelope that
+    /// this node does not have.
+    fn settle(&mut self, peers: usize) {
+        let alone = self.listed && peers == 0;
+        if alone || *self.synced.borrow() > 0 {
+            self.waiting.drain(..).for_each(|r| r.respond(Ok(())));
+        }
+    }
+}
+
+/// The channels and handles of the task that keeps the connection to one
+/// peer.
+#[derive(Debug)]
+struct PeerTask {
     endpoint: Endpoint,
     server: WeakServerHandle,
     node: KeyId,
-    mut addr: watch::Receiver<EndpointAddr>,
-    mut head: watch::Receiver<EnvelopeDigest>,
+    addr: watch::Receiver<EndpointAddr>,
+    head: watch::Receiver<EnvelopeDigest>,
     state: watch::Sender<PeerState>,
     cancel: CancellationToken,
-) -> KeyId {
+    /// Changes when a sync request waits for a connection.
+    dial: watch::Receiver<u64>,
+    links: SyncedLinks,
+}
+
+/// Keeps the connection to one peer until cancelled. It dials, holds the
+/// connection until it drops, and dials again with backoff.
+async fn maintain(task: PeerTask) -> KeyId {
+    let PeerTask {
+        endpoint,
+        server,
+        node,
+        mut addr,
+        mut head,
+        state,
+        cancel,
+        mut dial,
+        links,
+    } = task;
     let mut attempt: u32 = 0;
     // The last time that the peer was reachable: when the task started, or
     // when a connection ended.
@@ -507,7 +625,7 @@ async fn maintain(
                 let Some(server) = server.upgrade() else {
                     return node;
                 };
-                if hold(conn, server, &mut head, &state, &cancel)
+                if hold(conn, server, &mut head, &state, &cancel, &links)
                     .await
                     .is_break()
                 {
@@ -530,6 +648,11 @@ async fn maintain(
             changed = addr.changed() => if changed.is_err() {
                 return node;
             },
+            // A sync request waits for one peer, so dial now. `attempt`
+            // stays, so the next wait is not shorter.
+            asked = dial.changed() => if asked.is_err() {
+                return node;
+            },
             () = cancel.cancelled() => return node,
         }
     }
@@ -544,14 +667,17 @@ async fn maintain(
 /// one time on connect. This pull makes this node current, and from its
 /// `Hello`s, `state` gets the software version of the peer. Without it, a
 /// peer that is already at the head of this node never opens a session.
+///
+/// `links` counts this connection as synced after a pull succeeds.
 async fn hold(
     conn: Connection,
     server: ServerHandle,
     head: &mut watch::Receiver<EnvelopeDigest>,
     state: &watch::Sender<PeerState>,
     cancel: &CancellationToken,
+    links: &SyncedLinks,
 ) -> ControlFlow<()> {
-    let mut link = Link::new(conn.clone(), server);
+    let mut link = Link::new(conn.clone(), server, links.clone());
     // Copy the value first: do not hold the watch guard across the await.
     let current = *head.borrow_and_update();
     if let Err(e) = link.announce(current).await {
@@ -666,6 +792,154 @@ mod tests {
             .collect();
         assert_eq!(waits, [1, 5, 5, 10, 10, 15, 15]);
     }
+
+    type Answer = tokio::sync::oneshot::Receiver<Result<(), ()>>;
+
+    /// A gate after the first read of the listed nodes, and the count of
+    /// synced connections that it watches.
+    fn listed_gate() -> (SyncGate, SyncedLinks) {
+        let links = SyncedLinks::new();
+        let mut gate = SyncGate::new(&links);
+        gate.listed = true;
+        (gate, links)
+    }
+
+    /// Adds a request to `gate`, with `peers` in the table.
+    fn request(gate: &mut SyncGate, peers: usize) -> Answer {
+        let (r, answer) = Responder::channel();
+        gate.request(r, peers);
+        answer
+    }
+
+    fn answered(answer: &mut Answer) -> bool {
+        matches!(answer.try_recv(), Ok(Ok(())))
+    }
+
+    #[test]
+    fn a_sync_request_with_no_other_node_listed_is_answered_at_once() {
+        let (mut gate, _links) = listed_gate();
+
+        let mut answer = request(&mut gate, 0);
+
+        assert!(answered(&mut answer));
+    }
+
+    #[test]
+    fn a_sync_request_waits_for_the_first_read_of_the_listed_nodes() {
+        let links = SyncedLinks::new();
+        let mut gate = SyncGate::new(&links);
+        // The table is empty because it was not read, not because the
+        // ledger lists no other node.
+        let mut answer = request(&mut gate, 0);
+        assert!(!answered(&mut answer));
+
+        gate.listed = true;
+        gate.settle(0);
+
+        assert!(answered(&mut answer));
+    }
+
+    #[test]
+    fn a_sync_request_waits_for_a_synced_connection() {
+        let (mut gate, links) = listed_gate();
+
+        let mut answer = request(&mut gate, 1);
+        assert!(!answered(&mut answer));
+
+        let _link = links.enter();
+        gate.settle(1);
+        assert!(answered(&mut answer));
+    }
+
+    #[test]
+    fn a_sync_request_is_answered_at_once_while_a_connection_is_synced() {
+        let (mut gate, links) = listed_gate();
+        let _link = links.enter();
+
+        let mut answer = request(&mut gate, 1);
+
+        assert!(answered(&mut answer));
+    }
+
+    #[test]
+    fn a_sync_request_waits_again_after_the_synced_connection_ends() {
+        let (mut gate, links) = listed_gate();
+        drop(links.enter());
+
+        let mut answer = request(&mut gate, 1);
+
+        assert!(!answered(&mut answer));
+    }
+
+    #[test]
+    fn one_synced_connection_answers_all_the_sync_requests_that_wait() {
+        let (mut gate, links) = listed_gate();
+        let mut first = request(&mut gate, 1);
+        let mut second = request(&mut gate, 1);
+
+        let _link = links.enter();
+        gate.settle(1);
+
+        assert!(answered(&mut first));
+        assert!(answered(&mut second));
+    }
+
+    #[test]
+    fn the_count_of_synced_connections_follows_each_connection() {
+        let links = SyncedLinks::new();
+        let count = links.watch();
+
+        let first = links.enter();
+        let second = links.enter();
+        assert_eq!(*count.borrow(), 2);
+
+        drop(first);
+        assert_eq!(*count.borrow(), 1);
+        drop(second);
+        assert_eq!(*count.borrow(), 0);
+    }
+
+    #[test]
+    fn a_sync_request_that_waits_tells_the_peer_tasks_to_dial() {
+        let (mut gate, _links) = listed_gate();
+        let dial = gate.dial.subscribe();
+
+        let _answer = request(&mut gate, 1);
+
+        assert!(dial.has_changed().unwrap());
+    }
+
+    #[test]
+    fn a_sync_request_that_is_answered_at_once_starts_no_dial() {
+        let (mut gate, links) = listed_gate();
+        let _link = links.enter();
+        let dial = gate.dial.subscribe();
+
+        let _answer = request(&mut gate, 1);
+
+        assert!(!dial.has_changed().unwrap());
+    }
+
+    #[test]
+    fn a_sync_request_that_its_caller_dropped_is_removed() {
+        let (mut gate, _links) = listed_gate();
+        drop(request(&mut gate, 1));
+        drop(request(&mut gate, 1));
+
+        let _kept = request(&mut gate, 1);
+
+        assert_eq!(gate.waiting.len(), 1);
+    }
+
+    #[test]
+    fn a_sync_request_is_answered_when_the_last_peer_leaves() {
+        let (mut gate, _links) = listed_gate();
+        let mut answer = request(&mut gate, 1);
+
+        gate.settle(0);
+
+        assert!(answered(&mut answer));
+    }
 }
 
 /// The handle that the server uses for its egress actor.
@@ -688,6 +962,13 @@ impl PeerEgressHandle {
         {
             tracing::error!(error = %e, "peer egress panicked");
         }
+    }
+
+    /// Gives a sync request to the actor. The actor answers on `r` when a
+    /// connection is synced, so this returns before the answer. If the
+    /// actor is gone, `r` drops, and the caller sees that.
+    pub(crate) async fn sync(&self, r: Responder<(), ()>) {
+        let _ = self.tx.send(EgressMsg::Sync(r)).await;
     }
 
     /// All peers in the table, with the status of each connection.

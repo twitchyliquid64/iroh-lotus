@@ -32,11 +32,11 @@ pub use proto::{
     Attempt, ChainRange, ChainWalk, Changed, Compact, Compacted, Connected, CreateInvite, Custom,
     Direct, EndpointInfo, EnvelopeFrame, EnvelopeSelector, Failure, FailureKind, GetChainRange,
     GetEnvelopes, GetStatus, GetVersion, InviteCode, IpFamily, Len, ListNamespaces, MapMeta,
-    NamespaceChange, NamespaceEntry, NamespaceList, NodeStatus, OtherEndpoint, PeerInfo, PeerState,
-    Published, Queried, Query, QueryKind, Read, Reason, Relay, Reorged, Request, Response, Route,
-    SetAtHead, Shape, Unchecked, ValueAt, ValueMeta, Verification, Watch, WatchEvent, WatchPath,
-    WatchSelector, WeakDelete, WeakDeleteMatching, WeakIncrement, WeakPush, WeakSet, WriteOutcome,
-    Written,
+    NamespaceChange, NamespaceEntry, NamespaceList, NodeStatus, Orphans, OtherEndpoint, PeerInfo,
+    PeerState, Published, Queried, Query, QueryKind, Read, Reason, Relay, Reorged, Request,
+    Response, Route, SetAtHead, Shape, Unchecked, ValueAt, ValueMeta, Verification, Watch,
+    WatchEvent, WatchPath, WatchSelector, WeakDelete, WeakDeleteMatching, WeakIncrement, WeakPush,
+    WeakSet, WriteOutcome, Written,
 };
 
 mod method;

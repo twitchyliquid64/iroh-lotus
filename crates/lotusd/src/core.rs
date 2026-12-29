@@ -1,5 +1,14 @@
 //! The initialized internals for a lotus node: the [`Core`], which is the
 //! cluster as this node has it on disk.
+//!
+//! A fork has one winner, and the write of each envelope on the other
+//! branch is lost: no node applies it again. The core reports each lost
+//! write, so that the loss is never silent:
+//!  - [`Core::insert`] logs a warning for each envelope that a reorg
+//!    removed from the chain, and for each new envelope that arrived on a
+//!    losing fork.
+//!  - [`Core::orphans`] lists the envelopes in the log that are not on the
+//!    canonical chain, until compaction prunes them.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -59,6 +68,10 @@ pub struct Core {
     state_dir: PathBuf,
     keys: NodeKeys,
     subscriptions: Subscriptions,
+    /// The number of orphans in the log, if nothing changed the log after
+    /// the last count. `status` reads the count often, and a count walks
+    /// the log.
+    orphan_count: Option<u64>,
 }
 
 impl fmt::Display for Core {
@@ -104,6 +117,7 @@ impl Core {
             state_dir,
             keys,
             subscriptions: Subscriptions::default(),
+            orphan_count: None,
         })
     }
 
@@ -182,6 +196,7 @@ impl Core {
             state_dir,
             keys,
             subscriptions: Subscriptions::default(),
+            orphan_count: None,
         })
     }
 
@@ -240,6 +255,7 @@ impl Core {
             state_dir,
             keys,
             subscriptions: Subscriptions::default(),
+            orphan_count: None,
         })
     }
 
@@ -270,22 +286,206 @@ impl Core {
     /// This is the only path that advances the chain. All guarantees to
     /// subscribers depend on this: if the head moved in other code, no
     /// subscriber would get a notification.
+    ///
+    /// Logs a warning for each write that is lost because of the run: an
+    /// envelope that a reorg removed from the chain, and a new envelope of
+    /// the run that is on a losing fork.
     pub fn insert(
         &mut self,
         envelopes: impl IntoIterator<Item = Envelope>,
     ) -> Result<Insert, ChainError> {
+        let run: Vec<Envelope> = envelopes.into_iter().collect();
+        let arrivals = self.arrivals(&run);
         let differ = ChangeDiffer::opened_at(self.chain.head());
-        let insert = self.chain.insert_batch(&mut self.storage, envelopes);
+        let insert = self.chain.insert_batch(&mut self.storage, run);
+        self.orphan_count = None;
 
         // Publish before the refusal is returned, and always publish: if the
         // chain refuses a run part of the way, it keeps the valid prefix that
         // it already stored. Thus the head can move although this fails.
         let head = self.chain.head();
-        if head != differ.from() {
+        let orphaned = if head == differ.from() {
+            BTreeSet::new()
+        } else {
             let movement = differ.diff(&self.storage, head)?;
             self.subscriptions.publish(differ.from(), head, &movement);
-        }
+            movement.orphaned
+        };
+        self.report_lost(&orphaned, &arrivals);
         insert
+    }
+
+    /// The envelopes of `run` that the log does not contain yet, and the
+    /// parent of the run. Read this before the run is inserted.
+    ///
+    /// An envelope that has no digest is left out: the chain refuses it.
+    fn arrivals(&self, run: &[Envelope]) -> Arrivals {
+        Arrivals {
+            below: run
+                .first()
+                .and_then(|first| first.payload().prev_digest().copied()),
+            new: run
+                .iter()
+                .filter_map(|envelope| envelope.digest().ok())
+                // On a storage error, the envelope is not reported. The
+                // insert returns the error.
+                .filter(|digest| matches!(self.logged(*digest), Ok(false)))
+                .collect(),
+        }
+    }
+
+    /// Whether the log contains the envelope `digest`.
+    fn logged(&self, digest: EnvelopeDigest) -> Result<bool, storage::sqlite::Error> {
+        Ok(self.storage.envelope(digest)?.is_some())
+    }
+
+    /// Logs a warning for each lost write of one insert: the envelopes in
+    /// `orphaned`, and the envelopes of `arrivals` that the log now holds
+    /// off the canonical chain.
+    ///
+    /// A failure to read the log here is logged and not returned: the
+    /// insert already completed, and its result must get to the caller.
+    fn report_lost(&self, orphaned: &BTreeSet<EnvelopeDigest>, arrivals: &Arrivals) {
+        let lost_forks = match self.lost_forks(arrivals) {
+            Ok(lost) => lost,
+            Err(error) => {
+                tracing::warn!(%error, "finding the envelopes on a losing fork");
+                Vec::new()
+            }
+        };
+        let lost = orphaned
+            .iter()
+            .map(|digest| (*digest, "a reorg removed the envelope from the chain"))
+            .chain(
+                lost_forks
+                    .into_iter()
+                    .filter(|digest| !orphaned.contains(digest))
+                    .map(|digest| (digest, "the envelope arrived on a losing fork")),
+            )
+            .collect::<Vec<_>>();
+
+        lost.iter()
+            .take(MAX_LOST_REPORTS)
+            .for_each(|(digest, cause)| match self.storage.envelope(*digest) {
+                Ok(Some(envelope)) => {
+                    let (namespace, path) = target(envelope.payload());
+                    tracing::warn!(
+                        envelope = %digest.to_hex().as_ref(),
+                        signers = %signers(&envelope),
+                        own = envelope.signatures().contains_key(&self.key_id()),
+                        namespace = namespace.map(tracing::field::display),
+                        path = path.map(tracing::field::display),
+                        cause,
+                        "a write is lost",
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "reading a lost envelope"),
+            });
+        if lost.len() > MAX_LOST_REPORTS {
+            tracing::warn!(
+                more = lost.len() - MAX_LOST_REPORTS,
+                "more writes are lost: list them with `lotusctl chain --orphans`",
+            );
+        }
+    }
+
+    /// The envelopes of `arrivals` that the log holds off the canonical
+    /// chain.
+    ///
+    /// The run of an insert is one line of envelopes above `below`. Thus
+    /// the walk from the head stops at `below`: the envelopes of the run
+    /// that are canonical are all above it. If `below` is not canonical,
+    /// the walk goes to the end of the log. This occurs only when a losing
+    /// branch grows.
+    fn lost_forks(
+        &self,
+        arrivals: &Arrivals,
+    ) -> Result<Vec<EnvelopeDigest>, storage::sqlite::Error> {
+        if arrivals.new.is_empty() {
+            return Ok(Vec::new());
+        }
+        let canonical: HashSet<EnvelopeDigest> = self.walk_canonical(|walk| {
+            walk.take_while(|digest| Some(*digest) != arrivals.below)
+                .collect()
+        })?;
+        arrivals
+            .new
+            .iter()
+            .filter(|digest| !canonical.contains(digest))
+            .filter_map(|digest| match self.logged(*digest) {
+                Ok(true) => Some(Ok(*digest)),
+                // The chain refused it, so it is not in the log.
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect()
+    }
+
+    /// The envelopes in the log that are not on the canonical chain: the
+    /// orphans. Each is a lost write, because a fork has one winner.
+    ///
+    /// The order is by fork point, oldest first. Below one fork point, a
+    /// parent is before its children. The log keeps an orphan until
+    /// compaction moves the oldest envelope past its fork point.
+    pub fn orphans(&self) -> Result<Vec<(EnvelopeDigest, LogEntry)>, storage::sqlite::Error> {
+        self.orphan_digests()?
+            .into_iter()
+            .filter_map(|digest| {
+                self.storage
+                    .logged_envelope(digest)
+                    .map(|found| found.map(|entry| (digest, entry)))
+                    .transpose()
+            })
+            .collect()
+    }
+
+    /// The number of [`orphans`](Self::orphans). Counted one time for each
+    /// change of the log.
+    pub fn orphan_count(&mut self) -> Result<u64, storage::sqlite::Error> {
+        if let Some(count) = self.orphan_count {
+            return Ok(count);
+        }
+        let count = u64::try_from(self.orphan_digests()?.len()).expect("a Vec's length fits a u64");
+        self.orphan_count = Some(count);
+        Ok(count)
+    }
+
+    /// The digests of [`orphans`](Self::orphans), in the same order.
+    ///
+    /// O(log): this walks the canonical path and reads the children of each
+    /// envelope on it.
+    fn orphan_digests(&self) -> Result<Vec<EnvelopeDigest>, storage::sqlite::Error> {
+        let canonical: Vec<EnvelopeDigest> = self.walk_canonical(|walk| walk.collect())?;
+        let on_chain: HashSet<EnvelopeDigest> = canonical.iter().copied().collect();
+        let mut orphans = Vec::new();
+        // A stack, so that each branch is listed parents first. The children
+        // go on in reverse, so the lowest digest comes off first.
+        let mut pending = Vec::new();
+        for fork in canonical.iter().rev() {
+            pending.extend(self.off_chain_children(*fork, &on_chain)?);
+            while let Some(digest) = pending.pop() {
+                orphans.push(digest);
+                pending.extend(self.off_chain_children(digest, &on_chain)?);
+            }
+        }
+        Ok(orphans)
+    }
+
+    /// The children of `parent` that are not on the canonical chain, highest
+    /// digest first.
+    fn off_chain_children(
+        &self,
+        parent: EnvelopeDigest,
+        on_chain: &HashSet<EnvelopeDigest>,
+    ) -> Result<Vec<EnvelopeDigest>, storage::sqlite::Error> {
+        let mut children = self
+            .storage
+            .children(parent)
+            .filter(|child| !child.as_ref().is_ok_and(|child| on_chain.contains(child)))
+            .collect::<Result<Vec<_>, _>>()?;
+        children.reverse();
+        Ok(children)
     }
 
     /// The value at `path` in the namespace under `key`, and the head that
@@ -504,6 +704,8 @@ impl Core {
             .map_err(CompactError::IO)?;
         self.oldest = cut;
 
+        // A prune removes the dead branches below the cut.
+        self.orphan_count = None;
         let pruned = self
             .chain
             .compact(&mut self.storage, cut)
@@ -734,19 +936,16 @@ impl Core {
     /// is listed, and this function must not undo that decision. Otherwise,
     /// a daemon started on a copied state directory with a new key takes
     /// the entry of the original node.
+    ///
+    /// This function does not check that the node is in sync with its
+    /// peers. A write onto a stale head makes a fork, and the fork can
+    /// remove the writes of other nodes. Thus the
+    /// [address publisher](crate::addr_publish) reads
+    /// [`listing`](Self::listing) first, and syncs before it calls this
+    /// function.
     pub fn advertise(&mut self, addr: &iroh::EndpointAddr) -> Result<Advertised, AdvertiseError> {
-        let listed = self.peer_addresses().map_err(AdvertiseError::Chain)?;
-        let Some(current) = listed.get(&self.key_id()) else {
-            return Ok(Advertised::NotListed);
-        };
-        if current == addr {
-            return Ok(Advertised::Unchanged);
-        }
-        if current.id != addr.id {
-            return Ok(Advertised::OtherEndpoint(current.id));
-        }
-        if let Err(reason) = self.signs_alone().map_err(AdvertiseError::Chain)? {
-            return Ok(Advertised::CannotSign(reason));
+        if let Some(kept) = self.listing(addr)?.kept() {
+            return Ok(kept);
         }
 
         let batch = self.advertise_batch(addr)?;
@@ -757,6 +956,27 @@ impl Core {
             .map_err(wire_err)?;
         self.insert(batch).map_err(AdvertiseError::Chain)?;
         Ok(Advertised::Written(digest))
+    }
+
+    /// Compares the `_lotus_nodes` listing of this node with `addr`, and
+    /// writes nothing. [`Listing::Stale`] means that
+    /// [`advertise`](Self::advertise) writes for the same address at the
+    /// same head.
+    pub fn listing(&self, addr: &iroh::EndpointAddr) -> Result<Listing, AdvertiseError> {
+        let listed = self.peer_addresses().map_err(AdvertiseError::Chain)?;
+        let Some(current) = listed.get(&self.key_id()) else {
+            return Ok(Listing::NotListed);
+        };
+        if current == addr {
+            return Ok(Listing::Current);
+        }
+        if current.id != addr.id {
+            return Ok(Listing::OtherEndpoint(current.id));
+        }
+        Ok(match self.signs_alone().map_err(AdvertiseError::Chain)? {
+            Ok(()) => Listing::Stale,
+            Err(reason) => Listing::CannotSign(reason),
+        })
     }
 
     /// The run of envelopes that changes the listed transports of this node
@@ -1167,6 +1387,74 @@ fn batch_bytes(batch: &[Envelope]) -> Result<usize, AdvertiseError> {
 /// Converts an encoding failure into an advertisement error.
 fn wire_err(e: wire::Error) -> AdvertiseError {
     AdvertiseError::Chain(ChainError::Wire(e))
+}
+
+/// The maximum number of lost writes that one insert logs, one line for
+/// each. A deep reorg can remove many envelopes. `lotusctl chain --orphans`
+/// lists all of them.
+const MAX_LOST_REPORTS: usize = 32;
+
+/// The envelopes of a run that were not in the log before the insert of
+/// the run.
+#[derive(Debug)]
+struct Arrivals {
+    /// The parent of the first envelope of the run.
+    below: Option<EnvelopeDigest>,
+    new: Vec<EnvelopeDigest>,
+}
+
+/// The namespace and the path that `msg` writes, for a log line. An `Init`
+/// writes no single namespace.
+fn target(msg: &Msg) -> (Option<&NamespaceKey>, Option<&SubkeyPath>) {
+    match msg {
+        Msg::Init(_) => (None, None),
+        Msg::SetNamespace(set) => (Some(&set.key), None),
+        Msg::DeleteNamespace(delete) => (Some(&delete.key), None),
+        Msg::SetNamespaceKey(set) => (Some(&set.key), Some(&set.path)),
+        Msg::AmendNamespaceKey(amend) => (Some(&amend.key), amend.path.as_ref()),
+    }
+}
+
+/// The ids of the keys that signed `envelope`, for a log line.
+fn signers(envelope: &Envelope) -> String {
+    envelope
+        .signatures()
+        .keys()
+        .map(|id| id.to_hex().as_ref().to_owned())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The `_lotus_nodes` listing of this node, compared with an address. This
+/// is the result of [`Core::listing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listing {
+    /// The ledger lists this address.
+    Current,
+    /// The ledger lists other transports for this endpoint, and this node
+    /// can sign the update alone.
+    Stale,
+    /// The ledger does not list this node.
+    NotListed,
+    /// The ledger lists this node under the given endpoint id.
+    OtherEndpoint(iroh::EndpointId),
+    /// The listing is stale, but the signature of this node alone is not
+    /// sufficient for the update.
+    CannotSign(CannotSignAlone),
+}
+
+impl Listing {
+    /// The result of an advertise that writes nothing for this listing.
+    /// `None` for a stale listing, which needs a write.
+    pub fn kept(self) -> Option<Advertised> {
+        match self {
+            Listing::Current => Some(Advertised::Unchanged),
+            Listing::Stale => None,
+            Listing::NotListed => Some(Advertised::NotListed),
+            Listing::OtherEndpoint(id) => Some(Advertised::OtherEndpoint(id)),
+            Listing::CannotSign(reason) => Some(Advertised::CannotSign(reason)),
+        }
+    }
 }
 
 /// The result of [`Core::advertise`].

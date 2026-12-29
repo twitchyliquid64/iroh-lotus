@@ -476,6 +476,12 @@ pub struct NodeStatus {
     /// sets no name, or if the daemon is too old to send the name.
     #[cbor(key = 8)]
     pub name: Option<String>,
+    /// The number of orphans in the log of the daemon: the envelopes that
+    /// are not on the canonical chain. Each is a write that lost a fork.
+    /// [`EnvelopeSelector::Orphans`] reads them. `None` if the daemon is
+    /// too old to send the number.
+    #[cbor(key = 9)]
+    pub orphans: Option<u64>,
 }
 
 /// The state of the `_lotus_nodes` entry for the daemon, compared with the
@@ -489,6 +495,9 @@ pub enum Published {
     Published(Unchecked),
     /// The address changed. The update of the entry is pending or in progress.
     Pending(Unchecked),
+    /// The entry is stale, and the daemon waits to sync with a peer before
+    /// it writes the update. A write before the sync can make a fork.
+    AwaitingSync(Unchecked),
     /// The ledger does not list this node.
     NotListed(Unchecked),
     /// The ledger lists this node under a different endpoint id (in z-base-32).
@@ -507,6 +516,7 @@ impl fmt::Display for Published {
             Published::Unchecked(_) => f.write_str("not checked yet"),
             Published::Published(_) => f.write_str("published"),
             Published::Pending(_) => f.write_str("pending"),
+            Published::AwaitingSync(_) => f.write_str("waiting to sync with a peer"),
             Published::NotListed(_) => f.write_str("not listed in the cluster"),
             Published::OtherEndpoint(OtherEndpoint { endpoint }) => {
                 write!(f, "listed under another endpoint, {endpoint}")
@@ -732,6 +742,14 @@ impl GetEnvelopes {
         }
     }
 
+    /// Asks for the orphans: the envelopes in the log of the node that are
+    /// not on the canonical chain.
+    pub fn orphans() -> Self {
+        Self {
+            select: EnvelopeSelector::Orphans(Orphans {}),
+        }
+    }
+
     /// Asks for exactly these envelopes.
     pub fn digests(digests: impl IntoIterator<Item = EnvelopeDigest>) -> Self {
         Self {
@@ -750,7 +768,17 @@ pub enum EnvelopeSelector {
     /// log. This includes orphans. The response does not include digests
     /// that the node does not hold, and does not report them.
     Digests(Vec<EnvelopeDigest>),
+    /// The orphans: the envelopes in the log that are not on the canonical
+    /// chain. Each is a write that lost a fork. The order is by fork point,
+    /// oldest first, and a parent is before its children. The node holds an
+    /// orphan until compaction prunes it.
+    Orphans(Orphans),
 }
+
+/// The selector for the orphans. It is a struct so that it can get fields
+/// in the future.
+#[derive(Debug, Copy, Clone, Cbor, Default, PartialEq, Eq)]
+pub struct Orphans {}
 
 /// How much of the canonical chain to send.
 ///

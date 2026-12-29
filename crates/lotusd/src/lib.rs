@@ -9,7 +9,8 @@
 //!  - [`peer_ingress`] accepts the connections of peers.
 //!  - [`peer_egress`] keeps a dialled connection to each listed node.
 //!  - [`addr_publish`] keeps the `_lotus_nodes` listing of this node
-//!    current.
+//!    current. It syncs with one peer before each write: see
+//!    [`ServerHandle::sync`].
 //!
 //! The ingress and the egress share the per-connection logic in
 //! [`peer_link`]. [`sync_driver`] drives the sans-io machines of the `sync`
@@ -28,8 +29,8 @@ use tokio::sync::oneshot;
 mod core;
 pub use crate::core::{
     AdmitError, AdvertiseError, Advertised, CannotSignAlone, ChainError, CompactError, Compacted,
-    Core, IROH_SECRET_FILENAME, IfInitialized, InitError, NodeKeys, OLDEST_ENVELOPE_FILENAME,
-    SIGNING_KEY_FILENAME, SQLITE_DB_FILENAME,
+    Core, IROH_SECRET_FILENAME, IfInitialized, InitError, Listing, NodeKeys,
+    OLDEST_ENVELOPE_FILENAME, SIGNING_KEY_FILENAME, SQLITE_DB_FILENAME,
 };
 
 mod server;
@@ -72,6 +73,11 @@ impl<T, E> Responder<T, E> {
     /// error: the caller dropped the receiver because it no longer needs the answer.
     pub(crate) fn respond(self, res: Result<T, E>) {
         let _ = self.0.send(res);
+    }
+
+    /// Whether the caller stopped waiting for the answer.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
     }
 
     /// Awaits the provided future, transmitting its result to the caller.

@@ -68,6 +68,13 @@ enum Command {
            source <(lotusctl completions bash)")]
     Completions(CompletionsArgs),
     /// Prints the canonical chain that the daemon holds, oldest envelope first
+    #[command(
+        long_about = "Prints the canonical chain that the daemon holds, oldest envelope first.\n\n\
+        With --orphans, prints the orphans instead: the envelopes in the daemon's \
+        log that are not on the canonical chain. A fork has one winner, so each \
+        orphan is a write that is lost. Read what it wrote, and write it again if \
+        it is still wanted. The daemon holds an orphan until compaction prunes it."
+    )]
     Chain(ChainCommand),
     /// Prints the named envelopes, from any position in the daemon's log
     Show(ShowCommand),
@@ -245,6 +252,10 @@ struct ChainCommand {
     /// tell when an envelope was signed.
     #[arg(long, value_parser = parse_window)]
     since: Option<Duration>,
+
+    /// Print the orphans, not the chain: the envelopes that lost a fork
+    #[arg(long, conflicts_with_all = ["limit", "since"])]
+    orphans: bool,
 }
 
 impl ChainCommand {
@@ -1052,6 +1063,26 @@ async fn async_main() -> Result<(), MainError> {
             let name = cmd.get_name().to_string();
             clap_complete::generate(args.shell, &mut cmd, name, &mut std::io::stdout());
         }
+        Command::Chain(args) if args.orphans => {
+            let client = cli.global_args.client()?;
+            let frames = envelopes(&client, GetEnvelopes::orphans()).await?;
+
+            match cli.global_args.format {
+                Format::Json => print_json(&frames)?,
+                Format::Text => {
+                    let render = renderer(&cli.global_args, &client).await?;
+                    println!(
+                        "{} {} on {}",
+                        frames.len(),
+                        plural(frames.len(), "orphan", "orphans"),
+                        client.socket_path().display(),
+                    );
+                    entries(frames)
+                        .iter()
+                        .for_each(|entry| print!("\n{}", render.envelope(entry)));
+                }
+            }
+        }
         Command::Chain(args) => {
             let client = cli.global_args.client()?;
             let frames = envelopes(&client, GetEnvelopes::walk(args.walk())).await?;
@@ -1367,6 +1398,14 @@ impl fmt::Display for StatusText<'_> {
         }
         writeln!(f, "root       {}", status.chain.root.to_hex().as_ref())?;
         writeln!(f, "head       {}", status.chain.head.to_hex().as_ref())?;
+        // Shown only when there is a loss to act on.
+        if let Some(orphans) = status.orphans.filter(|orphans| *orphans > 0) {
+            writeln!(
+                f,
+                "orphans    {orphans} lost {} (see `lotusctl chain --orphans`)",
+                if orphans == 1 { "write" } else { "writes" },
+            )?;
+        }
         writeln!(
             f,
             "inbound    {} {}",
