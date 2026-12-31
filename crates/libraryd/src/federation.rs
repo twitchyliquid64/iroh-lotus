@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use futures::{StreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use iroh::{
     EndpointAddr, EndpointId, Watcher,
     endpoint::Connection,
@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use service_ledger::{Claim, ENDPOINT, Entry, Service, entry_path, namespace, schema, schema_path};
 use service_runtime::Snapshot;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWrite, AsyncWriteExt},
     sync::watch,
     time::{Instant, interval, timeout},
 };
@@ -44,7 +44,9 @@ use crate::{
 const SNAPSHOT_LIMIT: u64 = 32 * 1024 * 1024;
 const DECODE_LIMIT: u64 = 128 * 1024 * 1024;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(4);
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest wait for the next item of a blob transfer. A transfer that
+/// keeps moving has no limit, because a throttled relay can be very slow.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CATALOG: &str = "catalog";
 const INVENTORY: &str = "inventory";
 
@@ -285,38 +287,20 @@ impl State {
     }
 
     async fn fetch(&self, peer: &Peer, hash: Digest, size: u64) -> Result<tempfile::NamedTempFile> {
-        timeout(TRANSFER_TIMEOUT, async {
-            let connection = self.connect(peer).await?;
-            let mut progress = get_blob(connection, blob_hash(hash));
-            let staging = tempfile::NamedTempFile::new_in(&self.staging)?;
-            let mut output = tokio::fs::File::from_std(staging.reopen()?);
-            let mut hasher = blake3::Hasher::new();
-            let mut written = 0u64;
-            while let Some(item) = progress.next().await {
-                match item {
-                    GetBlobItem::Item(bao_tree::io::BaoContentItem::Leaf(leaf)) => {
-                        ensure!(leaf.offset == written, "unexpected blob offset");
-                        written += leaf.data.len() as u64;
-                        ensure!(written <= size, "peer sent too many bytes");
-                        hasher.update(&leaf.data);
-                        output.write_all(&leaf.data).await?;
-                    }
-                    GetBlobItem::Item(_) => {}
-                    GetBlobItem::Done(_) => {
-                        ensure!(
-                            written == size && hasher.finalize().as_bytes() == hash.as_bytes(),
-                            "blob failed verification"
-                        );
-                        ensure!(self.admits(peer.addr.id), "peer registration changed");
-                        output.sync_all().await?;
-                        return Ok(staging);
-                    }
-                    GetBlobItem::Error(error) => return Err(error.into()),
-                }
-            }
-            bail!("peer closed before completing the blob")
-        })
-        .await?
+        let connection = self.connect(peer).await?;
+        let staging = tempfile::NamedTempFile::new_in(&self.staging)?;
+        let mut output = tokio::fs::File::from_std(staging.reopen()?);
+        receive(
+            get_blob(connection, blob_hash(hash)),
+            hash,
+            size,
+            &mut output,
+            IDLE_TIMEOUT,
+        )
+        .await?;
+        ensure!(self.admits(peer.addr.id), "peer registration changed");
+        output.sync_all().await?;
+        Ok(staging)
     }
 
     pub async fn pin_file(
@@ -1065,5 +1049,105 @@ pub async fn publishing(
         if let Err(error) = result {
             tracing::warn!(%error, "publishing library state");
         }
+    }
+}
+
+/// Receive writes the blob that `progress` yields to `output` and verifies its
+/// length and digest. It fails when no item arrives within `idle`.
+async fn receive(
+    progress: impl Stream<Item = GetBlobItem>,
+    hash: Digest,
+    size: u64,
+    output: &mut (impl AsyncWrite + Unpin),
+    idle: Duration,
+) -> Result<()> {
+    let mut progress = std::pin::pin!(progress);
+    let mut hasher = blake3::Hasher::new();
+    let mut written = 0u64;
+    while let Some(item) = timeout(idle, progress.next())
+        .await
+        .with_context(|| format!("peer sent nothing for {idle:?}"))?
+    {
+        match item {
+            GetBlobItem::Item(bao_tree::io::BaoContentItem::Leaf(leaf)) => {
+                ensure!(leaf.offset == written, "unexpected blob offset");
+                written += leaf.data.len() as u64;
+                ensure!(written <= size, "peer sent too many bytes");
+                hasher.update(&leaf.data);
+                output.write_all(&leaf.data).await?;
+            }
+            GetBlobItem::Item(_) => {}
+            GetBlobItem::Done(_) => {
+                ensure!(
+                    written == size && hasher.finalize().as_bytes() == hash.as_bytes(),
+                    "blob failed verification"
+                );
+                return Ok(());
+            }
+            GetBlobItem::Error(error) => return Err(error.into()),
+        }
+    }
+    bail!("peer closed before completing the blob")
+}
+
+#[cfg(test)]
+mod tests {
+    use bao_tree::io::{BaoContentItem, Leaf};
+    use iroh_blobs::get::Stats;
+
+    use super::*;
+
+    const CHUNK: usize = 1024;
+
+    /// Transfer yields `data` in chunks, each after `gap`, then completes.
+    fn transfer(data: &[u8], gap: Duration) -> impl Stream<Item = GetBlobItem> {
+        let leaves: Vec<_> = data
+            .chunks(CHUNK)
+            .zip((0u64..).step_by(CHUNK))
+            .map(|(chunk, offset)| {
+                GetBlobItem::Item(BaoContentItem::Leaf(Leaf {
+                    offset,
+                    data: chunk.to_vec().into(),
+                }))
+            })
+            .chain([GetBlobItem::Done(Stats::default())])
+            .collect();
+        stream::iter(leaves).then(move |item| async move {
+            tokio::time::sleep(gap).await;
+            item
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_transfer_that_progresses_completes() {
+        let data = vec![7u8; 20 * CHUNK];
+        let mut output = Vec::new();
+        let started = Instant::now();
+        receive(
+            transfer(&data, Duration::from_secs(10)),
+            Digest::of(&data),
+            data.len() as u64,
+            &mut output,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() > Duration::from_secs(120));
+        assert_eq!(output, data);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_transfer_fails() {
+        let data = vec![7u8; 4 * CHUNK];
+        let error = receive(
+            transfer(&data, Duration::from_secs(31)),
+            Digest::of(&data),
+            data.len() as u64,
+            &mut Vec::new(),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("sent nothing"), "{error:#}");
     }
 }
